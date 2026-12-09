@@ -1,0 +1,36 @@
+# Build directories
+build/
+build-*/
+out/
+
+# Compiled binaries, objects, archives, bundles, and packages
+*.o
+*.a
+*.dylib
+*.so
+*.ipa
+*.app/
+*.bundle/
+*.bin
+*.mbn
+*.img
+*.macho
+*.raw
+
+# Intermediate shaders & caches
+*.spv
+*.air
+*.bc
+*.ir3
+*.smir3
+*.metallib
+
+# Python / OS / IDE noise
+__pycache__/
+*.py[cod]
+.DS_Store
+*.tar.gz
+*.zip
+*.log
+.vscode/
+.idea/

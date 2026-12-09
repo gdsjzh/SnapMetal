@@ -1,0 +1,181 @@
+# SnapMetal (`v0.1-alpha` — Branch: `adreno750`)
+
+[![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
+[![Release](https://img.shields.io/badge/version-v0.1--alpha-orange.svg)](#)
+[![Primary Branch](https://img.shields.io/badge/branch-adreno750-green.svg)](#branch-strategy--porting-to-other-gpus)
+[![Metal Family](https://img.shields.io/badge/Metal-Apple8%20(Complete)-purple.svg)](#complete-apple-8-mtlgpufamilyapple8-capabilities)
+
+**SnapMetal** is a single-layer, from-scratch native **Metal** GPU driver and shader compiler with **zero translation layers** — **no Vulkan, no Turnip, no SPIR-V, no NIR, no `metal2vulkan`, and no `AdrenoMetal`**.
+
+The primary reference branch (**`adreno750`**) targets **Qualcomm Adreno 750 (`FD750`, `a7xx_gen3`, chip ID `0x43051401`)** (e.g., Xiaomi 14 / SM8650 running native iOS 27 `24A446` `arm64e`), delivering **complete Apple 8 (`MTLGPUFamilyApple8`) GPU capabilities**, native `AIR → SnapIR → A750 IR3` single-pass compilation, hardware GMEM + VSC binning, and 120 Hz desktop/UI rendering.
+
+> **SnapMetal** 是一个从零构建、单层直连、零中间转译层的原生 **Metal** GPU 驱动与着色器编译器（**零 Vulkan / 零 Turnip / 零 SPIR-V / 零 NIR / 零 metal2vulkan / 零 AdrenoMetal**）。
+> 当前主分支 **`adreno750`**（首发版本 **`v0.1-alpha`**）完整适配高通 **Adreno 750 (`FD750`, SM8650)**，提供**完备的 Apple 8 (`MTLGPUFamilyApple8`) 能力**；同时开放其他 GPU/SoC 适配分支，欢迎社区与 AI Agent 协同移植。
+
+---
+
+> [!IMPORTANT]
+> ### Strongly Recommended Workflow: Reasoning Model + AI Coding Harness
+> **强烈建议配合具备较强推理/思考能力的模型与完整 AI Coding Harness 协同开发与使用本项目。**
+>
+> SnapMetal spans bare-metal GPU PM4 packet encoding, LLVM/Apple AIR bitcode decoding, Adreno IR3 instruction selection and hazard scheduling, GMEM/VSC tiling, and Darwin IOKit/Metal SPI integration. Building, integrating with a target kernel, debugging real `.metallib` shaders, or porting to a new GPU architecture is **strongly recommended to be performed with a capable thinking/reasoning model paired with an agentic coding harness** (with shell, build/test execution, disassembly, and log-analysis tools).
+>
+> **For AI Agents**: Start by reading **[`AGENTS.md`](AGENTS.md)** and **[`docs/06-build-and-usage.md`](docs/06-build-and-usage.md)** — they contain exact, deterministic commands to compile, test, cross-compile, package, and deploy SnapMetal end-to-end without guesswork.
+
+---
+
+## Architecture Overview
+
+Traditional translation stack (4+ layers, 2 full IR compilers, per-pass translation/replay overhead):
+```text
+CoreAnimation / App (Metal)
+  └─▶ AdrenoMetal (ObjC++ / EncodeBatch)
+        └─▶ metal2vulkan-runtime (Rust RenderLowering / State Replay)
+              └─▶ Mesa Turnip (Vulkan -> GMEM Autotune -> PM4)
+                    └─▶ NativeAdreno KMD ABI v2 (IOAcceleratorES)
+```
+
+**SnapMetal** single-layer direct execution:
+```text
+CoreAnimation / QuartzCore / RenderBox / SwiftUI / Metal Apps
+  └─▶ SnapMetal (Single-Layer C++20 / ObjC++ Native Metal Driver)
+        ├─ MetallibReader + BitcodeAirReader (In-Process LLVM/AIR Bitcode Decoder, Zero LLVM Runtime Dep)
+        ├─ Native AIR → SnapIR → Adreno 750 IR3 Compiler (Native FP16 hrN, FMA, SIMD/Quadgroup, Disk Cache)
+        ├─ Lock-Free Dirty-Bit Metal State Tracker & Direct PM4 Encoder (PKT4 / PKT7 -> GPU IOVA IB)
+        ├─ Adreno 750 GMEM Planner & 2-Slot HW VSC Binning (Native Memoryless, Tile Shaders, Imageblock, fb_fetch)
+        └─ NativeAdreno KMD ABI v2 Transport (IOAcceleratorES / AGXDeviceUserClient, open_type=0x4147)
+```
+
+---
+
+## Complete Apple 8 (`MTLGPUFamilyApple8`) Capabilities
+
+SnapMetal on the **`adreno750`** branch implements **complete Apple 8 (`MTLGPUFamilyApple8`)** functionality required by modern iOS system compositors (`backboardd`, `SpringBoard`, `QuartzCore`, `RenderBox`, `CoreUI`, `PaperBoardUI`, `SwiftUI`) and Metal applications:
+
+| Capability Area | Implemented Support in `v0.1-alpha` (`adreno750`) |
+| --- | --- |
+| **Shader Compiler** | Zero-dependency in-process `MTLB` / LLVM AIR bitcode decoder → `SnapIR` → Adreno 750 `IR3` (`cat0–cat6`), helper-function inlining, native FP16 (`hrN`) without redundant casts, FMA fusion (`mad.f16`/`mad.f32`), `(ss)`/`(sy)` hazard barriers, persistent versioned disk IR3 cache (`v3515`) |
+| **Apple 8 Tile & Imageblock** | Native `MTLTileRenderPipelineDescriptor` + `dispatchThreadsPerTile`, `imageblock_data` / `imageblock_slice` with runtime bounds clamping, tile barrier compaction (`start_compact_barrier`), `MTLStorageModeMemoryless` zero-split GMEM passes |
+| **Programmable Blending (`fb_fetch`)** | Native in-pass GMEM `[[color(n)]]` framebuffer fetch (`TILE6_2`, 48 KiB 6-CCU alignment), multi-target blending, sRGB/linear/XR10 color spaces |
+| **SIMD & Quadgroup Ops** | `simd_shuffle`, `simd_shuffle_xor`, `simd_shuffle_down/up`, `simd_broadcast`, `quad_shuffle`, `quadgroup_index_in_threadgroup` (`tiled` & compute/fragment paths) |
+| **Hardware VSC Binning** | Adreno 750 HW Visibility Stream Compression (`CP_SET_VISIBILITY_OVERRIDE`, `CP_BIN_DATA5_OFFSET`, `RM6_BIN_END_OF_DRAWS`), 2-slot VSC ping-pong, adaptive GMEM/VSC vs Sysmem planner |
+| **System UI & Liquid Glass** | Full QuartzCore / CoreAnimation / RenderBox / PaperBoardUI shaders: variable Gaussian blur, Liquid Glass refraction/tint, masked/SDF text, wide-gamut XR10 (`BGRA10_XR`, `BGR10_XR`, `BGRA10_XR_sRGB`), `IOSurface` zero-copy RO/RW import LRU + async BO reaper |
+| **Synchronization & Engines** | `MTLSharedEvent` / `MTLEvent` cross-process sync, `MTLComputeCommandEncoder` (bindless textures/samplers/UAVs/threadgroup memory), `MTLBlitCommandEncoder` (A2D / compute copy, mipmap gen, buffer/texture fills), GPU timestamps |
+| **Verification Status** | Host `ctest` **8/8 (100%)** passing; **292/293** real iOS 27 system shaders pixel-verified against Apple M1 Pro reference; **64/64** on-device `SnapMetalDiag` hardware tests; 120 Hz desktop + `SnapMetalPerf` validated on Xiaomi 14 (SM8650 / Adreno 750) |
+
+---
+
+## Branch Strategy & Porting to Other GPUs
+
+- **`adreno750` (Current Primary Branch, tagged `v0.1-alpha`)**: Complete reference implementation for Qualcomm Adreno 750 (`FD750`, `a7xx_gen3`, SM8650).
+- **Open Porting Branches (Community & AI-Agent Contributions Welcome!)**:
+  We are actively preparing to open dedicated branches for other GPUs and SoCs:
+  - `adreno740` / `adreno730` / `adreno725` (Qualcomm A7xx Gen1/Gen2)
+  - `adreno830` (Qualcomm A8xx / SM8750)
+  - `mali-*` / `powervr-*` / other mobile or desktop GPUs
+
+SnapMetal cleanly separates its **GPU-agnostic Metal/AIR frontend** (`MetallibReader`, `BitcodeAirReader`, `SnapIR`, `MetalRenderStateTracker`, `snapmetal_metal_bundle.mm`) from its **GPU-specific backend** (`a750_hw`, `pm4_encoder`, `ir3_isa`, `ir3_codegen`, `a750_3d`, `gmem_planner`, `kmd_houji`). See **[`docs/07-porting-other-gpus.md`](docs/07-porting-other-gpus.md)** for the complete porting checklist.
+
+---
+
+## Quick Start: Build & Test on Host (macOS / Linux)
+
+### 1. Prerequisites
+- **CMake** >= 3.20, **C++20 compiler** (Apple Clang / Clang)
+- **LLVM** (with `llvm-config`, for the optional `snapmetal-airc` CLI & LLVM-based compiler tests; set `-DSNAPMETAL_BUILD_COMPILER=OFF` to build `snapmetal_core` + 6 core tests with **zero LLVM dependency**)
+- For cross-compiling iOS `arm64e` `NativeAdrenoMetal.bundle`, `SnapMetalPerf`, and `SnapMetalDiag`: macOS with **Xcode / iPhoneOS SDK** (`DEVELOPER_DIR`)
+
+### 2. Configure, Build & Run All 8 Host Test Suites
+```bash
+cmake -S . -B build
+cmake --build build -j
+ctest --test-dir build --output-on-failure
+```
+
+Expected result: **8/8 tests passed (100%)** (`snapmetal_m0_tests`, `snapmetal_m1_tests`, `snapmetal_m4_bitcode_tests`, `snapmetal_m5_runtime_tests`, `snapmetal_apple8_tests`, `snapmetal_probe_mock`, `snapmetal_m2_tests`, `snapmetal_m3_3d_tests`).
+
+> **Zero-LLVM Host Build**:
+> ```bash
+> cmake -S . -B build-nollvm -DSNAPMETAL_BUILD_COMPILER=OFF
+> cmake --build build-nollvm -j
+> ctest --test-dir build-nollvm --output-on-failure
+> ```
+
+### 3. Compile & Inspect Any `.metallib` / `.air` / `.ll` Shader Offline
+```bash
+./build/snapmetal-airc path/to/shader.metallib --entry my_fragment_shader --dump-ir3
+```
+
+---
+
+## Building & Using `NativeAdrenoMetal.bundle` (iOS `arm64e`)
+
+### Option A — Standalone Bundle Build (No Kernel Workspace Needed)
+Compiles `libsnapmetal.dylib` + `NativeAdrenoMetal.bundle`, verifies zero forbidden dependencies (`otool -L`), ad-hoc signs with 4096-byte pages, and packs `gpuaddon.bin` (`NGPUADD2`):
+```bash
+export DEVELOPER_DIR=/Applications/Xcode-beta.app/Contents/Developer  # or your Xcode path
+python3 scripts/build-and-package-snapmetal.py --bundle-only --output ./out/snapmetal-bundle
+```
+
+### Option B — Full Runtime-Assets Package (With UniXNU / Native iOS Kernel Workspace)
+Packages `gpuaddon.bin`, appends the signed CDHashes to `owner-trust.bundle`, and generates `runtime-assets.json`:
+```bash
+export SNAPMETAL_WORKSPACE_ROOT=/path/to/your-ios-workspace
+python3 scripts/build-and-package-snapmetal.py \
+  --workspace "$SNAPMETAL_WORKSPACE_ROOT" \
+  --no-vpu33
+```
+*(Pass `--vpu33-firmware /path/to/vpu33_4v.mbn` if your kernel also loads video firmware from `gpuaddon.bin`.)*
+
+See **[`docs/06-build-and-usage.md`](docs/06-build-and-usage.md)** and **[`AGENTS.md`](AGENTS.md)** for full runtime integration, kernel ABI requirements, environment variables, and troubleshooting.
+
+---
+
+## On-Device Benchmark & Diagnostic Tools
+
+| Tool | Directory | Purpose | Build Command |
+| --- | --- | --- | --- |
+| **SnapMetalPerf** | [`tools/snapmetal-perf/`](tools/snapmetal-perf/) | 10-scenario 120 Hz UI stutter/hitch, touch-to-display, thermal & power profiler (plus background global compositor monitor) | `python3 tools/snapmetal-perf/build.py` |
+| **SnapMetalDiag** | [`tools/snapmetal-diag/`](tools/snapmetal-diag/) | 64-test on-device Metal & Apple 8 hardware correctness suite (Compute, 3D, GMEM, fb_fetch, Tile, Imageblock, Blur, Liquid Glass, XR10) | `python3 tools/snapmetal-diag/build.py` |
+| **Perf Log Analyzer** | [`scripts/snapmetal-perf-profile.py`](scripts/snapmetal-perf-profile.py) | Correlates `SnapMetalPerf` hitch events with kernel GPU/DPU/DVFS telemetry into a Markdown report | `python3 scripts/snapmetal-perf-profile.py --analyze <syslog>` |
+
+---
+
+## Repository Layout
+
+```text
+.
+├── AGENTS.md                         # End-to-end operational manual for AI Agents & coding harnesses
+├── CMakeLists.txt                    # Portable C++20 host & iOS build definition
+├── DISCLAIMER.md                     # Full bilingual legal, research & safety disclaimer
+├── LICENSE                           # MIT License
+├── README.md                         # This file
+├── docs/
+│   ├── 01-architecture.md            # Single-layer driver architecture & performance ledger
+│   ├── 02-adreno750-hardware-spec.md # Adreno 750 (FD750 / a7xx_gen3) registers & PM4 spec
+│   ├── 03-ir3-isa-and-air-compiler.md# Adreno IR3 ISA & native Apple AIR compilation pipeline
+│   ├── 04-houji-kmd-abi.md           # IOAcceleratorES / AGXDeviceUserClient KMD ABI v2 spec
+│   ├── 05-roadmap-and-bringup.md     # Milestone status (v0.1-alpha) & future GPU roadmap
+│   ├── 06-build-and-usage.md         # Full build, packaging, deployment & runtime guide
+│   └── 07-porting-other-gpus.md      # Architecture split & guide for new GPU branches
+├── include/snapmetal/                # Public/internal C++20 headers
+├── src/
+│   ├── compiler/                     # MetallibReader, BitcodeAirReader, SnapIR, IR3 Codegen
+│   ├── ios/snapmetal_metal_bundle.mm # Native ObjC++ MTLDevice/SPI plugin bundle
+│   └── *.cpp                         # PM4 encoder, A750 3D/context, Apple8 engines, GMEM, runtime, KMD
+├── tests/                            # 8 self-contained host test suites (ctest)
+├── scripts/                          # Bundle packaging, iOS CMake helper, probe & perf log parser
+└── tools/
+    ├── snapmetal_airc.cpp            # Offline AIR/metallib -> SnapIR -> IR3 CLI compiler
+    ├── snapmetal_probe.cpp           # KMD ABI v2 mock/hardware self-test probe
+    ├── snapmetal-perf/               # SnapMetalPerf 120 Hz full-scene UI & thermal profiler app
+    └── snapmetal-diag/               # SnapMetalDiag 64-test on-device Metal correctness app
+```
+
+---
+
+## Disclaimer / 免责声明
+
+SnapMetal (`v0.1-alpha`) is **experimental research software** provided **"AS IS"** under the [MIT License](LICENSE) with **no warranty of any kind**. Running bare-metal GPU drivers and custom system bundles on physical devices carries risks of crashes, overheating, data loss, or hardware damage. This project is **not affiliated with Apple Inc., Qualcomm Incorporated, or Xiaomi Corp.**, and contains **zero proprietary Apple/Qualcomm binaries, SDKs, or firmware**.
+
+Please read the complete **[`DISCLAIMER.md`](DISCLAIMER.md)** before building or running this software.
