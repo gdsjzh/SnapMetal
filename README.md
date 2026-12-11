@@ -1,7 +1,7 @@
-# SnapMetal (`v0.1-alpha` — Branch: `adreno750`)
+# SnapMetal (`v0.2-alpha` — Branch: `adreno750`)
 
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
-[![Release](https://img.shields.io/badge/version-v0.1--alpha-orange.svg)](#)
+[![Release](https://img.shields.io/badge/version-v0.2--alpha-orange.svg)](#)
 [![Primary Branch](https://img.shields.io/badge/branch-adreno750-green.svg)](#branch-strategy--porting-to-other-gpus)
 [![Metal Family](https://img.shields.io/badge/Metal-Apple8%20(Complete)-purple.svg)](#complete-apple-8-mtlgpufamilyapple8-capabilities)
 
@@ -10,7 +10,7 @@
 The primary reference branch (**`adreno750`**) targets **Qualcomm Adreno 750 (`FD750`, `a7xx_gen3`, chip ID `0x43051401`)** (e.g., Xiaomi 14 / SM8650 running native iOS 27 `24A446` `arm64e`), delivering **complete Apple 8 (`MTLGPUFamilyApple8`) GPU capabilities**, native `AIR → SnapIR → A750 IR3` single-pass compilation, hardware GMEM + VSC binning, and 120 Hz desktop/UI rendering.
 
 > **SnapMetal** 是一个从零构建、单层直连、零中间转译层的原生 **Metal** GPU 驱动与着色器编译器（**零 Vulkan / 零 Turnip / 零 SPIR-V / 零 NIR / 零 metal2vulkan / 零 AdrenoMetal**）。
-> 当前主分支 **`adreno750`**（首发版本 **`v0.1-alpha`**）完整适配高通 **Adreno 750 (`FD750`, SM8650)**，提供**完备的 Apple 8 (`MTLGPUFamilyApple8`) 能力**；同时开放其他 GPU/SoC 适配分支，欢迎社区与 AI Agent 协同移植。
+> 当前主分支 **`adreno750`**（当前版本 **`v0.2-alpha`**，首发 `v0.1-alpha`）完整适配高通 **Adreno 750 (`FD750`, SM8650)**，提供**完备的 Apple 8 (`MTLGPUFamilyApple8`) 能力**；同时开放其他 GPU/SoC 适配分支，欢迎社区与 AI Agent 协同移植。
 
 ---
 
@@ -52,7 +52,7 @@ CoreAnimation / QuartzCore / RenderBox / SwiftUI / Metal Apps
 
 SnapMetal on the **`adreno750`** branch implements **complete Apple 8 (`MTLGPUFamilyApple8`)** functionality required by modern iOS system compositors (`backboardd`, `SpringBoard`, `QuartzCore`, `RenderBox`, `CoreUI`, `PaperBoardUI`, `SwiftUI`) and Metal applications:
 
-| Capability Area | Implemented Support in `v0.1-alpha` (`adreno750`) |
+| Capability Area | Implemented Support in `v0.2-alpha` (`adreno750`) |
 | --- | --- |
 | **Shader Compiler** | Zero-dependency in-process `MTLB` / LLVM AIR bitcode decoder → `SnapIR` → Adreno 750 `IR3` (`cat0–cat6`), helper-function inlining, native FP16 (`hrN`) without redundant casts, FMA fusion (`mad.f16`/`mad.f32`), `(ss)`/`(sy)` hazard barriers, persistent versioned disk IR3 cache (`v3515`) |
 | **Apple 8 Tile & Imageblock** | Native `MTLTileRenderPipelineDescriptor` + `dispatchThreadsPerTile`, `imageblock_data` / `imageblock_slice` with runtime bounds clamping, tile barrier compaction (`start_compact_barrier`), `MTLStorageModeMemoryless` zero-split GMEM passes |
@@ -67,7 +67,7 @@ SnapMetal on the **`adreno750`** branch implements **complete Apple 8 (`MTLGPUFa
 
 ## Branch Strategy & Porting to Other GPUs
 
-- **`adreno750` (Current Primary Branch, tagged `v0.1-alpha`)**: Complete reference implementation for Qualcomm Adreno 750 (`FD750`, `a7xx_gen3`, SM8650).
+- **`adreno750` (Current Primary Branch, tagged `v0.2-alpha`)**: Complete reference implementation for Qualcomm Adreno 750 (`FD750`, `a7xx_gen3`, SM8650).
 - **Open Porting Branches (Community & AI-Agent Contributions Welcome!)**:
   We are actively preparing to open dedicated branches for other GPUs and SoCs:
   - `adreno740` / `adreno730` / `adreno725` (Qualcomm A7xx Gen1/Gen2)
@@ -155,7 +155,7 @@ See **[`docs/06-build-and-usage.md`](docs/06-build-and-usage.md)** and **[`AGENT
 │   ├── 02-adreno750-hardware-spec.md # Adreno 750 (FD750 / a7xx_gen3) registers & PM4 spec
 │   ├── 03-ir3-isa-and-air-compiler.md# Adreno IR3 ISA & native Apple AIR compilation pipeline
 │   ├── 04-houji-kmd-abi.md           # IOAcceleratorES / AGXDeviceUserClient KMD ABI v2 spec
-│   ├── 05-roadmap-and-bringup.md     # Milestone status (v0.1-alpha) & future GPU roadmap
+│   ├── 05-roadmap-and-bringup.md     # Milestone status (v0.1/v0.2-alpha) & future GPU roadmap
 │   ├── 06-build-and-usage.md         # Full build, packaging, deployment & runtime guide
 │   └── 07-porting-other-gpus.md      # Architecture split & guide for new GPU branches
 ├── include/snapmetal/                # Public/internal C++20 headers
@@ -176,6 +176,6 @@ See **[`docs/06-build-and-usage.md`](docs/06-build-and-usage.md)** and **[`AGENT
 
 ## Disclaimer / 免责声明
 
-SnapMetal (`v0.1-alpha`) is **experimental research software** provided **"AS IS"** under the [MIT License](LICENSE) with **no warranty of any kind**. Running bare-metal GPU drivers and custom system bundles on physical devices carries risks of crashes, overheating, data loss, or hardware damage. This project is **not affiliated with Apple Inc., Qualcomm Incorporated, or Xiaomi Corp.**, and contains **zero proprietary Apple/Qualcomm binaries, SDKs, or firmware**.
+SnapMetal (`v0.2-alpha`) is **experimental research software** provided **"AS IS"** under the [MIT License](LICENSE) with **no warranty of any kind**. Running bare-metal GPU drivers and custom system bundles on physical devices carries risks of crashes, overheating, data loss, or hardware damage. This project is **not affiliated with Apple Inc., Qualcomm Incorporated, or Xiaomi Corp.**, and contains **zero proprietary Apple/Qualcomm binaries, SDKs, or firmware**.
 
 Please read the complete **[`DISCLAIMER.md`](DISCLAIMER.md)** before building or running this software.

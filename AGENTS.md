@@ -1,4 +1,4 @@
-# AGENTS.md — AI Agent Operational Playbook for SnapMetal (`v0.1-alpha` / `adreno750`)
+# AGENTS.md — AI Agent Operational Playbook for SnapMetal (`v0.2-alpha` / `adreno750`)
 
 > **Target Audience**: Autonomous AI coding agents and engineers operating with a reasoning/thinking model inside a full coding harness (shell, CMake, Clang/Xcode, LLVM, Python 3, disassembler, device tools).
 >
@@ -8,7 +8,7 @@
 
 ## 1. Project Identity & Current Branch
 
-- **Project**: SnapMetal (`v0.1-alpha`) — Single-layer native Metal GPU driver + `AIR → SnapIR → IR3` compiler.
+- **Project**: SnapMetal (`v0.2-alpha`) — Single-layer native Metal GPU driver + `AIR → SnapIR → IR3` compiler.
 - **Primary Branch**: `adreno750` (Qualcomm Adreno 750 / `FD750` / `a7xx_gen3` / SM8650, **complete `MTLGPUFamilyApple8` support**).
 - **Strict Non-Goals (NEVER introduce)**: Vulkan, Turnip, SPIR-V, NIR, `metal2vulkan`, `AdrenoMetal`, or any multi-layer API translation wrapper.
 - **Porting Branches**: Other GPU ports (e.g., `adreno740`, `adreno830`, `mali-*`) belong on separate branches; see [`docs/07-porting-other-gpus.md`](docs/07-porting-other-gpus.md).

@@ -553,7 +553,8 @@ public:
                                         const gmem::GmemPlan& plan,
                                         uint32_t bin_x,
                                         uint32_t bin_y,
-                                        const VscBinningBuffers& vsc) noexcept;
+                                        const VscBinningBuffers& vsc,
+                                        bool skip_leading_wfi = false) noexcept;
     static bool emit_gmem_tile_pass_begin(Pm4Stream& s,
                                           const RenderPassTargetDesc& pass,
                                           const gmem::GmemPlan& plan,

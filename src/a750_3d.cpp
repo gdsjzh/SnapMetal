@@ -1762,6 +1762,13 @@ bool A750GraphicsEncoder::emit_begin_render_pass_sysmem(Pm4Stream& s,
         cur_ccu_dirty = false;
         ran_a2d_clear = true;
     }
+    if (ran_a2d_clear && pass.uses_fb_fetch) {
+        // emit_a2d_solid_fill ends with CcuFlushColor [+ CcuFlushDepth] + WFI while keeping UCHE warm
+        // for normal passes. For Sysmem fb_fetch (`SF`) passes, invalidate UCHE + WFI immediately so
+        // Draw 0 `isaml` never samples stale UCHE lines over the freshly A2D-cleared attachment!
+        if (!s.emit_event_write7(A7xxEvent::CacheInvalidate7)) return false;
+        if (!s.emit_wait_for_idle()) return false;
+    }
 
     // Step 2: Configure sysmem target geometry, sysmem flags, and enter RM6_DIRECT_RENDER.
     if (!s.emit_reg(regs::kGrasScWindowScissorTl, xy_pack(0u, 0u))) return false;
@@ -1772,10 +1779,10 @@ bool A750GraphicsEncoder::emit_begin_render_pass_sysmem(Pm4Stream& s,
     if (!s.emit_reg(regs::kRbWindowOffset, 0u)) return false;
     if (!s.emit_reg(regs::kTpl1WindowOffset, 0u)) return false;
     if (!s.emit_reg(regs::kSpWindowOffset, 0u)) return false;
-    // Per a6xx.xml, bypass/Sysmem coherent blending & ROG use FLUSH_PER_OVERLAP_AND_OVERWRITE (1).
-    const uint32_t single_prim =
-        (pass.uses_rog || pass.uses_fb_fetch) ? (1u << 3u) /* FLUSH_PER_OVERLAP_AND_OVERWRITE */ : 0u;
-    if (!s.emit_reg(regs::kGrasScCntl, 2u /* CCUSINGLECACHELINESIZE=2 */ | single_prim)) {
+    // Initialize SINGLE_PRIM_MODE = 0 (normal RB pipelining) at pass prologue; per-draw/per-pipeline
+    // scoping in emit_bind_pipeline_core (SDS Group 0) and draw-state flush enables FLUSH_PER_OVERLAP
+    // (3) / FLUSH_PER_OVERLAP_AND_OVERWRITE (1) ONLY on draws that actually use fb_fetch or ROG!
+    if (!s.emit_reg(regs::kGrasScCntl, 2u /* CCUSINGLECACHELINESIZE=2 */)) {
         return false;
     }
     if (!emit_msaa_state(s, 1u)) return false;
@@ -2126,6 +2133,8 @@ bool A750GraphicsEncoder::emit_end_vsc_binning(Pm4Stream& s, uint64_t vis_scratc
         if (!s.emit_wait_mem_writes()) return false;
         if (!s.emit_wait_for_me()) return false;
         if (!s.emit_mem_to_scratch_mem(32u, 0u, vis_scratch_iova)) return false;
+        // Wait for ME to finish populating CP scratch RAM before Bin 0's CP_REG_TEST reads it.
+        if (!s.emit_wait_for_me()) return false;
     }
     if (!s.emit_set_visibility_override(0u)) return false;
     if (!s.emit_set_mode(0u)) return false;
@@ -2195,12 +2204,10 @@ bool A750GraphicsEncoder::emit_begin_render_pass_gmem(Pm4Stream& s,
     if (!s.emit_reg(regs::kVfdRenderMode, 0u /* RENDERING_PASS */)) return false;
 
     // Keep SEQUENCED_THREAD_DISTRIBUTION (bit 8) = 0 (DIST_SCREEN_COORD); bit 8 = 1 forces DIST_ALL_TO_RB0!
-    // Per a6xx.xml: ROG uses FLUSH_PER_OVERLAP_AND_OVERWRITE (1), while non-ROG fb_fetch programmable
-    // blending uses FLUSH_PER_OVERLAP (3) so overlapping primitives inside one draw never race on GMEM!
-    const uint32_t single_prim =
-        pass.uses_rog ? (1u << 3u) /* FLUSH_PER_OVERLAP_AND_OVERWRITE */
-                      : (pass.uses_fb_fetch ? (3u << 3u) /* FLUSH_PER_OVERLAP */ : 0u);
-    if (!s.emit_reg(regs::kGrasScCntl, 2u /* CCUSINGLECACHELINESIZE=2 */ | single_prim)) {
+    // Initialize SINGLE_PRIM_MODE = 0 (normal RB pipelining) at GMEM pass prologue so 3D unresolve
+    // blits and non-fb_fetch draws never stall on FLUSH_PER_OVERLAP; ROG (1) and fb_fetch (3) are
+    // scoped strictly per-pipeline/per-draw via emit_bind_pipeline_core (SDS Group 0) & draw flush!
+    if (!s.emit_reg(regs::kGrasScCntl, 2u /* CCUSINGLECACHELINESIZE=2 */)) {
         return false;
     }
     if (!emit_msaa_state(s, std::max<uint8_t>(1u, pass.msaa_samples))) return false;
@@ -2242,7 +2249,8 @@ bool A750GraphicsEncoder::emit_gmem_tile_bind_vsc(Pm4Stream& s,
                                                   const gmem::GmemPlan& plan,
                                                   uint32_t bin_x,
                                                   uint32_t bin_y,
-                                                  const VscBinningBuffers& vsc) noexcept {
+                                                  const VscBinningBuffers& vsc,
+                                                  bool skip_leading_wfi) noexcept {
     if (!plan.valid || bin_x >= plan.num_bins_x || bin_y >= plan.num_bins_y ||
         vsc.draw_stream_iova == 0u || vsc.num_pipes == 0u) {
         return false;
@@ -2261,9 +2269,12 @@ bool A750GraphicsEncoder::emit_gmem_tile_bind_vsc(Pm4Stream& s,
     const uint32_t vsc_size = actual_pw * actual_ph;
     if (pipe_idx >= vsc.num_pipes) return true;
     // CP_SET_BIN_DATA5_OFFSET writes non-context PC_VIS_STREAM_CNTL (0x9e11) and
-    // PC_{P,D}VIS_STREAM_BIN_BASE (0x9e12..0x9e15): drain PC via WFI + WFM first!
-    if (!s.emit_wait_for_idle()) return false;
-    if (!s.emit_wait_for_me()) return false;
+    // PC_{P,D}VIS_STREAM_BIN_BASE (0x9e12..0x9e15): drain PC via WFI + WFM first unless
+    // the caller already drained PC with WFI + WFM immediately prior (e.g. post-unresolve)!
+    if (!skip_leading_wfi) {
+        if (!s.emit_wait_for_idle()) return false;
+        if (!s.emit_wait_for_me()) return false;
+    }
     if (!s.emit_set_mode(0u)) return false;
     const uint32_t abs_mask = 1u << (slot & 31u);
     const uint32_t draw_off = pipe_idx * vsc.draw_stream_stride;
@@ -2416,11 +2427,20 @@ bool A750GraphicsEncoder::emit_gmem_tile_pass_begin(Pm4Stream& s,
     // are NEVER issued via `BLIT_EVENT_LOAD(3)` (which deadlocks CCU/UCHE/LRZ on A750); the runtime
     // executes an in-bin 3D unresolve draw instead!
     if (total_load_clear_ops > 0u) {
+        auto align_up_u32 = [](uint32_t v, uint32_t a) noexcept -> uint32_t {
+            return (v + (a - 1u)) & ~(a - 1u);
+        };
+        // Adreno A750 GMEM BLIT_EVENT_CLEAR must cover the exact same 16x4-aligned resolve window
+        // that emit_gmem_tile_pass_resolve() stores back to RAM (clamped to the current bin), so
+        // right/bottom padding pixels on non-16x4 targets (e.g. 488x130 Liquid Glass tags, 770x770
+        // Compass dial) never retain stale GMEM SRAM garbage that corrupts UBWC edge blocks!
+        const uint32_t clr_x1 = std::min(x0 + plan.bin_w, align_up_u32(x1 + 1u, 16u)) - 1u;
+        const uint32_t clr_y1 = std::min(y0 + plan.bin_h, align_up_u32(y1 + 1u, 4u)) - 1u;
         const uint32_t resolve_bin_size =
             ((plan.bin_w >> 5u) & 0x3fu) | (((plan.bin_h >> 4u) & 0x7fu) << 8u);
         if (!s.emit_reg(regs::kRbResolveCntl0, 0u) ||
             !s.emit_reg(regs::kRbResolveCntl1, xy_pack(x0, y0)) ||
-            !s.emit_reg(regs::kRbResolveCntl2, xy_pack(x1, y1)) ||
+            !s.emit_reg(regs::kRbResolveCntl2, xy_pack(clr_x1, clr_y1)) ||
             !s.emit_reg(regs::kRbResolveCntl3, resolve_bin_size) ||
             !s.emit_reg(regs::kRbResolveWindowOffset, xy_pack(x0, y0))) {
             return false;
@@ -2888,6 +2908,9 @@ bool A750GraphicsEncoder::emit_end_render_pass_gmem(Pm4Stream& s, bool has_depth
     if (!s.emit_event_write7(A7xxEvent::CacheInvalidate7)) return false;
     if (!s.emit_event_write7(A7xxEvent::CcuInvalidateColor)) return false;
     if (has_depth_stencil && !s.emit_event_write7(A7xxEvent::CcuInvalidateDepth)) return false;
+    // A750 CP_EVENT_WRITE7(CacheInvalidate7) is async at CP; drain with trailing WFI before
+    // subsequent Compute backdrop_capture/variable_blur, shadow-bounce 3D copy, or Sysmem sampling!
+    if (!s.emit_wait_for_idle()) return false;
     // Restore FD750 Sysmem CCU / VPC_ATTR_BUF / RB defaults so subsequent Sysmem or A2D passes
     // never execute with GMEM CCU offsets, GMEM RB_CNTL, or CLEAR_MODE_GMEM left active.
     constexpr uint32_t kSysmemRbCntl = (1u << 21u) | (3u << 22u);
@@ -3377,6 +3400,17 @@ bool A750GraphicsEncoder::emit_bind_pipeline_core(Pm4Stream& s,
     const uint32_t init_tex_cntl =
         (!any_bary ? (1u << 3u) : 0u) | (0x1ffu << 6u) | (0x1ffu << 16u);
     if (!s.emit_reg(regs::kSpPsInitialTexLoadCntl, init_tex_cntl)) return false;
+    // Scope GRAS_SC_CNTL.SINGLE_PRIM_MODE per pipeline (inside SDS Group 0 when SDS is active!)
+    // so only ROG (1) / fb_fetch (3) pipelines enable primitive overlap flushing while normal
+    // RB-blended draws & unresolve blits stay at SINGLE_PRIM_MODE=0 (full RB pipelining), and
+    // VSC culling / CP_SKIP_IB2 never lose GRAS_SC_CNTL state!
+    const uint32_t single_prim =
+        (fs.uses_rog_attachment || fs.uses_rog_buffer)
+            ? (1u << 3u) /* FLUSH_PER_OVERLAP_AND_OVERWRITE */
+            : ((fs.fb_fetch_mask != 0u) ? (3u << 3u) /* FLUSH_PER_OVERLAP */ : 0u);
+    if (!s.emit_reg(regs::kGrasScCntl, 2u /* CCUSINGLECACHELINESIZE=2 */ | single_prim)) {
+        return false;
+    }
     if (pipe.uses_hw_rt) {
         // Adreno 750 requires MODE = 0 (0x200 = kCpMarkerShaderUsesRt) so active GMEM/VSC
         // render mode is never clobbered mid-bin.

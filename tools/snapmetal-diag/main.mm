@@ -38,6 +38,66 @@ static float fp16_to_f32(uint16_t h) {
     return out;
 }
 
+static uint16_t f32_to_fp16(float value) {
+    uint32_t f = 0;
+    memcpy(&f, &value, 4);
+    uint32_t sign = (f >> 16) & 0x8000u;
+    int32_t exp = (int32_t)((f >> 23) & 0xffu) - 127 + 15;
+    uint32_t mant = f & 0x7fffffu;
+    if (exp <= 0) {
+        if (exp < -10) return (uint16_t)sign;
+        mant = (mant | 0x800000u) >> (1 - exp);
+        return (uint16_t)(sign | ((mant + 0x1000u) >> 13));
+    }
+    if (exp >= 31) return (uint16_t)(sign | 0x7c00u);
+    return (uint16_t)(sign | ((uint32_t)exp << 10) | ((mant + 0x1000u) >> 13));
+}
+
+static std::vector<RGBA> read_full_rgba16f(id<MTLDevice> dev, id<MTLCommandQueue> q,
+                                           id<MTLTexture> tex, NSUInteger w, NSUInteger h,
+                                           NSUInteger mip = 0) {
+    std::vector<RGBA> out(w * h);
+    if (!tex || w == 0 || h == 0) return out;
+    NSUInteger bpr = ((w * 8u) + 255u) & ~255u;
+    std::vector<uint8_t> raw(bpr * h, 0u);
+    if (tex.storageMode == MTLStorageModePrivate) {
+        id<MTLBuffer> buf = [dev newBufferWithLength:bpr * h options:MTLResourceStorageModeShared];
+        id<MTLCommandBuffer> cb = [q commandBuffer];
+        id<MTLBlitCommandEncoder> bl = [cb blitCommandEncoder];
+        [bl copyFromTexture:tex sourceSlice:0 sourceLevel:mip
+               sourceOrigin:MTLOriginMake(0, 0, 0) sourceSize:MTLSizeMake(w, h, 1)
+                   toBuffer:buf destinationOffset:0 destinationBytesPerRow:bpr
+           destinationBytesPerImage:bpr * h];
+        [bl endEncoding];
+        [cb commit];
+        [cb waitUntilCompleted];
+        memcpy(raw.data(), buf.contents, raw.size());
+    } else {
+        [tex getBytes:raw.data() bytesPerRow:bpr fromRegion:MTLRegionMake2D(0, 0, w, h) mipmapLevel:mip];
+    }
+    for (NSUInteger y = 0; y < h; ++y) {
+        const uint16_t *row = (const uint16_t *)(raw.data() + y * bpr);
+        for (NSUInteger x = 0; x < w; ++x) {
+            out[y * w + x] = {fp16_to_f32(row[x * 4 + 0]), fp16_to_f32(row[x * 4 + 1]),
+                              fp16_to_f32(row[x * 4 + 2]), fp16_to_f32(row[x * 4 + 3])};
+        }
+    }
+    return out;
+}
+
+static void upload_full_rgba16f(id<MTLTexture> tex, NSUInteger w, NSUInteger h,
+                                NSUInteger mip, const std::vector<RGBA> &pixels) {
+    std::vector<uint16_t> raw(w * h * 4u, 0u);
+    for (NSUInteger i = 0; i < w * h; ++i) {
+        raw[i * 4 + 0] = f32_to_fp16(pixels[i].r);
+        raw[i * 4 + 1] = f32_to_fp16(pixels[i].g);
+        raw[i * 4 + 2] = f32_to_fp16(pixels[i].b);
+        raw[i * 4 + 3] = f32_to_fp16(pixels[i].a);
+    }
+    [tex replaceRegion:MTLRegionMake2D(0, 0, w, h) mipmapLevel:mip
+             withBytes:raw.data() bytesPerRow:w * 8u];
+}
+
 static float xr10_to_f32(uint32_t u10) {
     // Apple XR10: (val - 384) / 510.0
     return ((float)u10 - 384.0f) / 510.0f;
@@ -1849,6 +1909,776 @@ static id<MTLSamplerState> make_linear_sampler(id<MTLDevice> dev) {
                             record("S15_IOSurface_RT_Sysmem_Inplace", false, @"IOSurfaceCreate nil");
                         }
                     }
+                }
+            }
+        }
+
+        // ====================================================================
+        // D01..D07: Full-Buffer CPU-Reference Regression & Diagnostics Suite
+        // Every single pixel/entry is compared against exact CPU reference!
+        // ====================================================================
+        {
+            auto compare_full_img = [](const std::vector<RGBA> &got, const std::vector<RGBA> &exp,
+                                       NSUInteger w, NSUInteger h, float tol,
+                                       float *outMaxErr, NSUInteger *outBadCnt,
+                                       NSUInteger *outBadX, NSUInteger *outBadY) -> bool {
+                float maxE = 0.0f;
+                NSUInteger bad = 0, bx = 0, by = 0;
+                for (NSUInteger y = 0; y < h; ++y) {
+                    for (NSUInteger x = 0; x < w; ++x) {
+                        const RGBA &g = got[y * w + x];
+                        const RGBA &e = exp[y * w + x];
+                        bool finite = std::isfinite(g.r) && std::isfinite(g.g) &&
+                                      std::isfinite(g.b) && std::isfinite(g.a);
+                        float d = finite
+                            ? std::max({std::fabs(g.r - e.r), std::fabs(g.g - e.g),
+                                        std::fabs(g.b - e.b), std::fabs(g.a - e.a)})
+                            : 999.0f;
+                        if (d > maxE) maxE = d;
+                        if (!finite || d > tol) {
+                            if (bad == 0) { bx = x; by = y; }
+                            ++bad;
+                        }
+                    }
+                }
+                if (outMaxErr) *outMaxErr = maxE;
+                if (outBadCnt) *outBadCnt = bad;
+                if (outBadX) *outBadX = bx;
+                if (outBadY) *outBadY = by;
+                return bad == 0;
+            };
+
+            id<MTLFunction> vsFull = [lib newFunctionWithName:@"vs_fullscreen"];
+
+            // --- D01_SeparableXYBlur: dynamic UBO slice_size with LocalSize < slice_size ---
+            {
+                struct D01BlurUniforms {
+                    uint16_t slice_w, slice_h;
+                    int16_t  axis_x, axis_y;
+                    uint32_t tex_w, tex_h;
+                    float    weights[11];
+                };
+                const NSUInteger W = 128, H = 96;
+                id<MTLFunction> fn = [lib newFunctionWithName:@"cs_d01_sep_blur_ib"];
+                id<MTLComputePipelineState> cps = fn ? [dev newComputePipelineStateWithFunction:fn error:&err] : nil;
+                if (!cps) {
+                    record("D01_SeparableXYBlur", false, [NSString stringWithFormat:@"cps nil: %@", err]);
+                } else {
+                    std::vector<RGBA> src(W * H);
+                    for (NSUInteger y = 0; y < H; ++y) {
+                        for (NSUInteger x = 0; x < W; ++x) {
+                            float chk = (((x >> 2) ^ (y >> 2)) & 1) ? 0.85f : 0.10f;
+                            float vstep = (x >= 64) ? 0.75f : 0.15f;
+                            float hstep = (y >= 48) ? 0.80f : 0.20f;
+                            float ramp = (float)(x + y) / (float)(W + H);
+                            src[y * W + x] = {chk, vstep, hstep, 0.25f + 0.70f * ramp};
+                        }
+                    }
+                    D01BlurUniforms ux{};
+                    ux.slice_w = 16; ux.slice_h = 16;
+                    ux.axis_x = 1; ux.axis_y = 0;
+                    ux.tex_w = (uint32_t)W; ux.tex_h = (uint32_t)H;
+                    float wsum = 0.0f;
+                    for (int k = -5; k <= 5; ++k) {
+                        ux.weights[k + 5] = std::exp(-0.5f * (float)(k * k) / (2.5f * 2.5f));
+                        wsum += ux.weights[k + 5];
+                    }
+                    for (int i = 0; i < 11; ++i) ux.weights[i] /= wsum;
+                    D01BlurUniforms uy = ux;
+                    uy.axis_x = 0; uy.axis_y = 1;
+
+                    id<MTLTexture> srcTex = make_tex(dev, MTLPixelFormatRGBA16Float, W, H);
+                    id<MTLTexture> midTex = make_tex(dev, MTLPixelFormatRGBA16Float, W, H);
+                    id<MTLTexture> outTex = make_tex(dev, MTLPixelFormatRGBA16Float, W, H);
+                    upload_full_rgba16f(srcTex, W, H, 0, src);
+
+                    id<MTLCommandBuffer> cb = [q commandBuffer];
+                    id<MTLComputeCommandEncoder> ce = [cb computeCommandEncoder];
+                    // Pass 1 (X): LocalSize=(8,16) < imageblock/slice=(16,16)!
+                    [ce setComputePipelineState:cps];
+                    [ce setImageblockWidth:16 height:16];
+                    [ce setTexture:srcTex atIndex:0];
+                    [ce setTexture:midTex atIndex:1];
+                    [ce setBytes:&ux length:sizeof(ux) atIndex:0];
+                    [ce dispatchThreadgroups:MTLSizeMake(W / 16, H / 16, 1)
+                       threadsPerThreadgroup:MTLSizeMake(8, 16, 1)];
+                    // Pass 2 (Y): LocalSize=(16,8) < imageblock/slice=(16,16)!
+                    [ce setImageblockWidth:16 height:16];
+                    [ce setTexture:midTex atIndex:0];
+                    [ce setTexture:outTex atIndex:1];
+                    [ce setBytes:&uy length:sizeof(uy) atIndex:0];
+                    [ce dispatchThreadgroups:MTLSizeMake(W / 16, H / 16, 1)
+                       threadsPerThreadgroup:MTLSizeMake(16, 8, 1)];
+                    [ce endEncoding];
+                    [cb commit];
+                    [cb waitUntilCompleted];
+
+                    std::vector<RGBA> refMid(W * H), refOut(W * H);
+                    for (NSUInteger y = 0; y < H; ++y) {
+                        for (NSUInteger x = 0; x < W; ++x) {
+                            RGBA a{};
+                            for (int k = -5; k <= 5; ++k) {
+                                int sx = std::clamp((int)x + k, 0, (int)W - 1);
+                                const RGBA &p = src[y * W + (NSUInteger)sx];
+                                float wt = ux.weights[k + 5];
+                                a.r += wt * p.r; a.g += wt * p.g; a.b += wt * p.b; a.a += wt * p.a;
+                            }
+                            refMid[y * W + x] = a;
+                        }
+                    }
+                    for (NSUInteger y = 0; y < H; ++y) {
+                        for (NSUInteger x = 0; x < W; ++x) {
+                            RGBA a{};
+                            for (int k = -5; k <= 5; ++k) {
+                                int sy = std::clamp((int)y + k, 0, (int)H - 1);
+                                const RGBA &p = refMid[(NSUInteger)sy * W + x];
+                                float wt = uy.weights[k + 5];
+                                a.r += wt * p.r; a.g += wt * p.g; a.b += wt * p.b; a.a += wt * p.a;
+                            }
+                            refOut[y * W + x] = a;
+                        }
+                    }
+                    auto gotMid = read_full_rgba16f(dev, q, midTex, W, H);
+                    auto gotOut = read_full_rgba16f(dev, q, outTex, W, H);
+                    float maxMid = 0, maxOut = 0;
+                    NSUInteger badMid = 0, badOut = 0, mx = 0, my = 0, ox = 0, oy = 0;
+                    bool okMid = compare_full_img(gotMid, refMid, W, H, 0.02f, &maxMid, &badMid, &mx, &my);
+                    bool okOut = compare_full_img(gotOut, refOut, W, H, 0.02f, &maxOut, &badOut, &ox, &oy);
+                    record("D01_SeparableXYBlur", okMid && okOut,
+                           [NSString stringWithFormat:@"px=%lu X(maxE=%.4f bad=%lu@%lu,%lu) XY(maxE=%.4f bad=%lu@%lu,%lu)",
+                            (unsigned long)(W * H), maxMid, (unsigned long)badMid, (unsigned long)mx, (unsigned long)my,
+                            maxOut, (unsigned long)badOut, (unsigned long)ox, (unsigned long)oy]);
+                }
+            }
+
+            // --- D02_SimdBlurHalf4Dynamic: dynamic-delta U16 shfl (Compute H/V + Tile H) ---
+            {
+                struct D02SimdUniforms {
+                    int16_t  src_off_x, src_off_y;
+                    int16_t  fill_off_x, fill_off_y;
+                    uint16_t horiz;
+                    uint16_t gain_f16;
+                    uint16_t tex_w, tex_h;
+                };
+                const NSUInteger W = 128, H = 128;
+                id<MTLFunction> fnCs = [lib newFunctionWithName:@"cs_d02_simd_blur_half4"];
+                id<MTLFunction> fnTs = [lib newFunctionWithName:@"ts_d02_simd_blur_half4"];
+                id<MTLComputePipelineState> cps = fnCs ? [dev newComputePipelineStateWithFunction:fnCs error:&err] : nil;
+                MTLTileRenderPipelineDescriptor *tpd = [[MTLTileRenderPipelineDescriptor alloc] init];
+                tpd.tileFunction = fnTs;
+                tpd.colorAttachments[0].pixelFormat = MTLPixelFormatRGBA16Float;
+                tpd.threadgroupSizeMatchesTileSize = YES;
+                id<MTLRenderPipelineState> tps = fnTs ? [dev newRenderPipelineStateWithTileDescriptor:tpd options:0 reflection:nil error:&err] : nil;
+                if (!cps || !tps) {
+                    record("D02_SimdBlurHalf4Dynamic", false, [NSString stringWithFormat:@"pipe nil: %@", err]);
+                } else {
+                    std::vector<RGBA> src(W * H);
+                    for (NSUInteger y = 0; y < H; ++y) {
+                        for (NSUInteger x = 0; x < W; ++x) {
+                            float r = ((x % 17) < 5) ? 0.90f : 0.12f;
+                            float g = ((y % 19) < 6) ? 0.85f : 0.15f;
+                            float b = (float)((x * 3 + y * 5) & 63) / 63.0f;
+                            float a = 0.20f + 0.75f * (float)(((x ^ y) & 15)) / 15.0f;
+                            src[y * W + x] = {r, g, b, a};
+                        }
+                    }
+                    uint16_t w16[23]{};
+                    float wf[23]{}, wsum = 0.0f;
+                    for (int i = 0; i < 23; ++i) {
+                        float d = (float)(i - 11);
+                        wf[i] = std::exp(-0.5f * d * d / (4.5f * 4.5f));
+                        wsum += wf[i];
+                    }
+                    for (int i = 0; i < 23; ++i) {
+                        wf[i] /= wsum;
+                        w16[i] = f32_to_fp16(wf[i]);
+                        wf[i] = fp16_to_f32(w16[i]);
+                    }
+                    const float gainF = fp16_to_f32(f32_to_fp16(0.95f));
+                    D02SimdUniforms uH{-11, 0, 32, 0, 1, f32_to_fp16(0.95f), (uint16_t)W, (uint16_t)H};
+                    D02SimdUniforms uV{0, -11, 0, 32, 0, f32_to_fp16(0.95f), (uint16_t)W, (uint16_t)H};
+
+                    id<MTLTexture> srcTex = make_tex(dev, MTLPixelFormatRGBA16Float, W, H);
+                    id<MTLTexture> dstH = make_tex(dev, MTLPixelFormatRGBA16Float, W, H);
+                    id<MTLTexture> dstV = make_tex(dev, MTLPixelFormatRGBA16Float, W, H);
+                    id<MTLTexture> tileH = make_tex(dev, MTLPixelFormatRGBA16Float, W, H);
+                    upload_full_rgba16f(srcTex, W, H, 0, src);
+
+                    id<MTLCommandBuffer> cb = [q commandBuffer];
+                    {
+                        id<MTLComputeCommandEncoder> ce = [cb computeCommandEncoder];
+                        [ce setComputePipelineState:cps];
+                        [ce setImageblockWidth:32 height:32];
+                        [ce setTexture:srcTex atIndex:0];
+                        [ce setTexture:dstH atIndex:1];
+                        [ce setBytes:&uH length:sizeof(uH) atIndex:0];
+                        [ce setBytes:w16 length:sizeof(w16) atIndex:1];
+                        [ce dispatchThreadgroups:MTLSizeMake(W / 32, H / 32, 1)
+                           threadsPerThreadgroup:MTLSizeMake(32, 32, 1)];
+                        [ce setTexture:dstV atIndex:1];
+                        [ce setBytes:&uV length:sizeof(uV) atIndex:0];
+                        [ce dispatchThreadgroups:MTLSizeMake(W / 32, H / 32, 1)
+                           threadsPerThreadgroup:MTLSizeMake(32, 32, 1)];
+                        [ce endEncoding];
+                    }
+                    {
+                        MTLRenderPassDescriptor *rp = [MTLRenderPassDescriptor renderPassDescriptor];
+                        rp.colorAttachments[0].texture = tileH;
+                        rp.colorAttachments[0].loadAction = MTLLoadActionClear;
+                        rp.colorAttachments[0].clearColor = MTLClearColorMake(0, 0, 0, 0);
+                        rp.colorAttachments[0].storeAction = MTLStoreActionStore;
+                        rp.tileWidth = 32;
+                        rp.tileHeight = 32;
+                        id<MTLRenderCommandEncoder> re = [cb renderCommandEncoderWithDescriptor:rp];
+                        [re setRenderPipelineState:tps];
+                        [re setTileTexture:srcTex atIndex:0];
+                        [re setTileBytes:&uH length:sizeof(uH) atIndex:0];
+                        [re setTileBytes:w16 length:sizeof(w16) atIndex:1];
+                        [re dispatchThreadsPerTile:MTLSizeMake(32, 32, 1)];
+                        [re endEncoding];
+                    }
+                    [cb commit];
+                    [cb waitUntilCompleted];
+
+                    auto cpu_simd_blur = [&](bool horiz) -> std::vector<RGBA> {
+                        std::vector<RGBA> ref(W * H);
+                        for (NSUInteger y = 0; y < H; ++y) {
+                            for (NSUInteger x = 0; x < W; ++x) {
+                                RGBA a{};
+                                for (int i = 0; i < 23; ++i) {
+                                    int sx = (int)x + (horiz ? (i - 11) : 0);
+                                    int sy = (int)y + (horiz ? 0 : (i - 11));
+                                    RGBA p{};
+                                    if (sx >= 0 && sx < (int)W && sy >= 0 && sy < (int)H) {
+                                        p = src[(NSUInteger)sy * W + (NSUInteger)sx];
+                                    }
+                                    float wt = wf[i];
+                                    a.r += wt * p.r; a.g += wt * p.g; a.b += wt * p.b; a.a += wt * p.a;
+                                }
+                                ref[y * W + x] = {a.r * gainF, a.g * gainF, a.b * gainF, a.a};
+                            }
+                        }
+                        return ref;
+                    };
+                    auto refH = cpu_simd_blur(true);
+                    auto refV = cpu_simd_blur(false);
+                    auto gotH = read_full_rgba16f(dev, q, dstH, W, H);
+                    auto gotV = read_full_rgba16f(dev, q, dstV, W, H);
+                    auto gotTH = read_full_rgba16f(dev, q, tileH, W, H);
+                    float eH = 0, eV = 0, eT = 0;
+                    NSUInteger bH = 0, bV = 0, bT = 0, x0 = 0, y0 = 0;
+                    bool okH = compare_full_img(gotH, refH, W, H, 0.025f, &eH, &bH, &x0, &y0);
+                    bool okV = compare_full_img(gotV, refV, W, H, 0.025f, &eV, &bV, nullptr, nullptr);
+                    bool okT = compare_full_img(gotTH, refH, W, H, 0.025f, &eT, &bT, nullptr, nullptr);
+                    record("D02_SimdBlurHalf4Dynamic", okH && okV && okT,
+                           [NSString stringWithFormat:@"csH(e=%.4f b=%lu) csV(e=%.4f b=%lu) tsH(e=%.4f b=%lu)",
+                            eH, (unsigned long)bH, eV, (unsigned long)bV, eT, (unsigned long)bT]);
+                }
+            }
+
+            // --- D03_TileAvgLumaQuadMultiFmt: BGRA8, BGR5A1, RG8, RGBA16F ---
+            {
+                const uint32_t W = 64, H = 64;
+                const uint32_t QW = W / 2, QH = H / 2;
+                id<MTLFunction> fsPat = [lib newFunctionWithName:@"fs_d03_pattern"];
+                id<MTLFunction> tsAvg = [lib newFunctionWithName:@"ts_d03_avg_luma_quad"];
+                struct FmtCase { const char *tag; MTLPixelFormat fmt; float tol; };
+                FmtCase cases[4] = {
+                    {"BGRA8",  MTLPixelFormatBGRA8Unorm,  0.02f},
+                    {"BGR5A1", MTLPixelFormatBGR5A1Unorm, 0.05f},
+                    {"RG8",    MTLPixelFormatRG8Unorm,    0.02f},
+                    {"F16",    MTLPixelFormatRGBA16Float, 0.02f},
+                };
+                bool allOk = (vsFull && fsPat && tsAvg);
+                NSMutableString *det = [NSMutableString string];
+                id<MTLBuffer> quadBuf = [dev newBufferWithLength:QW * QH * 8u options:MTLResourceStorageModeShared];
+                for (int ci = 0; ci < 4 && allOk; ++ci) {
+                    MTLRenderPipelineDescriptor *rpd = [[MTLRenderPipelineDescriptor alloc] init];
+                    rpd.vertexFunction = vsFull;
+                    rpd.fragmentFunction = fsPat;
+                    rpd.colorAttachments[0].pixelFormat = cases[ci].fmt;
+                    id<MTLRenderPipelineState> rps = [dev newRenderPipelineStateWithDescriptor:rpd error:&err];
+                    MTLTileRenderPipelineDescriptor *tpd = [[MTLTileRenderPipelineDescriptor alloc] init];
+                    tpd.tileFunction = tsAvg;
+                    tpd.colorAttachments[0].pixelFormat = cases[ci].fmt;
+                    tpd.threadgroupSizeMatchesTileSize = YES;
+                    id<MTLRenderPipelineState> tps = [dev newRenderPipelineStateWithTileDescriptor:tpd options:0 reflection:nil error:&err];
+                    if (!rps || !tps) {
+                        allOk = false;
+                        [det appendFormat:@"%s:pipeNil ", cases[ci].tag];
+                        continue;
+                    }
+                    id<MTLTexture> rt = make_tex(dev, cases[ci].fmt, W, H, 1,
+                                                 MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead);
+                    memset(quadBuf.contents, 0, QW * QH * 8u);
+                    uint32_t dims[2] = {W, H};
+                    id<MTLCommandBuffer> cb = [q commandBuffer];
+                    MTLRenderPassDescriptor *rp = [MTLRenderPassDescriptor renderPassDescriptor];
+                    rp.colorAttachments[0].texture = rt;
+                    rp.colorAttachments[0].loadAction = MTLLoadActionClear;
+                    rp.colorAttachments[0].clearColor = MTLClearColorMake(0, 0, 0, 0);
+                    rp.colorAttachments[0].storeAction = MTLStoreActionStore;
+                    rp.tileWidth = 32;
+                    rp.tileHeight = 32;
+                    id<MTLRenderCommandEncoder> re = [cb renderCommandEncoderWithDescriptor:rp];
+                    [re setRenderPipelineState:rps];
+                    [re setFragmentBytes:dims length:sizeof(dims) atIndex:0];
+                    [re drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
+                    [re setRenderPipelineState:tps];
+                    [re setTileBytes:dims length:sizeof(dims) atIndex:0];
+                    [re setTileBuffer:quadBuf offset:0 atIndex:1];
+                    [re dispatchThreadsPerTile:MTLSizeMake(32, 32, 1)];
+                    [re endEncoding];
+                    [cb commit];
+                    [cb waitUntilCompleted];
+
+                    const float *got = (const float *)quadBuf.contents;
+                    float maxE = 0.0f;
+                    NSUInteger bad = 0;
+                    for (uint32_t qy = 0; qy < QH; ++qy) {
+                        for (uint32_t qx = 0; qx < QW; ++qx) {
+                            float lsum = 0.0f, asum = 0.0f;
+                            for (uint32_t dy = 0; dy < 2; ++dy) {
+                                for (uint32_t dx = 0; dx < 2; ++dx) {
+                                    uint32_t x = qx * 2 + dx, y = qy * 2 + dy;
+                                    float fx = (float)x / (float)W, fy = (float)y / (float)H;
+                                    float chk = (((x >> 2u) ^ (y >> 2u)) & 1u) ? 0.25f : 0.0f;
+                                    float r = std::clamp(0.15f + 0.60f * fx + chk, 0.0f, 1.0f);
+                                    float g = std::clamp(0.10f + 0.65f * fy + 0.15f * (float)((x + y) & 3u) / 3.0f, 0.0f, 1.0f);
+                                    float b = std::clamp(0.20f + 0.55f * (1.0f - fx) * (0.5f + 0.5f * fy), 0.0f, 1.0f);
+                                    float a = (((x >> 3u) + (y >> 3u)) & 1u) ? 1.0f : 0.0f;
+                                    if (cases[ci].fmt == MTLPixelFormatBGRA8Unorm) {
+                                        r = std::round(r * 255.0f) / 255.0f;
+                                        g = std::round(g * 255.0f) / 255.0f;
+                                        b = std::round(b * 255.0f) / 255.0f;
+                                        a = std::round(a * 255.0f) / 255.0f;
+                                    } else if (cases[ci].fmt == MTLPixelFormatBGR5A1Unorm) {
+                                        r = std::round(r * 31.0f) / 31.0f;
+                                        g = std::round(g * 31.0f) / 31.0f;
+                                        b = std::round(b * 31.0f) / 31.0f;
+                                        a = (a >= 0.5f) ? 1.0f : 0.0f;
+                                    } else if (cases[ci].fmt == MTLPixelFormatRG8Unorm) {
+                                        r = std::round(r * 255.0f) / 255.0f;
+                                        g = std::round(g * 255.0f) / 255.0f;
+                                        b = 0.0f;
+                                        a = 1.0f;
+                                    }
+                                    lsum += r * 0.2126f + g * 0.7152f + b * 0.0722f;
+                                    asum += a;
+                                }
+                            }
+                            float expL = lsum * 0.25f, expA = asum * 0.25f;
+                            float gL = got[(qy * QW + qx) * 2 + 0];
+                            float gA = got[(qy * QW + qx) * 2 + 1];
+                            float d = (std::isfinite(gL) && std::isfinite(gA))
+                                ? std::max(std::fabs(gL - expL), std::fabs(gA - expA))
+                                : 999.0f;
+                            if (d > maxE) maxE = d;
+                            if (d > cases[ci].tol) ++bad;
+                        }
+                    }
+                    if (bad > 0) allOk = false;
+                    [det appendFormat:@"%s(e=%.4f,b=%lu) ", cases[ci].tag, maxE, (unsigned long)bad];
+                }
+                record("D03_TileAvgLumaQuadMultiFmt", allOk, det);
+            }
+
+            // --- D04_LiquidGlassMoreTinted: level(lod) + blur_fill + face_cm + FC isolation ---
+            {
+                struct D04GlassUniforms {
+                    uint32_t dims[2];
+                    float base_lod_scale, blur_fill_lod;
+                    float darken_opacity, lighten_opacity, normal_opacity, pad0;
+                    float cm_r[4], cm_g[4], cm_b[4], cm_bias[4];
+                };
+                const NSUInteger W = 128, H = 128, MIPS = 5;
+                MTLFunctionConstantValues *fcStd = [[MTLFunctionConstantValues alloc] init];
+                bool fFalse = false, fTrue = true;
+                [fcStd setConstantValue:&fFalse type:MTLDataTypeBool atIndex:0];
+                [fcStd setConstantValue:&fFalse type:MTLDataTypeBool atIndex:1];
+                MTLFunctionConstantValues *fcTint = [[MTLFunctionConstantValues alloc] init];
+                [fcTint setConstantValue:&fTrue type:MTLDataTypeBool atIndex:0];
+                [fcTint setConstantValue:&fTrue type:MTLDataTypeBool atIndex:1];
+                id<MTLFunction> fsStd = [lib newFunctionWithName:@"fs_d04_liquid_glass" constantValues:fcStd error:&err];
+                id<MTLFunction> fsTint = [lib newFunctionWithName:@"fs_d04_liquid_glass" constantValues:fcTint error:&err];
+                auto mk_rps = [&](id<MTLFunction> fs) -> id<MTLRenderPipelineState> {
+                    if (!vsFull || !fs) return nil;
+                    MTLRenderPipelineDescriptor *d = [[MTLRenderPipelineDescriptor alloc] init];
+                    d.vertexFunction = vsFull;
+                    d.fragmentFunction = fs;
+                    d.colorAttachments[0].pixelFormat = MTLPixelFormatRGBA16Float;
+                    return [dev newRenderPipelineStateWithDescriptor:d error:&err];
+                };
+                id<MTLRenderPipelineState> rpsStd = mk_rps(fsStd);
+                id<MTLRenderPipelineState> rpsTint = mk_rps(fsTint);
+                if (!rpsStd || !rpsTint) {
+                    record("D04_LiquidGlassMoreTinted", false, [NSString stringWithFormat:@"rps nil: %@", err]);
+                } else {
+                    id<MTLTexture> bdTex = make_tex(dev, MTLPixelFormatRGBA16Float, W, H, MIPS);
+                    // Distinct per-mip color so explicit level(lod) is verified across all 5 mips!
+                    RGBA mipColors[5] = {
+                        {0.85f, 0.20f, 0.15f, 1.0f},
+                        {0.25f, 0.80f, 0.20f, 1.0f},
+                        {0.20f, 0.30f, 0.90f, 1.0f},
+                        {0.90f, 0.85f, 0.15f, 1.0f},
+                        {0.65f, 0.20f, 0.75f, 1.0f},
+                    };
+                    for (NSUInteger m = 0; m < MIPS; ++m) {
+                        NSUInteger mw = std::max<NSUInteger>(1, W >> m);
+                        NSUInteger mh = std::max<NSUInteger>(1, H >> m);
+                        std::vector<RGBA> mp(mw * mh, mipColors[m]);
+                        upload_full_rgba16f(bdTex, mw, mh, m, mp);
+                    }
+                    D04GlassUniforms u{};
+                    u.dims[0] = (uint32_t)W; u.dims[1] = (uint32_t)H;
+                    u.base_lod_scale = 3.5f;
+                    u.blur_fill_lod = 3.0f;
+                    u.darken_opacity = 0.35f;
+                    u.lighten_opacity = 0.25f;
+                    u.normal_opacity = 0.30f;
+                    u.cm_r[0] = 0.90f; u.cm_r[1] = 0.08f; u.cm_r[2] = 0.02f; u.cm_r[3] = 0.0f;
+                    u.cm_g[0] = 0.05f; u.cm_g[1] = 0.88f; u.cm_g[2] = 0.07f; u.cm_g[3] = 0.0f;
+                    u.cm_b[0] = 0.04f; u.cm_b[1] = 0.06f; u.cm_b[2] = 0.90f; u.cm_b[3] = 0.0f;
+                    u.cm_bias[0] = 0.03f; u.cm_bias[1] = 0.02f; u.cm_bias[2] = 0.04f; u.cm_bias[3] = 0.0f;
+
+                    id<MTLTexture> outStd = make_tex(dev, MTLPixelFormatRGBA16Float, W, H);
+                    id<MTLTexture> outTint = make_tex(dev, MTLPixelFormatRGBA16Float, W, H);
+                    auto run_glass = [&](id<MTLRenderPipelineState> rps, id<MTLTexture> dst) {
+                        id<MTLCommandBuffer> cb = [q commandBuffer];
+                        MTLRenderPassDescriptor *rp = [MTLRenderPassDescriptor renderPassDescriptor];
+                        rp.colorAttachments[0].texture = dst;
+                        rp.colorAttachments[0].loadAction = MTLLoadActionClear;
+                        rp.colorAttachments[0].clearColor = MTLClearColorMake(0, 0, 0, 0);
+                        rp.colorAttachments[0].storeAction = MTLStoreActionStore;
+                        id<MTLRenderCommandEncoder> re = [cb renderCommandEncoderWithDescriptor:rp];
+                        [re setRenderPipelineState:rps];
+                        [re setFragmentTexture:bdTex atIndex:0];
+                        [re setFragmentSamplerState:linSmp atIndex:0];
+                        [re setFragmentBytes:&u length:sizeof(u) atIndex:0];
+                        [re drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
+                        [re endEncoding];
+                        [cb commit];
+                        [cb waitUntilCompleted];
+                    };
+                    run_glass(rpsStd, outStd);
+                    run_glass(rpsTint, outTint);
+
+                    auto sample_mip_cpu = [&](float lod) -> RGBA {
+                        lod = std::clamp(lod, 0.0f, 4.0f);
+                        int m0 = std::min(4, (int)std::floor(lod));
+                        int m1 = std::min(4, m0 + 1);
+                        float f = lod - (float)m0;
+                        RGBA c0 = mipColors[m0], c1 = mipColors[m1];
+                        return {c0.r + (c1.r - c0.r) * f, c0.g + (c1.g - c0.g) * f,
+                                c0.b + (c1.b - c0.b) * f, 1.0f};
+                    };
+                    std::vector<RGBA> refStd(W * H), refTint(W * H);
+                    RGBA fillC = sample_mip_cpu(u.blur_fill_lod);
+                    for (NSUInteger y = 0; y < H; ++y) {
+                        for (NSUInteger x = 0; x < W; ++x) {
+                            float uvx = ((float)x + 0.5f) / (float)W;
+                            RGBA base = sample_mip_cpu(uvx * u.base_lod_scale);
+                            refStd[y * W + x] = base;
+                            float r = base.r, g = base.g, b = base.b;
+                            r = r + (std::min(r, fillC.r) - r) * u.darken_opacity;
+                            g = g + (std::min(g, fillC.g) - g) * u.darken_opacity;
+                            b = b + (std::min(b, fillC.b) - b) * u.darken_opacity;
+                            r = r + (std::max(r, fillC.r) - r) * u.lighten_opacity;
+                            g = g + (std::max(g, fillC.g) - g) * u.lighten_opacity;
+                            b = b + (std::max(b, fillC.b) - b) * u.lighten_opacity;
+                            r = r + (fillC.r - r) * u.normal_opacity;
+                            g = g + (fillC.g - g) * u.normal_opacity;
+                            b = b + (fillC.b - b) * u.normal_opacity;
+                            float mr = std::clamp(u.cm_r[0]*r + u.cm_r[1]*g + u.cm_r[2]*b + u.cm_bias[0], 0.0f, 1.0f);
+                            float mg = std::clamp(u.cm_g[0]*r + u.cm_g[1]*g + u.cm_g[2]*b + u.cm_bias[1], 0.0f, 1.0f);
+                            float mb = std::clamp(u.cm_b[0]*r + u.cm_b[1]*g + u.cm_b[2]*b + u.cm_bias[2], 0.0f, 1.0f);
+                            refTint[y * W + x] = {mr, mg, mb, 1.0f};
+                        }
+                    }
+                    auto gotStd = read_full_rgba16f(dev, q, outStd, W, H);
+                    auto gotTint = read_full_rgba16f(dev, q, outTint, W, H);
+                    float eStd = 0, eTint = 0, sepMax = 0;
+                    NSUInteger bStd = 0, bTint = 0;
+                    bool okStd = compare_full_img(gotStd, refStd, W, H, 0.03f, &eStd, &bStd, nullptr, nullptr);
+                    bool okTint = compare_full_img(gotTint, refTint, W, H, 0.03f, &eTint, &bTint, nullptr, nullptr);
+                    for (NSUInteger i = 0; i < W * H; ++i) {
+                        sepMax = std::max(sepMax, std::fabs(gotStd[i].r - gotTint[i].r));
+                    }
+                    bool okSep = (sepMax > 0.15f);
+                    record("D04_LiquidGlassMoreTinted", okStd && okTint && okSep,
+                           [NSString stringWithFormat:@"std(e=%.4f b=%lu) tint(e=%.4f b=%lu) fcSep=%.3f",
+                            eStd, (unsigned long)bStd, eTint, (unsigned long)bTint, sepMax]);
+                }
+            }
+
+            // --- D05_TileWbMultiBinSeams: 768x768 RGBA16F (4.5 MiB > GMEM) multi-bin VSC + Tile WB ---
+            {
+                const uint32_t W = 768, H = 768;
+                id<MTLFunction> fsSeed = [lib newFunctionWithName:@"fs_d05_seed"];
+                id<MTLFunction> tsWb = [lib newFunctionWithName:@"ts_d05_multi_bin_wb"];
+                MTLRenderPipelineDescriptor *rpd = [[MTLRenderPipelineDescriptor alloc] init];
+                rpd.vertexFunction = vsFull;
+                rpd.fragmentFunction = fsSeed;
+                rpd.colorAttachments[0].pixelFormat = MTLPixelFormatRGBA16Float;
+                id<MTLRenderPipelineState> rps = (vsFull && fsSeed) ? [dev newRenderPipelineStateWithDescriptor:rpd error:&err] : nil;
+                MTLTileRenderPipelineDescriptor *tpd = [[MTLTileRenderPipelineDescriptor alloc] init];
+                tpd.tileFunction = tsWb;
+                tpd.colorAttachments[0].pixelFormat = MTLPixelFormatRGBA16Float;
+                tpd.threadgroupSizeMatchesTileSize = YES;
+                id<MTLRenderPipelineState> tps = tsWb ? [dev newRenderPipelineStateWithTileDescriptor:tpd options:0 reflection:nil error:&err] : nil;
+                if (!rps || !tps) {
+                    record("D05_TileWbMultiBinSeams", false, [NSString stringWithFormat:@"pipe nil: %@", err]);
+                } else {
+                    id<MTLTexture> rt = make_tex(dev, MTLPixelFormatRGBA16Float, W, H);
+                    uint32_t dims[2] = {W, H};
+                    id<MTLCommandBuffer> cb = [q commandBuffer];
+                    MTLRenderPassDescriptor *rp = [MTLRenderPassDescriptor renderPassDescriptor];
+                    rp.colorAttachments[0].texture = rt;
+                    rp.colorAttachments[0].loadAction = MTLLoadActionClear;
+                    rp.colorAttachments[0].clearColor = MTLClearColorMake(0, 0, 0, 0);
+                    rp.colorAttachments[0].storeAction = MTLStoreActionStore;
+                    rp.tileWidth = 32;
+                    rp.tileHeight = 32;
+                    id<MTLRenderCommandEncoder> re = [cb renderCommandEncoderWithDescriptor:rp];
+                    [re setRenderPipelineState:rps];
+                    [re setFragmentBytes:dims length:sizeof(dims) atIndex:0];
+                    // 8 draws trigger VSC multi-bin path before tile writeback!
+                    for (int k = 0; k < 8; ++k) {
+                        [re drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
+                    }
+                    [re setRenderPipelineState:tps];
+                    [re setTileBytes:dims length:sizeof(dims) atIndex:0];
+                    [re dispatchThreadsPerTile:MTLSizeMake(32, 32, 1)];
+                    [re endEncoding];
+                    [cb commit];
+                    [cb waitUntilCompleted];
+
+                    auto got = read_full_rgba16f(dev, q, rt, W, H);
+                    float maxE = 0.0f;
+                    NSUInteger bad = 0, seamBad = 0, bx = 0, by = 0;
+                    for (uint32_t y = 0; y < H; ++y) {
+                        for (uint32_t x = 0; x < W; ++x) {
+                            float sr = (float)x / (float)W;
+                            float sg = (float)y / (float)H;
+                            float sb = (float)((x ^ y) & 255u) / 255.0f;
+                            float tag = (float)(((x >> 5u) * 7u + (y >> 5u) * 13u) & 31u) / 64.0f;
+                            RGBA exp{sr * 0.5f + tag, sg * 0.5f + 0.25f, 1.0f - sb * 0.5f, 1.0f};
+                            const RGBA &g = got[(NSUInteger)y * W + x];
+                            bool fin = std::isfinite(g.r) && std::isfinite(g.g) &&
+                                       std::isfinite(g.b) && std::isfinite(g.a);
+                            float d = fin
+                                ? std::max({std::fabs(g.r - exp.r), std::fabs(g.g - exp.g),
+                                            std::fabs(g.b - exp.b), std::fabs(g.a - exp.a)})
+                                : 999.0f;
+                            if (d > maxE) maxE = d;
+                            if (!fin || d > 0.02f) {
+                                if (bad == 0) { bx = x; by = y; }
+                                ++bad;
+                                if ((x % 96u) == 0u || (y % 32u) == 0u) ++seamBad;
+                            }
+                        }
+                    }
+                    record("D05_TileWbMultiBinSeams", bad == 0,
+                           [NSString stringWithFormat:@"px=%lu maxE=%.4f bad=%lu seamBad=%lu first@(%lu,%lu)",
+                            (unsigned long)((NSUInteger)W * H), maxE, (unsigned long)bad,
+                            (unsigned long)seamBad, (unsigned long)bx, (unsigned long)by]);
+                }
+            }
+
+            // --- D06_MipChainVariableBlur: compute 6-mip downsample + level(lod) var blur ---
+            {
+                const uint32_t W = 128, H = 128, MIPS = 6;
+                id<MTLFunction> fnDs = [lib newFunctionWithName:@"cs_d06_mip_downsample"];
+                id<MTLFunction> fnVb = [lib newFunctionWithName:@"fs_d06_var_blur_lod"];
+                id<MTLComputePipelineState> cps = fnDs ? [dev newComputePipelineStateWithFunction:fnDs error:&err] : nil;
+                MTLRenderPipelineDescriptor *rpd = [[MTLRenderPipelineDescriptor alloc] init];
+                rpd.vertexFunction = vsFull;
+                rpd.fragmentFunction = fnVb;
+                rpd.colorAttachments[0].pixelFormat = MTLPixelFormatRGBA16Float;
+                id<MTLRenderPipelineState> rps = (vsFull && fnVb) ? [dev newRenderPipelineStateWithDescriptor:rpd error:&err] : nil;
+                if (!cps || !rps) {
+                    record("D06_MipChainVariableBlur", false, [NSString stringWithFormat:@"pipe nil: %@", err]);
+                } else {
+                    std::vector<std::vector<RGBA>> cpuMips(MIPS);
+                    cpuMips[0].resize(W * H);
+                    for (uint32_t y = 0; y < H; ++y) {
+                        for (uint32_t x = 0; x < W; ++x) {
+                            float chk = (((x >> 1) ^ (y >> 1)) & 1) ? 0.90f : 0.10f;
+                            float r = 0.5f * chk + 0.5f * (float)x / (float)W;
+                            float g = 0.5f + 0.4f * std::sin((float)y * 0.25f);
+                            float b = 0.2f + 0.7f * (float)((x + y) & 31) / 31.0f;
+                            cpuMips[0][y * W + x] = {r, g, b, 1.0f};
+                        }
+                    }
+                    for (uint32_t m = 1; m < MIPS; ++m) {
+                        uint32_t pw = W >> (m - 1), mw = W >> m, mh = H >> m;
+                        cpuMips[m].resize(mw * mh);
+                        for (uint32_t y = 0; y < mh; ++y) {
+                            for (uint32_t x = 0; x < mw; ++x) {
+                                RGBA c00 = cpuMips[m - 1][(y * 2 + 0) * pw + (x * 2 + 0)];
+                                RGBA c10 = cpuMips[m - 1][(y * 2 + 0) * pw + (x * 2 + 1)];
+                                RGBA c01 = cpuMips[m - 1][(y * 2 + 1) * pw + (x * 2 + 0)];
+                                RGBA c11 = cpuMips[m - 1][(y * 2 + 1) * pw + (x * 2 + 1)];
+                                cpuMips[m][y * mw + x] = {
+                                    (c00.r + c10.r + c01.r + c11.r) * 0.25f,
+                                    (c00.g + c10.g + c01.g + c11.g) * 0.25f,
+                                    (c00.b + c10.b + c01.b + c11.b) * 0.25f,
+                                    (c00.a + c10.a + c01.a + c11.a) * 0.25f,
+                                };
+                            }
+                        }
+                    }
+                    id<MTLTexture> mipTex = make_tex(dev, MTLPixelFormatRGBA16Float, W, H, MIPS);
+                    id<MTLTexture> vbOut = make_tex(dev, MTLPixelFormatRGBA16Float, W, H);
+                    upload_full_rgba16f(mipTex, W, H, 0, cpuMips[0]);
+
+                    id<MTLCommandBuffer> cb = [q commandBuffer];
+                    {
+                        id<MTLComputeCommandEncoder> ce = [cb computeCommandEncoder];
+                        [ce setComputePipelineState:cps];
+                        for (uint32_t m = 1; m < MIPS; ++m) {
+                            uint32_t mw = W >> m, mh = H >> m;
+                            id<MTLTexture> vSrc = [mipTex newTextureViewWithPixelFormat:MTLPixelFormatRGBA16Float
+                                                                            textureType:MTLTextureType2D
+                                                                                 levels:NSMakeRange(m - 1, 1)
+                                                                                 slices:NSMakeRange(0, 1)];
+                            id<MTLTexture> vDst = [mipTex newTextureViewWithPixelFormat:MTLPixelFormatRGBA16Float
+                                                                            textureType:MTLTextureType2D
+                                                                                 levels:NSMakeRange(m, 1)
+                                                                                 slices:NSMakeRange(0, 1)];
+                            [ce setTexture:vSrc atIndex:0];
+                            [ce setTexture:vDst atIndex:1];
+                            [ce dispatchThreads:MTLSizeMake(mw, mh, 1)
+                          threadsPerThreadgroup:MTLSizeMake(std::min<uint32_t>(mw, 8), std::min<uint32_t>(mh, 8), 1)];
+                        }
+                        [ce endEncoding];
+                    }
+                    {
+                        uint32_t dims[2] = {W, H};
+                        MTLRenderPassDescriptor *rp = [MTLRenderPassDescriptor renderPassDescriptor];
+                        rp.colorAttachments[0].texture = vbOut;
+                        rp.colorAttachments[0].loadAction = MTLLoadActionClear;
+                        rp.colorAttachments[0].clearColor = MTLClearColorMake(0, 0, 0, 0);
+                        rp.colorAttachments[0].storeAction = MTLStoreActionStore;
+                        id<MTLRenderCommandEncoder> re = [cb renderCommandEncoderWithDescriptor:rp];
+                        [re setRenderPipelineState:rps];
+                        [re setFragmentTexture:mipTex atIndex:0];
+                        [re setFragmentSamplerState:linSmp atIndex:0];
+                        [re setFragmentBytes:dims length:sizeof(dims) atIndex:0];
+                        [re drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
+                        [re endEncoding];
+                    }
+                    [cb commit];
+                    [cb waitUntilCompleted];
+
+                    float mipMaxE = 0.0f;
+                    NSUInteger mipBad = 0;
+                    for (uint32_t m = 1; m < MIPS; ++m) {
+                        uint32_t mw = W >> m, mh = H >> m;
+                        auto gm = read_full_rgba16f(dev, q, mipTex, mw, mh, m);
+                        float em = 0; NSUInteger bm = 0;
+                        compare_full_img(gm, cpuMips[m], mw, mh, 0.02f, &em, &bm, nullptr, nullptr);
+                        mipMaxE = std::max(mipMaxE, em);
+                        mipBad += bm;
+                    }
+                    auto sample_bilerp = [&](uint32_t m, float u, float v) -> RGBA {
+                        uint32_t mw = W >> m, mh = H >> m;
+                        float fx = u * (float)mw - 0.5f, fy = v * (float)mh - 0.5f;
+                        int x0 = (int)std::floor(fx), y0 = (int)std::floor(fy);
+                        float tx = fx - (float)x0, ty = fy - (float)y0;
+                        auto at = [&](int ix, int iy) -> RGBA {
+                            ix = std::clamp(ix, 0, (int)mw - 1);
+                            iy = std::clamp(iy, 0, (int)mh - 1);
+                            return cpuMips[m][(uint32_t)iy * mw + (uint32_t)ix];
+                        };
+                        RGBA c00 = at(x0, y0), c10 = at(x0 + 1, y0), c01 = at(x0, y0 + 1), c11 = at(x0 + 1, y0 + 1);
+                        auto bl = [&](float a, float b, float c, float d) {
+                            return (a + (b - a) * tx) * (1.0f - ty) + (c + (d - c) * tx) * ty;
+                        };
+                        return {bl(c00.r, c10.r, c01.r, c11.r), bl(c00.g, c10.g, c01.g, c11.g),
+                                bl(c00.b, c10.b, c01.b, c11.b), bl(c00.a, c10.a, c01.a, c11.a)};
+                    };
+                    std::vector<RGBA> refVb(W * H);
+                    for (uint32_t y = 0; y < H; ++y) {
+                        for (uint32_t x = 0; x < W; ++x) {
+                            float u = ((float)x + 0.5f) / (float)W;
+                            float v = ((float)y + 0.5f) / (float)H;
+                            float lod = std::clamp(4.0f * u, 0.0f, 4.0f);
+                            uint32_t m0 = (uint32_t)std::floor(lod);
+                            uint32_t m1 = std::min<uint32_t>(4u, m0 + 1u);
+                            float f = lod - (float)m0;
+                            RGBA a = sample_bilerp(m0, u, v), b = sample_bilerp(m1, u, v);
+                            refVb[y * W + x] = {a.r + (b.r - a.r) * f, a.g + (b.g - a.g) * f,
+                                                a.b + (b.b - a.b) * f, a.a + (b.a - a.a) * f};
+                        }
+                    }
+                    auto gotVb = read_full_rgba16f(dev, q, vbOut, W, H);
+                    float vbMaxE = 0.0f;
+                    NSUInteger vbBad = 0;
+                    bool okVb = compare_full_img(gotVb, refVb, W, H, 0.035f, &vbMaxE, &vbBad, nullptr, nullptr);
+                    record("D06_MipChainVariableBlur", (mipBad == 0) && okVb,
+                           [NSString stringWithFormat:@"mips1..5(e=%.4f b=%lu) varBlur(e=%.4f b=%lu)",
+                            mipMaxE, (unsigned long)mipBad, vbMaxE, (unsigned long)vbBad]);
+                }
+            }
+
+            // --- D07_IsaBoSlabStress: 64 distinct specialized pipelines -> exact bit-exact check ---
+            {
+                const uint32_t NP = 64, NT = 64;
+                NSMutableArray<id<MTLComputePipelineState>> *pipes = [NSMutableArray arrayWithCapacity:NP];
+                uint32_t compileFail = 0;
+                for (uint32_t s = 0; s < NP; ++s) {
+                    MTLFunctionConstantValues *fcv = [[MTLFunctionConstantValues alloc] init];
+                    uint32_t salt = s;
+                    bool heavy = ((s & 1u) != 0u);
+                    [fcv setConstantValue:&salt type:MTLDataTypeUInt atIndex:10];
+                    [fcv setConstantValue:&heavy type:MTLDataTypeBool atIndex:11];
+                    id<MTLFunction> fn = [lib newFunctionWithName:@"cs_d07_slab_stress" constantValues:fcv error:&err];
+                    id<MTLComputePipelineState> cps = fn ? [dev newComputePipelineStateWithFunction:fn error:&err] : nil;
+                    if (!cps) { ++compileFail; break; }
+                    [pipes addObject:cps];
+                }
+                if (compileFail > 0 || pipes.count != NP) {
+                    record("D07_IsaBoSlabStress", false,
+                           [NSString stringWithFormat:@"compiled=%lu/%u err=%@", (unsigned long)pipes.count, NP, err]);
+                } else {
+                    id<MTLBuffer> outBuf = [dev newBufferWithLength:NP * NT * sizeof(uint32_t)
+                                                            options:MTLResourceStorageModeShared];
+                    memset(outBuf.contents, 0, NP * NT * sizeof(uint32_t));
+                    id<MTLCommandBuffer> cb = [q commandBuffer];
+                    id<MTLComputeCommandEncoder> ce = [cb computeCommandEncoder];
+                    for (uint32_t s = 0; s < NP; ++s) {
+                        [ce setComputePipelineState:pipes[s]];
+                        [ce setBuffer:outBuf offset:0 atIndex:0];
+                        [ce dispatchThreads:MTLSizeMake(NT, 1, 1) threadsPerThreadgroup:MTLSizeMake(NT, 1, 1)];
+                    }
+                    [ce endEncoding];
+                    [cb commit];
+                    [cb waitUntilCompleted];
+
+                    const uint32_t *got = (const uint32_t *)outBuf.contents;
+                    uint32_t bad = 0, firstS = 0, firstT = 0, firstGot = 0, firstExp = 0;
+                    for (uint32_t s = 0; s < NP; ++s) {
+                        bool heavy = ((s & 1u) != 0u);
+                        for (uint32_t t = 0; t < NT; ++t) {
+                            uint32_t h = (s * 0x9e3779b1u) ^ (t * 0x85ebca6bu);
+                            if (heavy) {
+                                uint32_t x = h;
+                                for (uint32_t i = 0; i < 64u; ++i) {
+                                    x = (x * 1664525u + 1013904223u) ^ (x >> 13u);
+                                }
+                                h ^= (x & 0xffu);
+                            }
+                            uint32_t gv = got[s * NT + t];
+                            if (gv != h) {
+                                if (bad == 0) { firstS = s; firstT = t; firstGot = gv; firstExp = h; }
+                                ++bad;
+                            }
+                        }
+                    }
+                    record("D07_IsaBoSlabStress", bad == 0,
+                           [NSString stringWithFormat:@"pipes=%u entries=%u bad=%u first@(%u,%u:0x%x!=0x%x)",
+                            NP, NP * NT, bad, firstS, firstT, firstGot, firstExp]);
                 }
             }
         }

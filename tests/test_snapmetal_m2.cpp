@@ -920,11 +920,11 @@ void test_v18_isaml_local_mem_bar_fence() {
     using namespace snapmetal::ir3;
     using namespace snapmetal::compiler;
 
-    // 1. Verify emit_isam_2d sets bit 18 (IR3_INSTR_INV_1D=1 -> 2D isam, NOT isam.1d) and emit_isaml_2d sets OPC=0x01, bit18=0.
+    // 1. Verify emit_isam_2d leaves bit 18 = 0 (2D isam, NOT isam.1d) and emit_isaml_2d sets OPC=0x01, bit18=0.
     const Insn isam_w = emit_isam_2d(make_half_reg(2u, 0u), make_full_reg(4u, 0u), 3u, 0u, DataType::F16, 0xfu);
     CHECK(decode_category(isam_w) == Category::Cat5);
     CHECK(((isam_w >> 54u) & 0x1fu) == 0x00u);
-    CHECK(((isam_w >> 18u) & 1ull) == 1ull);
+    CHECK(((isam_w >> 18u) & 1ull) == 0ull);
     CHECK(disassemble(isam_w).find("isam (f16)(xyzw)hr2.x, r4.x, s#0, t#3") != std::string::npos);
 
     const Insn isaml_w = emit_isaml_2d(make_half_reg(2u, 0u), make_full_reg(4u, 0u),

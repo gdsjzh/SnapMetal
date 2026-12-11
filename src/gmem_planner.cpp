@@ -317,6 +317,13 @@ bool GmemPlanner::should_use_gmem(const GmemPlan& plan, const FlexRenderHint& hi
         return true;
     }
 
+    // Avoid expensive full-screen linear shadow BO alloc (13-26 MB) + 6-bin resolve + full-screen
+    // 3D copyback on odd-width linear RTs (e.g. 1203x2673 / 1202x2672) when GMEM is not required
+    // and draw count is modest (<= 32).
+    if (hint.any_horiz_unpadded_linear && hint.draw_count <= 32u) {
+        return false;
+    }
+
     // LLCC-aware & A750-unresolve-aware Auto FlexRender policy:
     // - Clear-only passes run directly via A2D/3D Sysmem clear.
     // - A750 LoadAction::Load in GMEM requires a per-bin 3D unresolve draw (~0.5ms); for large

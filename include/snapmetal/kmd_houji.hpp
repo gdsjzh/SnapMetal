@@ -242,6 +242,7 @@ public:
                             uint64_t* out_bytes,
                             uint32_t* out_token) = 0;
     virtual bool bo_cpu_unmap(uint64_t handle, uint32_t token, void* ptr) = 0;
+    [[nodiscard]] virtual bool bo_cpu_map_is_cacheable() const noexcept { return false; }
     virtual bool bo_free(uint64_t handle) = 0;
     virtual bool submit(const AbiSubmit& req, AbiSubmitReply* out) = 0;
     virtual bool wait_fence(const AbiWaitFence& req) = 0;
@@ -323,5 +324,8 @@ void emit_iokit_marker(uint32_t service_port, uint16_t code) noexcept;
 /// Writes one printable text row (row 0..47, up to 94 chars) into the kernel's
 /// `native_adreno_metal_rows` ring via `0xC000|row` + `0x8000` marker pairs (`H27-METAL-ROW`).
 void emit_iokit_metal_row(uint32_t service_port, uint8_t row, const char* text) noexcept;
+
+/// Reads live `HoujiProbeMode` (0..7) published by the kernel on `AGXAccelerator` / `IOResources`.
+uint32_t read_iokit_probe_mode(uint32_t service_port) noexcept;
 
 } // namespace snapmetal::kmd

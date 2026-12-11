@@ -27,6 +27,8 @@ struct MetallibArchive {
     std::vector<MetallibEntry> entries;
     std::shared_ptr<const std::vector<uint8_t>> backing_blob;
     std::unordered_map<std::string, size_t> name_index;
+    uint8_t library_type = 0u; ///< MTLB header byte 0x0A: 0=Executable, 1=CoreImage, 2=Dynamic, 3=SymbolCompanion
+    std::string install_name;  ///< MTLB dynamic library installName (from trailing/header NAME/INSN tag)
 
     void rebuild_index() {
         name_index.clear();

@@ -273,7 +273,6 @@ bool Pm4Stream::emit_reg_test_scratch(uint32_t scratch_offset,
     const uint32_t w0 = (scratch_offset & 0x3ffffu) |
                         (1u << 18u) /* SOURCE_SCRATCH_MEM */ |
                         ((bit_index & 31u) << 20u) |
-                        (1u << 25u) /* SKIP_WAIT_FOR_ME */ |
                         ((pred_bit & 31u) << 26u);
     emit_raw(w0);
     return true;

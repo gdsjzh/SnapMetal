@@ -142,11 +142,15 @@ struct GpuBo {
     std::function<void()> deallocator;
     std::shared_ptr<void> host_pin;
     bool needs_initial_clear = false;
+    bool cpu_mapped_wb = false; ///< True iff KMD bo_cpu_map mapped CPU as Normal WB Copyback (0x301).
+    uint64_t logical_bytes = 0; ///< Optional logical buffer length (<= bytes) to avoid flushing quantized slack.
     bool is_display_scanout = false;
     bool host_pin_is_iosurface_ref = false; ///< True iff host_pin holds a retained Apple IOSurfaceRef.
     mutable std::atomic<bool> cpu_dirtied{false}; ///< True once CPU touches non-coherent pages; flushed via EL0 dc cvac/civac before GPU use.
+    mutable std::atomic<bool> gpu_wrote_uninvalidated{false}; ///< True if GPU wrote BO while CPU had not yet accessed contents(); lazily invalidated in contents().
     mutable std::atomic<bool> cpu_modified_since_gpu{false}; ///< True once CPU writes pages since last CCU invalidate.
     mutable std::atomic<bool> cpu_accessed_since_alloc{false}; ///< True once CPU has accessed/read/written this BO.
+    mutable std::atomic<uint64_t> cpu_written_hi{0u}; ///< High-water byte offset touched by CPU writes since alloc/recycle.
     mutable std::atomic<uint32_t> last_flushed_seed{0u};
     mutable std::atomic<bool> has_flushed_seed{false};
     mutable std::atomic<bool> needs_iosurf_flush{false};
@@ -160,7 +164,15 @@ struct GpuBo {
     std::atomic<uint32_t> submitted_gpu_writes{0};
 
     [[nodiscard]] bool needs_cpu_cache_maint() const noexcept {
-        return (anon_mmap || imported) && !gpu_coherent;
+        return (cpu_mapped_wb || anon_mmap || imported) && !gpu_coherent;
+    }
+    void note_cpu_write(uint64_t end_bytes) const noexcept {
+        const uint64_t clamped = (bytes > 0u && end_bytes > bytes) ? bytes : end_bytes;
+        uint64_t prev = cpu_written_hi.load(std::memory_order_relaxed);
+        while (clamped > prev &&
+               !cpu_written_hi.compare_exchange_weak(prev, clamped, std::memory_order_release,
+                                                     std::memory_order_relaxed)) {
+        }
     }
     /// True iff `cpu_ptr` is guaranteed to remain mapped in this process's VA space for the
     /// entire lifetime of this GpuBo (including asynchronous worker-thread completion).
@@ -186,13 +198,38 @@ struct SnapBuffer {
     }
     [[nodiscard]] void* contents() const noexcept {
         if (bo && bo->cpu_ptr) {
+            void* ptr = static_cast<uint8_t*>(bo->cpu_ptr) + offset;
+            if (bo->needs_cpu_cache_maint()) {
+                if (bo->gpu_wrote_uninvalidated.exchange(false, std::memory_order_acq_rel)) {
+                    const size_t inval_len =
+                        (length > 0u && offset <= bo->bytes)
+                            ? static_cast<size_t>(std::min<uint64_t>(length, bo->bytes - offset))
+                            : static_cast<size_t>(bo->bytes);
+                    invalidate_range_for_cpu(ptr, inval_len);
+                }
+                bo->cpu_dirtied = true;
+            }
             bo->cpu_accessed_since_alloc.store(true, std::memory_order_release);
             bo->cpu_dirty_gen.fetch_add(1u, std::memory_order_release);
-            if (bo->needs_cpu_cache_maint()) bo->cpu_dirtied = true;
-            return static_cast<uint8_t*>(bo->cpu_ptr) + offset;
+            return ptr;
         }
         return nullptr;
     }
+    /// Called by external ObjC `-[MTLBuffer contents]`: in addition to lazy GPU-write
+    /// invalidation and `cpu_dirtied = true`, persistently arms `cpu_writable_noncoherent`
+    /// on MTLStorageModeShared buffers because Metal permits apps to cache the returned
+    /// pointer across frames without re-calling `contents` or `didModifyRange:`.
+    [[nodiscard]] void* external_contents() const noexcept {
+        void* ptr = contents();
+        if (ptr && bo && bo->needs_cpu_cache_maint()) {
+            const uint32_t smode = (resource_options >> 4u) & 0xfu;
+            if (smode == 0u /* MTLStorageModeShared */) {
+                bo->cpu_writable_noncoherent = true;
+            }
+        }
+        return ptr;
+    }
+    static void invalidate_range_for_cpu(void* ptr, size_t bytes) noexcept;
 };
 
 struct TextureDescriptor {
@@ -241,6 +278,10 @@ struct SnapTexture {
     uint32_t iosurface_plane = 0;
     uint32_t iosurface_plane_count = 0;
     uint32_t iosurface_4cc = 0;
+    uint32_t iosurface_id = 0;
+    uint32_t alpha_plane_offset = 0;
+    uint32_t alpha_plane_pitch = 0;
+    uint32_t xray_id = 0;
     std::shared_ptr<void> host_pin; // Optional host retention (e.g. CFRetain(IOSurfaceRef))
     struct SampleShadowState {
         std::mutex mu;
@@ -1188,6 +1229,7 @@ private:
     std::atomic<uint32_t> deferred_count_{0};
     bool deferred_busy_ = false;
     bool deferred_stopping_ = false;
+    bool* deferred_destroyed_flag_ = nullptr;
     std::thread deferred_worker_;
 
     std::mutex mu_;
@@ -1203,6 +1245,7 @@ private:
     std::atomic<uint64_t> last_gpu_end_ns_{0};
     bool busy_ = false;
     bool stopping_ = false;
+    bool* worker_destroyed_flag_ = nullptr;
     std::thread worker_;
 };
 
@@ -1615,6 +1658,8 @@ private:
         Xr10Bgra64Pack = 2,
         Xr10Bgr32Unpack = 3,
         Xr10Bgr32Pack = 4,
+        Xr10Bgr32A8Unpack = 5,
+        Xr10Bgr32A8Pack = 6,
     };
     struct PendingComputeCopy {
         std::shared_ptr<GpuBo> src_bo;
@@ -1626,11 +1671,19 @@ private:
         uint32_t src_pitch = 0u;
         uint32_t dst_pitch = 0u;
         uint32_t cpp = 0u;
+        uint32_t alpha_plane_offset = 0u;
+        uint32_t alpha_plane_pitch = 0u;
         InlineCopyMode mode = InlineCopyMode::RawCopy;
         bool ext_srgb = false;
     };
     std::vector<PendingComputeCopy> pass_pre_compute_copies_;
+    struct PendingUavClear {
+        std::shared_ptr<SnapTexture> tex;
+        bool cpu_zero_safe_at_bind = false;
+    };
+    std::vector<PendingUavClear> pass_pending_uav_clears_;
     uint8_t pass_ubwc_dontcare_init_mask_ = 0u;
+    uint8_t pass_ubwc_recycled_mask_ = 0u;
     uint8_t pass_draw0_fullscreen_opaque_mask_ = 0u;
     std::shared_ptr<GpuBo> cb_scratch_shadow_bo_;
     std::shared_ptr<GpuBo> cb_scratch_ubo_bo_;
@@ -1648,7 +1701,14 @@ private:
     a750::RenderPassTargetDesc active_hw_pass_{};
     gmem::GmemPlan active_gmem_plan_{};
     std::vector<uint32_t> pass_ib2_dwords_;
+    std::vector<uint32_t> skip_bin_buf_;
+    std::vector<std::pair<void*, size_t>> sync_inval_no_copy_ranges_;
     Pm4Stream pass_pm4_{nullptr, 0};
+    bool ensure_pm4_space(size_t extra_dwords);
+    bool ensure_pass_pm4_space(size_t extra_dwords);
+    bool ensure_active_render_pm4_space(size_t extra_dwords) {
+        return pass_buffered_ ? ensure_pass_pm4_space(extra_dwords) : ensure_pm4_space(extra_dwords);
+    }
     Pm4Stream& active_render_pm4() noexcept { return pass_buffered_ ? pass_pm4_ : pm4_; }
     size_t open_gfx_seg_start_ = 0;
     bool open_gfx_seg_needs_fb_barrier_ = false;
@@ -1657,6 +1717,13 @@ private:
     uint32_t open_gfx_seg_y0_ = 0u;
     uint32_t open_gfx_seg_x1_ = 0u;
     uint32_t open_gfx_seg_y1_ = 0u;
+    bool open_gfx_seg_fb_bbox_valid_ = false;
+    bool open_gfx_seg_fb_bbox_unbounded_ = false;
+    uint32_t open_gfx_seg_fb_x0_ = 0u;
+    uint32_t open_gfx_seg_fb_y0_ = 0u;
+    uint32_t open_gfx_seg_fb_x1_ = 0u;
+    uint32_t open_gfx_seg_fb_y1_ = 0u;
+    uint64_t open_gfx_seg_fb_cells_ = 0ull;
     uint8_t open_gfx_seg_written_rt_mask_ = 0u;
     uint8_t open_gfx_seg_fb_fetch_mask_ = 0u;
     bool open_gfx_seg_had_shader_store_ = false;
@@ -1696,6 +1763,13 @@ private:
         uint32_t y0 = 0u;
         uint32_t x1 = 0u;
         uint32_t y1 = 0u;
+        bool fb_bbox_valid = false;
+        bool fb_bbox_unbounded = false;
+        uint32_t fb_x0 = 0u;
+        uint32_t fb_y0 = 0u;
+        uint32_t fb_x1 = 0u;
+        uint32_t fb_y1 = 0u;
+        uint64_t fb_fetch_cells = 0ull;
         uint8_t written_rt_mask = 0u;
         uint8_t fb_fetch_mask = 0u;
         size_t gfx_dw_start = 0;
@@ -1713,6 +1787,13 @@ private:
         uint32_t y0 = 0u;
         uint32_t x1 = 0u;
         uint32_t y1 = 0u;
+        bool fb_bbox_valid = false;
+        bool fb_bbox_unbounded = false;
+        uint32_t fb_x0 = 0u;
+        uint32_t fb_y0 = 0u;
+        uint32_t fb_x1 = 0u;
+        uint32_t fb_y1 = 0u;
+        uint64_t fb_fetch_cells = 0ull;
         uint8_t written_rt_mask = 0u;
         uint8_t fb_fetch_mask = 0u;
         size_t orig_seg_idx = 0;
@@ -1794,12 +1875,16 @@ private:
                                uint64_t indirect_iova,
                                uint32_t est_mesh_groups);
     void emit_pending_mesh_prepass_dispatches();
+    bool emit_pending_uav_clears();
     void emit_visibility_query_resolve();
     bool emit_recorded_pass_sysmem();
     bool emit_recorded_pass_gmem();
     bool emit_sysmem_3d_clear_colors(Pm4Stream& dst,
                                      const a750::RenderPassTargetDesc& hw_pass,
                                      uint32_t color_clear_mask);
+    bool emit_gmem_clear_ubwc_texture_zero(const std::shared_ptr<SnapTexture>& t,
+                                           uint32_t lvl,
+                                           uint32_t sl);
     bool ensure_3d_ready_for_blit();
     void init_tex_on_gpu_if_needed(const std::shared_ptr<SnapTexture>& t,
                                    uint32_t lvl,
@@ -2161,6 +2246,36 @@ private:
     };
     std::vector<PassDrawMark> pass_draw_marks_;
     std::vector<std::string> cb_hang_draw_rows_;
+    std::vector<std::shared_ptr<SnapTexture>> xray_color_targets_;
+    struct XrayTexSample {
+        std::shared_ptr<SnapTexture> tex;
+        uint32_t enc_seed = 0;
+        uint8_t slot = 0;
+    };
+    struct XrayPassSummary {
+        uint8_t pass_idx = 0;
+        char path_ch = 'G';
+        uint8_t load = 0;
+        uint8_t store = 0;
+        uint8_t fb_mask = 0;
+        uint8_t dst_ubwc = 0;
+        uint8_t dst_recycled = 0;
+        uint8_t in_count = 0;
+        uint16_t w = 0;
+        uint16_t h = 0;
+        uint16_t f0 = 0;
+        uint16_t draws = 0;
+        uint32_t dst_is = 0;
+        uint32_t dst_seed = 0;
+        uint32_t dst_bo_h = 0;
+        uint32_t dst_bo_va_lo = 0;
+        uint32_t dst_p1_off = 0;
+        uint32_t dst_4cc = 0;
+        char shader[16]{};
+        std::shared_ptr<SnapTexture> dst0;
+        XrayTexSample ins[3]{};
+    };
+    std::vector<XrayPassSummary> xray_passes_;
     std::unique_ptr<ForensicFrameCapture> probe_cap_;
     void record_probe_draw(a750::PrimitiveTopology topo,
                            bool indexed,
@@ -2236,6 +2351,13 @@ public:
     [[nodiscard]] uint64_t safe_zero_gpu_va() const noexcept {
         return safe_zero_bo_ ? safe_zero_bo_->gpu_va : 0ull;
     }
+    [[nodiscard]] const std::shared_ptr<GpuBo>& safe_sink_bo() const noexcept {
+        return safe_sink_bo_ ? safe_sink_bo_ : safe_zero_bo_;
+    }
+    [[nodiscard]] uint64_t safe_sink_gpu_va() const noexcept {
+        if (safe_sink_bo_) return safe_sink_bo_->gpu_va;
+        return safe_zero_bo_ ? safe_zero_bo_->gpu_va : 0ull;
+    }
     [[nodiscard]] const std::shared_ptr<GpuBo>& safe_tex_desc_bo() const noexcept {
         return safe_tex_desc_bo_;
     }
@@ -2280,6 +2402,7 @@ public:
     }
     uint32_t alloc_bindless_texture_slot(const uint32_t dwords[16],
                                          std::shared_ptr<BindlessSlotGuard>* out_guard);
+    void update_bindless_texture_slot(uint32_t slot, const uint32_t dwords[16]) noexcept;
     uint32_t alloc_bindless_sampler_slot(const uint32_t dwords[4],
                                          std::shared_ptr<BindlessSlotGuard>* out_guard);
     uint32_t alloc_bindless_raw_slot(const void* bytes,
@@ -2347,7 +2470,9 @@ public:
                                                           uint32_t iosurface_plane_count = 0u,
                                                           uint32_t iosurface_4cc = 0u,
                                                           uint32_t iosurface_id = 0u,
-                                                          std::shared_ptr<void> host_pin = {});
+                                                          std::shared_ptr<void> host_pin = {},
+                                                          size_t plane1_offset = 0u,
+                                                          size_t plane1_bytes_per_row = 0u);
     std::shared_ptr<SnapTexture> new_texture_view(const std::shared_ptr<SnapTexture>& parent,
                                                   uint32_t pixel_format,
                                                   uint32_t texture_type,
@@ -2524,6 +2649,8 @@ public:
         std::shared_ptr<SnapComputePipeline> xr10_bgra64_pack;
         std::shared_ptr<SnapComputePipeline> xr10_bgr32_unpack;
         std::shared_ptr<SnapComputePipeline> xr10_bgr32_pack;
+        std::shared_ptr<SnapComputePipeline> xr10_bgr32_a8_unpack;
+        std::shared_ptr<SnapComputePipeline> xr10_bgr32_a8_pack;
     };
     std::shared_ptr<SnapRenderPipeline> get_or_create_mipmap_pipeline();
     std::shared_ptr<SnapRenderPipeline> get_or_create_clear_pipeline();
@@ -2539,6 +2666,73 @@ public:
     std::atomic<uint64_t> stat_compositor_sync_submits{0};
     [[nodiscard]] bool is_low_jetsam_daemon() const noexcept { return is_low_jetsam_daemon_; }
     [[nodiscard]] bool is_backboard_compositor() const noexcept { return is_backboard_compositor_; }
+
+    enum class XrayRole : uint8_t { None = 0, Compass = 1, Backboard = 2, WebKit = 3, VoiceMemos = 4 };
+    [[nodiscard]] XrayRole xray_role() const noexcept { return xray_role_; }
+    [[nodiscard]] uint32_t live_probe_mode() const noexcept {
+        return live_probe_mode_.load(std::memory_order_relaxed);
+    }
+    uint32_t poll_live_probe_mode() noexcept;
+    void set_live_probe_mode_for_test(uint32_t mode) noexcept {
+        live_probe_mode_.store(mode & 7u, std::memory_order_relaxed);
+    }
+    // Round-2 pairwise bisection matrix over pillars {S(SYSMEM+NO_VSC+NO_SKIP+NO_SDS), B(FULL_BARRIER),
+    // U(NO_UBWC_POOL), W(SYNC_CB)}:
+    //   0: BASE     1: ALL_SAFE (S+B+U+W)   2: S+B   3: S+U   4: S+W   5: B+U   6: B+W   7: U+W
+    [[nodiscard]] bool probe_full_barriers() const noexcept {
+        const uint32_t m = live_probe_mode();
+        return m == 1u || m == 2u || m == 5u || m == 6u;
+    }
+    [[nodiscard]] bool probe_no_bo_pool() const noexcept {
+        const uint32_t m = live_probe_mode();
+        return m == 1u || m == 3u || m == 5u || m == 7u;
+    }
+    [[nodiscard]] bool probe_sync_cb() const noexcept {
+        const uint32_t m = live_probe_mode();
+        return m == 1u || m == 4u || m == 6u || m == 7u;
+    }
+    [[nodiscard]] bool probe_no_bin_skip_or_bottom() const noexcept {
+        const uint32_t m = live_probe_mode();
+        return m == 1u || m == 2u || m == 3u || m == 4u;
+    }
+    void xray_log(const char* fmt, ...) noexcept;
+    bool xray_should_log_bb_surface(uint32_t surf_id, uint32_t seed) noexcept;
+    bool xray_should_log_bb_use(uint32_t surf_id, uint32_t seed) noexcept;
+    void xray_inspect_texture_memory(const char* tag, const std::shared_ptr<SnapTexture>& t) noexcept;
+    struct XrayBlackScan {
+        bool valid = false;
+        bool is_ubwc = false;
+        uint32_t sharp_rows = 0;
+        uint32_t nonblack_rows = 0;
+        uint32_t max_run = 0;
+        uint32_t x0 = 0;
+        uint32_t x1 = 0;
+        uint32_t y0 = 0;
+        uint32_t y1 = 0;
+        uint32_t a0_pct = 0;
+        uint16_t crc_t = 0;
+        uint16_t crc_m = 0;
+        uint16_t crc_b = 0;
+    };
+    XrayBlackScan xray_scan_texture(const std::shared_ptr<SnapTexture>& t) noexcept;
+    uint32_t poll_diag_capture_seq() noexcept;
+    std::atomic<uint32_t> xray_tex_seq_{0};
+    std::atomic<uint32_t> xray_ctex_cnt_{0};
+    std::atomic<uint32_t> xray_crep_cnt_{0};
+    std::atomic<uint32_t> xray_brep_cnt_{0};
+    std::atomic<uint32_t> xray_cblt_cnt_{0};
+    std::atomic<uint32_t> xray_crp_cnt_{0};
+    std::atomic<uint32_t> xray_cmem_cnt_{0};
+    std::atomic<uint32_t> xray_wk_cb_cnt_{0};
+    std::atomic<uint32_t> xray_wk_is_cnt_{0};
+    std::atomic<uint32_t> xray_err_cnt_{0};
+    std::atomic<uint32_t> xray_bb_fail_cnt_{0};
+    std::atomic<uint64_t> xray_lg_last_ns_{0ull};
+    std::atomic<uint32_t> diag_cap_seq_seen_{0u};
+    std::atomic<uint64_t> diag_cap_last_poll_ns_{0ull};
+    std::atomic<uint64_t> xray_hit_last_ns_{0ull};
+    std::atomic<uint32_t> xray_hit_cnt_{0u};
+    std::atomic<uint32_t> xray_wk_trace_cnt_{0u};
     std::atomic<uint64_t> stat_gpu_completed{0};
     std::atomic<uint64_t> stat_passes{0};
     std::atomic<uint64_t> stat_gmem_passes{0};
@@ -2600,10 +2794,10 @@ private:
     std::shared_ptr<SnapRenderPipeline> clear_rpipe_;
     std::shared_ptr<UnalignedCopyPipelines> unaligned_copy_pipes_;
     std::mutex sample_shadow_mu_;
-    uint64_t pool_max_bo_bytes_ = 24ull * 1024ull * 1024ull;
-    uint64_t pool_max_total_bytes_ = 64ull * 1024ull * 1024ull;
+    uint64_t pool_max_bo_bytes_ = 32ull * 1024ull * 1024ull;
+    uint64_t pool_max_total_bytes_ = 96ull * 1024ull * 1024ull;
     size_t pool_max_entries_ = 128u;
-    uint64_t pool_idle_keep_floor_ = 48ull * 1024ull * 1024ull;
+    uint64_t pool_idle_keep_floor_ = 64ull * 1024ull * 1024ull;
     uint64_t import_lru_max_bytes_ = 160ull * 1024ull * 1024ull;
     size_t import_lru_max_entries_ = 128u;
     bool is_low_jetsam_daemon_ = false;
@@ -2721,6 +2915,7 @@ private:
     std::atomic<uint32_t> pass_ts_slot_seq_{0};
     bool shutting_down_ = false;
     std::shared_ptr<GpuBo> safe_zero_bo_;
+    std::shared_ptr<GpuBo> safe_sink_bo_;
     std::shared_ptr<GpuBo> safe_tex_desc_bo_;
     std::shared_ptr<GpuBo> safe_samp_desc_bo_;
     std::shared_ptr<GpuBo> diag_ckpt_bo_;
@@ -2785,6 +2980,18 @@ private:
     PerfWindow perf_win_{};
     uint64_t last_slow44_ns_ = 0;
     uint64_t last_slow44_ms_ = 0;
+    XrayRole xray_role_ = XrayRole::None;
+    std::mutex xray_mu_;
+    uint32_t xray_row_cursor_ = 0;
+    uint32_t xray_line_seq_ = 0;
+    uint32_t xray_bb_is_total_ = 0;
+    uint32_t xray_bb_use_total_ = 0;
+    std::array<uint64_t, 64> xray_bb_is_seen_{};
+    size_t xray_bb_is_pos_ = 0;
+    std::array<uint64_t, 64> xray_bb_use_seen_{};
+    size_t xray_bb_use_pos_ = 0;
+    std::atomic<uint32_t> live_probe_mode_{0u};
+    std::atomic<uint64_t> live_probe_last_poll_ns_{0ull};
     ForensicProbe probe_;
 };
 

@@ -1373,6 +1373,25 @@ public:
 
     [[nodiscard]] BinaryArchiveStore& binary_archive() noexcept { return archive_; }
     [[nodiscard]] const BinaryArchiveStore& binary_archive() const noexcept { return archive_; }
+    [[nodiscard]] const std::shared_ptr<const std::vector<uint8_t>>& backing_blob() const noexcept {
+        return backing_blob_;
+    }
+    [[nodiscard]] const uint8_t* entry_bitcode_data(const compiler::MetallibEntry& e) const noexcept {
+        if (!e.bitcode.empty()) return e.bitcode.data();
+        if (backing_blob_ && e.backing_size > 0u &&
+            e.backing_offset + e.backing_size <= backing_blob_->size()) {
+            return backing_blob_->data() + e.backing_offset;
+        }
+        return nullptr;
+    }
+    [[nodiscard]] size_t entry_bitcode_size(const compiler::MetallibEntry& e) const noexcept {
+        if (!e.bitcode.empty()) return e.bitcode.size();
+        if (backing_blob_ && e.backing_size > 0u &&
+            e.backing_offset + e.backing_size <= backing_blob_->size()) {
+            return e.backing_size;
+        }
+        return 0u;
+    }
 
     bool serialize_to_file(const std::string& path, std::string* out_error = nullptr) const;
     bool load_from_file(const std::string& path, std::string* out_error = nullptr);
@@ -1381,6 +1400,7 @@ private:
     std::string install_name_;
     std::string label_;
     std::unordered_map<std::string, compiler::MetallibEntry> exports_;
+    std::shared_ptr<const std::vector<uint8_t>> backing_blob_;
     BinaryArchiveStore archive_;
 };
 

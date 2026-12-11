@@ -7,6 +7,7 @@
 #include <cerrno>
 #include <chrono>
 #include <cmath>
+#include <cstdarg>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -30,6 +31,51 @@
 namespace snapmetal::runtime {
 
 namespace {
+
+// ARM64 Device-GRE (kIOMapWriteCombineCache) safe copy/zero helpers for GPU BO CPU pointers:
+// avoids _platform_memmove/_platform_bzero (DC ZVA & unaligned STP) which raise SIGBUS code=0x101
+// (EXC_ARM_DA_ALIGN) whenever the 480 MiB high-DRAM pool overflows into system-RAM WC BOs.
+inline void wc_safe_memcpy(void* dst, const void* src, size_t n) noexcept {
+    if (!dst || !src || n == 0u) return;
+    auto* d = static_cast<volatile uint8_t*>(dst);
+    const auto* s = static_cast<const uint8_t*>(src);
+    while (n > 0u && (reinterpret_cast<uintptr_t>(d) & 7u) != 0u) {
+        *d++ = *s++;
+        --n;
+    }
+    auto* d64 = reinterpret_cast<volatile uint64_t*>(d);
+    while (n >= 8u) {
+        uint64_t v = 0ull;
+        std::memcpy(&v, s, 8u);
+        *d64++ = v;
+        s += 8u;
+        n -= 8u;
+    }
+    d = reinterpret_cast<volatile uint8_t*>(d64);
+    while (n > 0u) {
+        *d++ = *s++;
+        --n;
+    }
+}
+
+inline void wc_safe_memset_zero(void* dst, size_t n) noexcept {
+    if (!dst || n == 0u) return;
+    auto* d = static_cast<volatile uint8_t*>(dst);
+    while (n > 0u && (reinterpret_cast<uintptr_t>(d) & 7u) != 0u) {
+        *d++ = 0u;
+        --n;
+    }
+    auto* d64 = reinterpret_cast<volatile uint64_t*>(d);
+    while (n >= 8u) {
+        *d64++ = 0ull;
+        n -= 8u;
+    }
+    d = reinterpret_cast<volatile uint8_t*>(d64);
+    while (n > 0u) {
+        *d++ = 0u;
+        --n;
+    }
+}
 
 uint64_t monotonic_media_ns() noexcept {
 #if defined(__APPLE__)
@@ -146,6 +192,16 @@ void flush_bo_range(const std::shared_ptr<GpuBo>& bo, void* ptr, size_t bytes) n
     if (!ptr || bytes == 0u) return;
     if (bo && bo->needs_cpu_cache_maint()) {
         SnapDevice::force_dcache_flush(ptr, bytes);
+        return;
+    }
+    SnapDevice::dcache_flush(ptr, bytes);
+}
+
+// Clean-only CPU->GPU publish (dc cvac): preserves hot L1/L2 lines instead of evicting them.
+void clean_bo_range_for_gpu(const std::shared_ptr<GpuBo>& bo, void* ptr, size_t bytes) noexcept {
+    if (!ptr || bytes == 0u) return;
+    if (bo && bo->needs_cpu_cache_maint()) {
+        SnapDevice::dcache_clean_poc(ptr, bytes);
         return;
     }
     SnapDevice::dcache_flush(ptr, bytes);
@@ -722,7 +778,33 @@ bool SnapTexture::replace_region(uint32_t x,
                                  const void* src_bytes,
                                  uint32_t src_bytes_per_row,
                                  uint32_t src_bytes_per_image) noexcept {
-    if (ubwc) return false;
+    if (ubwc) {
+        if (device && device->xray_role() != SnapDevice::XrayRole::None &&
+            device->xray_crep_cnt_.fetch_add(1u, std::memory_order_relaxed) < 48u) {
+            device->xray_log("REP_UBWC_DROP id=%u %ux%u f=%u", xray_id, w, h, desc.pixel_format);
+        }
+        return false;
+    }
+    if (device && src_bytes && w >= 64u && h >= 64u) {
+        const auto xr = device->xray_role();
+        if (xr == SnapDevice::XrayRole::Compass &&
+            device->xray_crep_cnt_.fetch_add(1u, std::memory_order_relaxed) < 48u) {
+            uint32_t d0 = 0u, d1 = 0u;
+            std::memcpy(&d0, src_bytes, 4u);
+            const size_t rstride = src_bytes_per_row ? src_bytes_per_row : (w * 4u);
+            if (h > 1u && rstride >= 4u) {
+                std::memcpy(&d1, static_cast<const uint8_t*>(src_bytes) + (h / 2u) * rstride, 4u);
+            }
+            device->xray_log("CREP id=%u %u,%u,%ux%u f=%u sbpr=%u p=%u d=%x,%x",
+                             xray_id, x, y, w, h, desc.pixel_format, src_bytes_per_row,
+                             mip_pitch(mip_level), d0, d1);
+        } else if (xr == SnapDevice::XrayRole::Backboard && w >= 180u && h >= 180u &&
+                   device->xray_brep_cnt_.fetch_add(1u, std::memory_order_relaxed) < 24u) {
+            device->xray_log("BREP id=%u %ux%u f=%u sbpr=%u p=%u",
+                             xray_id, w, h, desc.pixel_format, src_bytes_per_row,
+                             mip_pitch(mip_level));
+        }
+    }
     if (mip_level >= effective_mip_levels()) return false;
     uint8_t* dst_base = static_cast<uint8_t*>(cpu_base());
     if (!dst_base || !src_bytes || w == 0u || h == 0u || d == 0u) return false;
@@ -790,6 +872,9 @@ bool SnapTexture::replace_region(uint32_t x,
                 bo = std::move(new_bo);
                 dst_base = static_cast<uint8_t*>(bo->cpu_ptr);
                 bake_cached_tex_desc();
+                if (bindless_slot != 0u && cached_tex_desc_valid) {
+                    device->update_bindless_texture_slot(bindless_slot, cached_tex_desc);
+                }
                 orphaned_bo = true;
             }
         }
@@ -812,9 +897,9 @@ bool SnapTexture::replace_region(uint32_t x,
         (bo ? bo->needs_initial_clear : needs_initial_clear);
     if (need_init_clear) {
         if (bo && bo->cpu_ptr && bo->bytes > 0u) {
-            std::memset(bo->cpu_ptr, 0, static_cast<size_t>(bo->bytes));
+            wc_safe_memset_zero(bo->cpu_ptr, static_cast<size_t>(bo->bytes));
         } else if (limit > 0u) {
-            std::memset(dst_base, 0, limit);
+            wc_safe_memset_zero(dst_base, limit);
         }
         needs_initial_clear = false;
         if (bo) bo->needs_initial_clear = false;
@@ -845,6 +930,8 @@ bool SnapTexture::replace_region(uint32_t x,
             const uint8_t* sp = src_plane + static_cast<size_t>(row) * eff_src_row;
             if (xr10_conv) {
                 convert_xr10_row_to_fp16(sp, dp, w, desc.pixel_format);
+            } else if (bo && !bo->imported) {
+                wc_safe_memcpy(dp, sp, row_bytes);
             } else {
                 std::memmove(dp, sp, row_bytes);
             }
@@ -875,6 +962,7 @@ bool SnapTexture::replace_region(uint32_t x,
     if (bo) {
         bo->cpu_modified_since_gpu.store(true, std::memory_order_release);
         bo->cpu_accessed_since_alloc.store(true, std::memory_order_release);
+        bo->note_cpu_write(limit);
         bo->cpu_dirty_gen.fetch_add(1u, std::memory_order_release);
     }
     if (need_el0_maint) {
@@ -1057,6 +1145,7 @@ SnapDevice::~SnapDevice() {
     diag_ckpt_bo_.reset();
     safe_samp_desc_bo_.reset();
     safe_tex_desc_bo_.reset();
+    safe_sink_bo_.reset();
     safe_zero_bo_.reset();
 }
 
@@ -1078,7 +1167,10 @@ bool SnapDevice::init() {
         const char* sds_env = std::getenv("SNAPMETAL_ENABLE_SDS");
         cached_enable_sds_ = (!sds_env || sds_env[0] != '0');
         const char* ubwc_env = std::getenv("SNAPMETAL_ENABLE_UBWC");
-        cached_enable_ubwc_ = (!ubwc_env || ubwc_env[0] != '0');
+        // Default UBWC 4.0 OFF on live iOS: backboardd mixes GMEM + Tile + SYSMEM + fb_fetch on
+        // small non-aligned offscreen Liquid Glass targets where UBWC caused localized black blocks;
+        // Linear GMEM + VSC + SDS keeps 100% on-chip GMEM speed with zero corruption.
+        cached_enable_ubwc_ = (ubwc_env && ubwc_env[0] == '1');
         const char* vsc_env = std::getenv("SNAPMETAL_VSC");
         const char* gmem_vsc_env = std::getenv("SNAPMETAL_GMEM_VSC");
         if ((vsc_env && vsc_env[0] == '0') || (gmem_vsc_env && gmem_vsc_env[0] == '0')) {
@@ -1110,16 +1202,28 @@ bool SnapDevice::init() {
     va_alloc_ = std::make_unique<kmd::GpuVaAllocator>(info_.va_start, info_.va_size);
     init_process_memory_limits();
     init_shader_disk_cache();
+    // Keep safe_zero_bo_ CoherentRo (immutable all-zeros for read-only fallbacks like TPL1 border
+    // color, unbound RO textures/VBs/constbufs), and allocate a separate GPU-writable safe_sink_bo_
+    // (NonCoherentRw) for EVERY GPU-writable fallback slot (A750 VSC unk_strm_iova, shader
+    // pvt_mem_gpu_va, RB depth/stencil/MRT init, unbound UAVs) so anon_mmap clients (e.g.
+    // com.apple.WebKit.GPU / Safari) NEVER hit an SMMU Write Permission Fault (fsr=0x408)!
     safe_zero_bo_ = alloc_gpu_bo(65536u, 4096u, true, AnonMapMode::CoherentRo);
     if (safe_zero_bo_ && safe_zero_bo_->cpu_ptr) {
-        std::memset(safe_zero_bo_->cpu_ptr, 0, safe_zero_bo_->bytes);
+        wc_safe_memset_zero(safe_zero_bo_->cpu_ptr, safe_zero_bo_->bytes);
         flush_bo_range(safe_zero_bo_, safe_zero_bo_->cpu_ptr, safe_zero_bo_->bytes);
         safe_zero_bo_->immutable_flushed = true;
         safe_zero_bo_->cpu_writable_noncoherent = false;
     }
+    safe_sink_bo_ = alloc_gpu_bo(65536u, 4096u, true, AnonMapMode::NonCoherentRw);
+    if (safe_sink_bo_ && safe_sink_bo_->cpu_ptr) {
+        wc_safe_memset_zero(safe_sink_bo_->cpu_ptr, safe_sink_bo_->bytes);
+        flush_bo_range(safe_sink_bo_, safe_sink_bo_->cpu_ptr, safe_sink_bo_->bytes);
+        safe_sink_bo_->immutable_flushed = true;
+        safe_sink_bo_->cpu_writable_noncoherent = false;
+    }
     safe_tex_desc_bo_ = alloc_gpu_bo(4096u, 4096u, true, AnonMapMode::CoherentRo);
     if (safe_tex_desc_bo_ && safe_tex_desc_bo_->cpu_ptr && safe_zero_bo_) {
-        std::memset(safe_tex_desc_bo_->cpu_ptr, 0, safe_tex_desc_bo_->bytes);
+        wc_safe_memset_zero(safe_tex_desc_bo_->cpu_ptr, safe_tex_desc_bo_->bytes);
         a750::Texture2DDesc td{};
         td.gpu_va = safe_zero_bo_->gpu_va;
         td.width = 1u;
@@ -1134,7 +1238,7 @@ bool SnapDevice::init() {
         a750::encode_tex_descriptor_2d(td, single);
         auto* dst = static_cast<uint32_t*>(safe_tex_desc_bo_->cpu_ptr);
         for (uint32_t i = 0; i < 64u; ++i) {
-            std::memcpy(dst + i * 16u, single, sizeof(single));
+            wc_safe_memcpy(dst + i * 16u, single, sizeof(single));
         }
         flush_bo_range(safe_tex_desc_bo_, safe_tex_desc_bo_->cpu_ptr, safe_tex_desc_bo_->bytes);
         safe_tex_desc_bo_->immutable_flushed = true;
@@ -1142,13 +1246,13 @@ bool SnapDevice::init() {
     }
     safe_samp_desc_bo_ = alloc_gpu_bo(4096u, 4096u, true, AnonMapMode::CoherentRo);
     if (safe_samp_desc_bo_ && safe_samp_desc_bo_->cpu_ptr) {
-        std::memset(safe_samp_desc_bo_->cpu_ptr, 0, safe_samp_desc_bo_->bytes);
+        wc_safe_memset_zero(safe_samp_desc_bo_->cpu_ptr, safe_samp_desc_bo_->bytes);
         a750::SamplerDesc sd{};
         uint32_t single[4]{};
         a750::encode_sampler_descriptor(sd, single);
         auto* dst = static_cast<uint32_t*>(safe_samp_desc_bo_->cpu_ptr);
         for (uint32_t i = 0; i < 64u; ++i) {
-            std::memcpy(dst + i * 4u, single, sizeof(single));
+            wc_safe_memcpy(dst + i * 4u, single, sizeof(single));
         }
         flush_bo_range(safe_samp_desc_bo_, safe_samp_desc_bo_->cpu_ptr, safe_samp_desc_bo_->bytes);
         safe_samp_desc_bo_->immutable_flushed = true;
@@ -1156,7 +1260,7 @@ bool SnapDevice::init() {
     }
     diag_ckpt_bo_ = alloc_gpu_bo(4096u, 4096u);
     if (diag_ckpt_bo_ && diag_ckpt_bo_->cpu_ptr) {
-        std::memset(diag_ckpt_bo_->cpu_ptr, 0, diag_ckpt_bo_->bytes);
+        wc_safe_memset_zero(diag_ckpt_bo_->cpu_ptr, diag_ckpt_bo_->bytes);
         if (diag_ckpt_bo_->needs_cpu_cache_maint()) {
             (void)flush_noncoherent_bo(diag_ckpt_bo_.get());
         } else {
@@ -1170,7 +1274,7 @@ bool SnapDevice::init() {
     // Persistent 32 KiB per-pass GPU hardware timestamp ring (64 CB slots x 32 passes x 16B).
     pass_ts_bo_ = alloc_gpu_bo(32768u, 4096u);
     if (pass_ts_bo_ && pass_ts_bo_->cpu_ptr) {
-        std::memset(pass_ts_bo_->cpu_ptr, 0, pass_ts_bo_->bytes);
+        wc_safe_memset_zero(pass_ts_bo_->cpu_ptr, pass_ts_bo_->bytes);
         if (pass_ts_bo_->needs_cpu_cache_maint()) {
             (void)flush_noncoherent_bo(pass_ts_bo_.get());
         } else {
@@ -1184,7 +1288,7 @@ bool SnapDevice::init() {
         static_cast<uint64_t>(apple8::kDefaultBindlessSlots) * apple8::kBindlessSlotBytes;
     bindless_heap_bo_ = alloc_gpu_bo(bindless_bytes, 4096u, true, AnonMapMode::CoherentRo);
     if (bindless_heap_bo_ && bindless_heap_bo_->cpu_ptr && bindless_heap_bo_->gpu_va != 0u) {
-        std::memset(bindless_heap_bo_->cpu_ptr, 0, static_cast<size_t>(bindless_bytes));
+        wc_safe_memset_zero(bindless_heap_bo_->cpu_ptr, static_cast<size_t>(bindless_bytes));
         bindless_heap_.attach_backing(bindless_heap_bo_->cpu_ptr, bindless_heap_bo_->gpu_va,
                                       apple8::kDefaultBindlessSlots);
         flush_bo_range(bindless_heap_bo_, bindless_heap_bo_->cpu_ptr,
@@ -1210,6 +1314,12 @@ uint32_t SnapDevice::alloc_bindless_texture_slot(const uint32_t dwords[16],
         *out_guard = std::move(g);
     }
     return slot;
+}
+
+void SnapDevice::update_bindless_texture_slot(uint32_t slot, const uint32_t dwords[16]) noexcept {
+    if (slot != 0u && dwords) {
+        (void)bindless_heap_.write_texture_descriptor(slot, dwords);
+    }
 }
 
 uint32_t SnapDevice::alloc_bindless_sampler_slot(const uint32_t dwords[4],
@@ -1396,6 +1506,38 @@ void SnapDevice::init_process_memory_limits() noexcept {
 #endif
     is_low_jetsam_daemon_ = low_jetsam;
     is_backboard_compositor_ = is_backboard;
+#if defined(__APPLE__)
+    static const bool xray_env_enabled = []() noexcept {
+        const char* v = std::getenv("SNAPMETAL_XRAY");
+        return v && v[0] == '1';
+    }();
+    const uint32_t boot_cap_seq =
+        (service_port_ != 0u) ? (kmd::read_iokit_probe_mode(service_port_) >> 8u) : 0u;
+    if (boot_cap_seq != 0u) {
+        diag_cap_seq_seen_.store(boot_cap_seq, std::memory_order_relaxed);
+    }
+    if (xray_env_enabled || boot_cap_seq != 0u) {
+        if (const char* prog = getprogname(); prog && service_port_ != 0u) {
+            if (std::strstr(prog, "Compass") != nullptr) {
+                xray_role_ = XrayRole::Compass;
+                xray_log("CMP INIT %s pid=%d", prog, static_cast<int>(getpid()));
+            } else if (is_backboard) {
+                xray_role_ = XrayRole::Backboard;
+                xray_log("BB INIT pid=%d seq=%u", static_cast<int>(getpid()), boot_cap_seq);
+            } else if (std::strstr(prog, "Safari") != nullptr ||
+                       std::strstr(prog, "WebKit") != nullptr) {
+                xray_role_ = XrayRole::WebKit;
+                xray_log("WK INIT %.24s pid=%d seq=%u", prog, static_cast<int>(getpid()),
+                         boot_cap_seq);
+            } else if (std::strstr(prog, "VoiceMemos") != nullptr ||
+                       std::strstr(prog, "Music") != nullptr) {
+                xray_role_ = XrayRole::VoiceMemos;
+                xray_log("VM INIT %.24s pid=%d seq=%u", prog, static_cast<int>(getpid()),
+                         boot_cap_seq);
+            }
+        }
+    }
+#endif
     if (low_jetsam) {
         // Keep pool ceiling >= 4 MiB so small CB backing BOs (128 KiB IB + 256 KiB stage) plus
         // transient icon textures recycle at 100% hit rate without self-eviction thrash!
@@ -1409,27 +1551,37 @@ void SnapDevice::init_process_memory_limits() noexcept {
     }
     if (is_backboard) {
         pool_max_bo_bytes_ = large_va ? (48ull * 1024ull * 1024ull) : (16ull * 1024ull * 1024ull);
-        pool_max_total_bytes_ = large_va ? (256ull * 1024ull * 1024ull) : (48ull * 1024ull * 1024ull);
-        pool_max_entries_ = large_va ? 384u : 64u;
-        pool_idle_keep_floor_ = 128ull * 1024ull * 1024ull;
+        // Keep backboardd's idle BO pool fast (128 MiB / 256 entries, 48 MiB idle floor) so
+        // backboardd + SpringBoard + active apps stay comfortably inside the 480 MiB high-DRAM pool!
+        pool_max_total_bytes_ = large_va ? (128ull * 1024ull * 1024ull) : (48ull * 1024ull * 1024ull);
+        pool_max_entries_ = large_va ? 256u : 64u;
+        pool_idle_keep_floor_ = 48ull * 1024ull * 1024ull;
         // With KMD V35.15 O(1) VmImportTracker + surgical RO eviction + async BO reaper,
         // keep 256 entries / 256 MiB hot in backboardd so Home/CC/NC/Today/App surfaces stay cached!
         import_lru_max_bytes_ = 256ull * 1024ull * 1024ull;
         import_lru_max_entries_ = 256u;
     } else if (is_springboard) {
         pool_max_bo_bytes_ = large_va ? (32ull * 1024ull * 1024ull) : (16ull * 1024ull * 1024ull);
-        pool_max_total_bytes_ = large_va ? (160ull * 1024ull * 1024ull) : (48ull * 1024ull * 1024ull);
-        pool_max_entries_ = large_va ? 256u : 64u;
-        pool_idle_keep_floor_ = 96ull * 1024ull * 1024ull;
+        pool_max_total_bytes_ = large_va ? (48ull * 1024ull * 1024ull) : (32ull * 1024ull * 1024ull);
+        pool_max_entries_ = large_va ? 128u : 64u;
+        pool_idle_keep_floor_ = 16ull * 1024ull * 1024ull;
         import_lru_max_bytes_ = 256ull * 1024ull * 1024ull;
         import_lru_max_entries_ = 256u;
     } else {
-        pool_max_bo_bytes_ = large_va ? (24ull * 1024ull * 1024ull) : (16ull * 1024ull * 1024ull);
-        pool_max_total_bytes_ = large_va ? (64ull * 1024ull * 1024ull) : (48ull * 1024ull * 1024ull);
-        pool_max_entries_ = large_va ? 128u : 64u;
-        pool_idle_keep_floor_ = 48ull * 1024ull * 1024ull;
+        // Keep >= 32 MiB max BO / 32 MiB pool budget on large-VA apps so transient RTs stay pooled
+        // while backboardd + SpringBoard + active apps stay inside the 480 MiB fast Copyback pool.
+        pool_max_bo_bytes_ = large_va ? (32ull * 1024ull * 1024ull) : (16ull * 1024ull * 1024ull);
+        pool_max_total_bytes_ = large_va ? (32ull * 1024ull * 1024ull) : (24ull * 1024ull * 1024ull);
+        pool_max_entries_ = large_va ? 80u : 48u;
+        pool_idle_keep_floor_ = 8ull * 1024ull * 1024ull;
         import_lru_max_bytes_ = 160ull * 1024ull * 1024ull;
         import_lru_max_entries_ = 128u;
+    }
+}
+
+void SnapBuffer::invalidate_range_for_cpu(void* ptr, size_t bytes) noexcept {
+    if (ptr && bytes > 0u) {
+        SnapDevice::dcache_clean_invalidate_poc(ptr, bytes);
     }
 }
 
@@ -1441,11 +1593,14 @@ void SnapDevice::dcache_flush(void* addr, size_t bytes) noexcept {
         }
         return;
     }
-    (void)addr;
-    (void)bytes;
+    if (addr && bytes > 0) {
+        // Owned BOs map Normal Write-Back Copyback (kIOMapCopybackCache=0x300) on CPU while GPU
+        // maps them Non-Cacheable Outer-Shareable (wb=0, sh=2); clean dirty lines to PoC via EL0
+        // dc cvac (untrapped on houji SCTLR_EL1.UCI=1).
+        dcache_clean_poc(addr, bytes);
+        return;
+    }
 #if defined(__aarch64__)
-    // Owned BOs map Write-Combined (kIOMapWriteCombineCache=0x400) and live houji kernel runs
-    // full hardware IO-coherence (H27-GPU-PIPE coh=1/1); drain CPU WC store buffer with dsb sy.
     __asm__ volatile("dsb sy" ::: "memory");
 #else
     std::atomic_thread_fence(std::memory_order_seq_cst);
@@ -1774,9 +1929,355 @@ void SnapDevice::note_error(const std::string& msg) noexcept {
     last_error_ = msg;
 }
 
+void SnapDevice::xray_log(const char* fmt, ...) noexcept {
+    if (service_port_ == 0u || xray_role_ == XrayRole::None || !fmt) return;
+    char body[84]{};
+    va_list ap;
+    va_start(ap, fmt);
+    std::vsnprintf(body, sizeof(body), fmt, ap);
+    va_end(ap);
+
+    uint8_t row = 4u;
+    uint32_t seq = 0u;
+    {
+        std::lock_guard<std::mutex> lock(xray_mu_);
+        seq = ++xray_line_seq_;
+        uint8_t base = 4u, span = 12u;
+        if (xray_role_ == XrayRole::Backboard) {
+            base = 16u;
+            span = 8u;
+        } else if (xray_role_ == XrayRole::WebKit || xray_role_ == XrayRole::VoiceMemos) {
+            base = 24u;
+            span = 6u;
+        }
+        row = static_cast<uint8_t>(base + (xray_row_cursor_ % span));
+        ++xray_row_cursor_;
+    }
+    char out[96]{};
+    const int n = std::snprintf(out, sizeof(out) - 1u, "XR|%u|%s", seq, body);
+    const size_t len = (n > 0) ? std::min<size_t>(static_cast<size_t>(n), 93u) : 0u;
+    if (len > 0u) {
+        out[len] = '~';
+        out[len + 1u] = '\0';
+        kmd::emit_iokit_metal_row(service_port_, row, out);
+#if defined(__APPLE__)
+        // Space bursts on Compass/WebKit slightly so the 20 ms kernel drainer never loses a slot.
+        if (xray_role_ != XrayRole::Backboard) {
+            usleep(2200u);
+        }
+#endif
+    }
+}
+
+bool SnapDevice::xray_should_log_bb_surface(uint32_t surf_id, uint32_t seed) noexcept {
+    if (surf_id == 0u) return false;
+    const uint64_t key = (static_cast<uint64_t>(surf_id) << 32) | seed;
+    std::lock_guard<std::mutex> lock(xray_mu_);
+    if (xray_bb_is_total_ >= 96u) return false;
+    for (uint64_t v : xray_bb_is_seen_) {
+        if (v == key) return false;
+    }
+    xray_bb_is_seen_[xray_bb_is_pos_ % xray_bb_is_seen_.size()] = key;
+    ++xray_bb_is_pos_;
+    ++xray_bb_is_total_;
+    return true;
+}
+
+bool SnapDevice::xray_should_log_bb_use(uint32_t surf_id, uint32_t seed) noexcept {
+    if (surf_id == 0u) return false;
+    const uint64_t key = (static_cast<uint64_t>(surf_id) << 32) | seed;
+    std::lock_guard<std::mutex> lock(xray_mu_);
+    if (xray_bb_use_total_ >= 96u) return false;
+    for (uint64_t v : xray_bb_use_seen_) {
+        if (v == key) return false;
+    }
+    xray_bb_use_seen_[xray_bb_use_pos_ % xray_bb_use_seen_.size()] = key;
+    ++xray_bb_use_pos_;
+    ++xray_bb_use_total_;
+    return true;
+}
+
+void SnapDevice::xray_inspect_texture_memory(const char* tag,
+                                             const std::shared_ptr<SnapTexture>& t) noexcept {
+    if (!t || !t->bo || !t->bo->cpu_ptr || t->bo->bytes < 16u) return;
+    const uint8_t* base = static_cast<const uint8_t*>(t->bo->cpu_ptr);
+    const size_t total = static_cast<size_t>(t->bo->bytes);
+    const uint32_t is_id = t->iosurface_id;
+    if (t->ubwc && t->ubwc_layout.flag_total_bytes >= 8u && t->ubwc_layout.flag_total_bytes < total) {
+        const size_t fl_sz = std::min<size_t>(static_cast<size_t>(t->ubwc_layout.flag_total_bytes), 256u);
+        dcache_clean_invalidate_poc(base, fl_sz);
+        uint32_t nz_f = 0u, ff_f = 0u;
+        for (size_t i = 0u; i < fl_sz; ++i) {
+            if (base[i] == 0xffu) ++ff_f;
+            else if (base[i] != 0u) ++nz_f;
+        }
+        const size_t data_off = static_cast<size_t>(t->ubwc_layout.flag_total_bytes);
+        const size_t data_len = total - data_off;
+        uint32_t d0 = 0u, dm = 0u, nz_d = 0u;
+        if (data_len >= 16u) {
+            dcache_clean_invalidate_poc(base + data_off, std::min<size_t>(data_len, 4096u));
+            std::memcpy(&d0, base + data_off, 4u);
+            const size_t mid = (data_len / 2u) & ~3ull;
+            dcache_clean_invalidate_poc(base + data_off + mid, std::min<size_t>(data_len - mid, 4096u));
+            std::memcpy(&dm, base + data_off + mid, 4u);
+            const size_t step = std::max<size_t>(4u, (data_len / 64u) & ~3ull);
+            for (size_t off = 0u; off + 4u <= data_len && off < step * 64u; off += step) {
+                uint32_t wv = 0u;
+                std::memcpy(&wv, base + data_off + off, 4u);
+                if (wv != 0u) ++nz_d;
+            }
+        }
+        xray_log("%s id=%u is=%u u=1 fl=%02x%02x%02x%02x,%02x%02x(nz=%u,ff=%u) d=%x,%x(%u)",
+                 tag, t->xray_id, is_id, base[0], base[1], base[2], base[3], base[4], base[5],
+                 nz_f, ff_f, d0, dm, nz_d);
+    } else {
+        const size_t data_off = std::min<size_t>(t->base_offset, total);
+        const size_t data_len = total - data_off;
+        uint32_t d0 = 0u, dm = 0u, nz_d = 0u;
+        if (data_len >= 16u) {
+            dcache_clean_invalidate_poc(base + data_off, std::min<size_t>(data_len, 4096u));
+            std::memcpy(&d0, base + data_off, 4u);
+            const size_t mid = (data_len / 2u) & ~3ull;
+            dcache_clean_invalidate_poc(base + data_off + mid, std::min<size_t>(data_len - mid, 4096u));
+            std::memcpy(&dm, base + data_off + mid, 4u);
+            const size_t step = std::max<size_t>(4u, (data_len / 64u) & ~3ull);
+            for (size_t off = 0u; off + 4u <= data_len && off < step * 64u; off += step) {
+                uint32_t wv = 0u;
+                std::memcpy(&wv, base + data_off + off, 4u);
+                if (wv != 0u) ++nz_d;
+            }
+        }
+        xray_log("%s id=%u is=%u u=0 p=%u off=%u d=%x,%x nz=%u/64",
+                 tag, t->xray_id, is_id, t->bytes_per_row, t->base_offset, d0, dm, nz_d);
+    }
+}
+
+uint32_t SnapDevice::poll_diag_capture_seq() noexcept {
+    if (service_port_ == 0u || xray_role_ == XrayRole::None) return 0u;
+    const uint64_t now = monotonic_media_ns();
+    uint64_t prev_ns = diag_cap_last_poll_ns_.load(std::memory_order_relaxed);
+    if (prev_ns != 0ull && now > prev_ns && (now - prev_ns) < 80000000ull) {
+        return diag_cap_seq_seen_.load(std::memory_order_relaxed);
+    }
+    if (!diag_cap_last_poll_ns_.compare_exchange_strong(prev_ns, now,
+                                                        std::memory_order_relaxed)) {
+        return diag_cap_seq_seen_.load(std::memory_order_relaxed);
+    }
+    return kmd::read_iokit_probe_mode(service_port_) >> 8u;
+}
+
+SnapDevice::XrayBlackScan SnapDevice::xray_scan_texture(
+    const std::shared_ptr<SnapTexture>& t) noexcept {
+    XrayBlackScan out{};
+    if (!t || !t->bo || !t->bo->cpu_ptr || t->bo->bytes < 64u || !t->bo->va_guaranteed_live_async()) {
+        return out;
+    }
+    const uint32_t w = t->desc.width;
+    const uint32_t h = t->desc.height;
+    if (w < 128u || h < 64u) return out;
+    const uint8_t* base = static_cast<const uint8_t*>(t->bo->cpu_ptr);
+    const size_t total = static_cast<size_t>(t->bo->bytes);
+    const bool can_inval = t->bo->gpu_writable && t->bo->needs_cpu_cache_maint();
+
+    if (t->ubwc) {
+        const size_t fl_bytes = static_cast<size_t>(t->ubwc_layout.flag_total_bytes);
+        const uint32_t fp = t->ubwc_layout.flag_pitch_bytes;
+        const uint32_t bw = (w + 15u) / 16u;
+        const uint32_t bh = (h + 3u) / 4u;
+        if (fp < bw || fl_bytes == 0u || fl_bytes > total ||
+            static_cast<size_t>(fp) * static_cast<size_t>(bh) > fl_bytes || bh < 8u) {
+            return out;
+        }
+        if (can_inval) {
+            dcache_clean_invalidate_poc(base, fl_bytes);
+        }
+        out.valid = true;
+        out.is_ubwc = true;
+        uint32_t first_hit_y = 0xffffffffu, last_hit_y = 0u;
+        uint32_t best_x0 = 0u, best_x1 = 0u;
+        for (uint32_t by = 2u; by + 2u < bh; ++by) {
+            const uint8_t* row = base + static_cast<size_t>(by) * fp;
+            uint32_t nz = 0u;
+            uint32_t run = 0u, rstart = 0u, rbest = 0u, bx0 = 0u, bx1 = 0u;
+            for (uint32_t bx = 0u; bx < bw; ++bx) {
+                if (row[bx] == 0x00u) {
+                    if (run == 0u) rstart = bx;
+                    ++run;
+                    if (run > rbest) {
+                        rbest = run;
+                        bx0 = rstart;
+                        bx1 = bx;
+                    }
+                } else {
+                    ++nz;
+                    run = 0u;
+                }
+            }
+            if (nz > 0u) ++out.nonblack_rows;
+            if (rbest >= 6u) { // >= 96 px pure-black UBWC zero-flag run
+                const uint32_t mx = (bx0 + bx1) / 2u;
+                const uint32_t up = (by >= 4u) ? (by - 4u) : 0u;
+                const uint32_t dn = std::min(bh - 1u, by + 4u);
+                const bool nb_nonblack =
+                    (base[static_cast<size_t>(up) * fp + mx] != 0x00u) ||
+                    (base[static_cast<size_t>(dn) * fp + mx] != 0x00u);
+                if (nb_nonblack) {
+                    ++out.sharp_rows;
+                    if (first_hit_y == 0xffffffffu) first_hit_y = by * 4u;
+                    last_hit_y = by * 4u + 3u;
+                    if (rbest * 16u > out.max_run) {
+                        out.max_run = rbest * 16u;
+                        best_x0 = bx0 * 16u;
+                        best_x1 = std::min(w, (bx1 + 1u) * 16u) - 1u;
+                    }
+                }
+            }
+        }
+        if (first_hit_y != 0xffffffffu) {
+            out.x0 = best_x0;
+            out.x1 = best_x1;
+            out.y0 = first_hit_y;
+            out.y1 = last_hit_y;
+            out.a0_pct = 100u;
+        }
+        return out;
+    }
+
+    const uint32_t cpp = gmem::pixel_format_cpp(t->snap_format);
+    if (cpp != 4u && cpp != 8u) return out;
+    const size_t pitch = static_cast<size_t>(t->bytes_per_row);
+    const size_t data_off = static_cast<size_t>(t->base_offset);
+    if (pitch < static_cast<size_t>(w) * cpp || data_off >= total) return out;
+    const size_t avail_rows = (total - data_off) / pitch;
+    const uint32_t eff_h = static_cast<uint32_t>(std::min<size_t>(h, avail_rows));
+    if (eff_h < 64u) return out;
+
+    const uint8_t* data = base + data_off;
+    auto is_black_px = [cpp](const uint8_t* row, uint32_t x, bool* alpha_zero) noexcept -> bool {
+        if (cpp == 4u) {
+            uint32_t p = 0u;
+            std::memcpy(&p, row + static_cast<size_t>(x) * 4u, 4u);
+            if ((p & 0x00ffffffu) == 0u) {
+                if (alpha_zero) *alpha_zero = ((p >> 24u) == 0u);
+                return true;
+            }
+            return false;
+        }
+        uint64_t p = 0ull;
+        std::memcpy(&p, row + static_cast<size_t>(x) * 8u, 8u);
+        // RGBA16F: R, G, B are low 48 bits (mask sign bits 0x7fff per channel)
+        if ((p & 0x00007fff7fff7fffull) == 0ull) {
+            if (alpha_zero) *alpha_zero = ((p >> 48u) == 0ull);
+            return true;
+        }
+        return false;
+    };
+    auto row_crc16 = [&](uint32_t y) noexcept -> uint16_t {
+        const uint8_t* row = data + static_cast<size_t>(y) * pitch;
+        if (can_inval) dcache_clean_invalidate_poc(row, static_cast<size_t>(w) * cpp);
+        uint32_t hval = 2166136261u;
+        const uint32_t xstep = std::max(1u, w / 32u);
+        for (uint32_t x = 0u; x < w; x += xstep) {
+            uint32_t v = 0u;
+            std::memcpy(&v, row + static_cast<size_t>(x) * cpp, 4u);
+            hval ^= v;
+            hval *= 16777619u;
+        }
+        return static_cast<uint16_t>((hval ^ (hval >> 16u)) & 0xffffu);
+    };
+
+    out.valid = true;
+    out.crc_t = row_crc16(eff_h / 5u);
+    out.crc_m = row_crc16(eff_h / 2u);
+    out.crc_b = row_crc16((eff_h * 4u) / 5u);
+
+    const uint32_t y_lo = eff_h / 16u;
+    const uint32_t y_hi = (eff_h * 15u) / 16u;
+    const uint32_t y_step = std::max(1u, (y_hi - y_lo) / 80u);
+    const uint32_t nb_dy = std::max(8u, y_step);
+    uint32_t first_hit_y = 0xffffffffu, last_hit_y = 0u;
+    uint32_t best_x0 = 0u, best_x1 = 0u, best_a0 = 0u, best_tot = 0u;
+
+    for (uint32_t y = y_lo; y < y_hi; y += y_step) {
+        const uint8_t* row = data + static_cast<size_t>(y) * pitch;
+        if (can_inval) {
+            dcache_clean_invalidate_poc(row, static_cast<size_t>(w) * cpp);
+        }
+        uint32_t run = 0u, rstart = 0u, ra0 = 0u;
+        uint32_t rbest = 0u, bx0 = 0u, bx1 = 0u, ba0 = 0u;
+        uint32_t nonblk = 0u;
+        for (uint32_t x = 0u; x < w; x += 2u) {
+            bool az = false;
+            if (is_black_px(row, x, &az)) {
+                if (run == 0u) {
+                    rstart = x;
+                    ra0 = 0u;
+                }
+                run += 2u;
+                if (az) ra0 += 2u;
+                if (run > rbest) {
+                    rbest = run;
+                    bx0 = rstart;
+                    bx1 = x + 1u;
+                    ba0 = ra0;
+                }
+            } else {
+                ++nonblk;
+                run = 0u;
+            }
+        }
+        if (nonblk >= 8u) ++out.nonblack_rows;
+        if (rbest >= 96u) {
+            const uint32_t mx = (bx0 + bx1) / 2u;
+            const uint32_t uy = (y >= nb_dy) ? (y - nb_dy) : 0u;
+            const uint32_t dy = std::min(eff_h - 1u, y + nb_dy);
+            const uint8_t* urow = data + static_cast<size_t>(uy) * pitch;
+            const uint8_t* drow = data + static_cast<size_t>(dy) * pitch;
+            if (can_inval) {
+                const size_t rem_u =
+                    (static_cast<size_t>(mx) * cpp < pitch) ? (pitch - static_cast<size_t>(mx) * cpp) : 0u;
+                const size_t inv_sz = std::min<size_t>(64u, rem_u);
+                if (inv_sz > 0u) {
+                    dcache_clean_invalidate_poc(urow + static_cast<size_t>(mx) * cpp, inv_sz);
+                    dcache_clean_invalidate_poc(drow + static_cast<size_t>(mx) * cpp, inv_sz);
+                }
+            }
+            const bool nb_nonblack = !is_black_px(urow, mx, nullptr) || !is_black_px(drow, mx, nullptr);
+            if (nb_nonblack) {
+                ++out.sharp_rows;
+                if (first_hit_y == 0xffffffffu) first_hit_y = y;
+                last_hit_y = y;
+                if (rbest > out.max_run) {
+                    out.max_run = rbest;
+                    best_x0 = bx0;
+                    best_x1 = std::min(w - 1u, bx1);
+                    best_a0 = ba0;
+                    best_tot = rbest;
+                }
+            }
+        }
+    }
+    if (first_hit_y != 0xffffffffu) {
+        out.x0 = best_x0;
+        out.x1 = best_x1;
+        out.y0 = first_hit_y;
+        out.y1 = last_hit_y;
+        out.a0_pct = (best_tot > 0u) ? ((best_a0 * 100u) / best_tot) : 0u;
+    }
+    return out;
+}
+
 void SnapDevice::record_error(SnapErrorCode code, int32_t kr, const std::string& detail) noexcept {
     ++stat_problems;
     const uint16_t raw_code = static_cast<uint16_t>(code);
+    if (xray_role_ != XrayRole::None &&
+        xray_err_cnt_.fetch_add(1u, std::memory_order_relaxed) < 48u) {
+        const char* rtag = (xray_role_ == XrayRole::Compass)
+                               ? "CMP"
+                               : ((xray_role_ == XrayRole::WebKit) ? "WK" : "BB");
+        xray_log("%s ERR %04x kr=%x %.36s", rtag, raw_code, static_cast<uint32_t>(kr),
+                 detail.c_str());
+    }
     {
         std::lock_guard<std::mutex> lock(diag_mu_);
         if (raw_code >= 0x68e0u && raw_code <= 0x68ffu) {
@@ -1824,18 +2325,24 @@ void SnapDevice::record_error(SnapErrorCode code, int32_t kr, const std::string&
 }
 
 bool SnapDevice::env_enable_sds() const noexcept {
+    const uint32_t pm = live_probe_mode();
+    if (pm == 1u || pm == 2u || pm == 3u || pm == 4u) return false;
     if (service_port_ != 0u) return cached_enable_sds_;
     const char* sds_env = std::getenv("SNAPMETAL_ENABLE_SDS");
     return (sds_env && sds_env[0] == '1');
 }
 
 bool SnapDevice::env_enable_ubwc() const noexcept {
+    const uint32_t pm = live_probe_mode();
+    if (pm == 1u || pm == 3u || pm == 5u || pm == 7u) return false;
     if (service_port_ != 0u) return cached_enable_ubwc_;
     const char* ubwc_env = std::getenv("SNAPMETAL_ENABLE_UBWC");
     return (ubwc_env && ubwc_env[0] == '1');
 }
 
 int8_t SnapDevice::env_vsc_mode() const noexcept {
+    const uint32_t pm = live_probe_mode();
+    if (pm == 1u || pm == 2u || pm == 3u || pm == 4u) return 2;
     if (service_port_ != 0u) return cached_vsc_mode_;
     const char* vsc_env = std::getenv("SNAPMETAL_VSC");
     const char* gmem_vsc_env = std::getenv("SNAPMETAL_GMEM_VSC");
@@ -1849,9 +2356,51 @@ bool SnapDevice::env_gmem_vsc() const noexcept {
 }
 
 bool SnapDevice::env_force_sysmem() const noexcept {
+    const uint32_t pm = live_probe_mode();
+    if (pm == 1u || pm == 2u || pm == 3u || pm == 4u) return true;
     if (service_port_ != 0u) return cached_force_sysmem_;
     const char* force_sys = std::getenv("SNAPMETAL_FORCE_SYSMEM");
     return (force_sys && force_sys[0] == '1');
+}
+
+uint32_t SnapDevice::poll_live_probe_mode() noexcept {
+    static const bool probe_enabled = []() noexcept {
+        const char* v = std::getenv("SNAPMETAL_LIVE_PROBE");
+        return v && v[0] == '1';
+    }();
+    if (!probe_enabled || service_port_ == 0u) return live_probe_mode();
+    const uint64_t now = monotonic_media_ns();
+    uint64_t prev_ns = live_probe_last_poll_ns_.load(std::memory_order_relaxed);
+    if (prev_ns != 0ull && now > prev_ns && (now - prev_ns) < 100000000ull) {
+        return live_probe_mode();
+    }
+    if (!live_probe_last_poll_ns_.compare_exchange_strong(prev_ns, now,
+                                                          std::memory_order_relaxed)) {
+        return live_probe_mode();
+    }
+    const uint32_t mode = kmd::read_iokit_probe_mode(service_port_) & 7u;
+    const uint32_t old = live_probe_mode_.exchange(mode, std::memory_order_acq_rel);
+    if (mode != old) {
+        static constexpr const char* kNames[8] = {
+            "BASE", "ALL_SAFE", "S_B", "S_U",
+            "S_W", "B_U", "B_W", "U_W",
+        };
+        if (mode == 1u || mode == 3u || mode == 5u || mode == 7u) {
+            std::vector<GpuBo*> drained;
+            {
+                std::lock_guard<std::mutex> lock(mu_);
+                pop_bo_pool_locked(drained);
+            }
+            for (GpuBo* p : drained) {
+                if (p) {
+                    destroy_bo_unlocked(p);
+                    delete p;
+                }
+            }
+        }
+        xray_log("PM mode=%u (%s)", mode, kNames[mode & 7u]);
+    }
+    return mode;
 }
 
 int8_t SnapDevice::env_gmem_mode() const noexcept {
@@ -2292,7 +2841,7 @@ std::vector<uint32_t> SnapDevice::acquire_ib_scratch() {
 }
 
 void SnapDevice::recycle_ib_scratch(std::vector<uint32_t>&& buf) noexcept {
-    if (buf.size() != 262144u) return;
+    if (buf.size() < 262144u || buf.size() > 1048576u) return;
     std::lock_guard<std::mutex> lock(ib_scratch_mu_);
     if (ib_scratch_pool_.size() < 16u) {
         ib_scratch_pool_.push_back(std::move(buf));
@@ -2305,16 +2854,16 @@ std::vector<uint32_t> SnapDevice::acquire_pass_ib_scratch() {
         if (!pass_ib_scratch_pool_.empty()) {
             auto buf = std::move(pass_ib_scratch_pool_.back());
             pass_ib_scratch_pool_.pop_back();
-            if (buf.size() == 65536u) return buf;
+            if (buf.size() >= 131072u) return buf;
         }
     }
     std::vector<uint32_t> fresh;
-    fresh.resize(65536u);
+    fresh.resize(131072u);
     return fresh;
 }
 
 void SnapDevice::recycle_pass_ib_scratch(std::vector<uint32_t>&& buf) noexcept {
-    if (buf.size() != 65536u) return;
+    if (buf.size() < 131072u || buf.size() > 524288u) return;
     std::lock_guard<std::mutex> lock(ib_scratch_mu_);
     if (pass_ib_scratch_pool_.size() < 16u) {
         pass_ib_scratch_pool_.push_back(std::move(buf));
@@ -2386,8 +2935,8 @@ bool SnapDevice::alloc_coherent_ro_slab(const void* data,
     if (bytes > kRoSlabMaxSuballoc) {
         auto bo = alloc_gpu_bo(bytes, 4096u, false, AnonMapMode::CoherentRo);
         if (!bo || !bo->cpu_ptr || bo->gpu_va == 0u) return false;
-        std::memcpy(bo->cpu_ptr, data, bytes);
-        flush_bo_range(bo, bo->cpu_ptr, bytes);
+        wc_safe_memcpy(bo->cpu_ptr, data, bytes);
+        clean_bo_range_for_gpu(bo, bo->cpu_ptr, bytes);
         bo->immutable_flushed = true;
         bo->cpu_writable_noncoherent = false;
         *out_gpu_va = bo->gpu_va;
@@ -2399,7 +2948,20 @@ bool SnapDevice::alloc_coherent_ro_slab(const void* data,
     if (!ro_slab_bo_ || !ro_slab_bo_->cpu_ptr || ro_slab_bo_->gpu_va == 0u ||
         off + bytes > ro_slab_bo_->bytes) {
         auto slab = alloc_gpu_bo(kRoSlabSize, 4096u, false, AnonMapMode::CoherentRo);
-        if (!slab || !slab->cpu_ptr || slab->gpu_va == 0u) return false;
+        if (!slab || !slab->cpu_ptr || slab->gpu_va == 0u) {
+            // Fallback when fragmented/tight address space cannot satisfy a 512 KiB slab:
+            // allocate an exact page-aligned dedicated CoherentRo BO instead of failing pipeline creation.
+            const size_t fallback_bytes = align_up(bytes, 4096u);
+            auto exact_bo = alloc_gpu_bo(fallback_bytes, 4096u, false, AnonMapMode::CoherentRo);
+            if (!exact_bo || !exact_bo->cpu_ptr || exact_bo->gpu_va == 0u) return false;
+            wc_safe_memcpy(exact_bo->cpu_ptr, data, bytes);
+            clean_bo_range_for_gpu(exact_bo, exact_bo->cpu_ptr, bytes);
+            exact_bo->immutable_flushed = true;
+            exact_bo->cpu_writable_noncoherent = false;
+            *out_gpu_va = exact_bo->gpu_va;
+            *out_bo = std::move(exact_bo);
+            return true;
+        }
         slab->immutable_flushed = true;
         slab->cpu_writable_noncoherent = false;
         ro_slab_bo_ = std::move(slab);
@@ -2407,8 +2969,8 @@ bool SnapDevice::alloc_coherent_ro_slab(const void* data,
         off = 0u;
     }
     uint8_t* dst = static_cast<uint8_t*>(ro_slab_bo_->cpu_ptr) + off;
-    std::memcpy(dst, data, bytes);
-    flush_bo_range(ro_slab_bo_, dst, bytes);
+    wc_safe_memcpy(dst, data, bytes);
+    clean_bo_range_for_gpu(ro_slab_bo_, dst, bytes);
     ro_slab_cursor_ = off + bytes;
     *out_gpu_va = ro_slab_bo_->gpu_va + static_cast<uint64_t>(off);
     *out_bo = ro_slab_bo_;
@@ -2435,33 +2997,52 @@ void SnapDevice::recycle_or_destroy_bo(GpuBo* bo) noexcept {
     const bool maybe_poolable =
         poolable_cpu && bo->handle != 0u && bo->gpu_va != 0u && bo->bytes > 0u &&
         bo->bytes <= max_pooled_bo_bytes;
-    if (maybe_poolable && bo->needs_cpu_cache_maint() &&
-        (bo->cpu_dirtied.load(std::memory_order_acquire) || bo->cpu_writable_noncoherent)) {
-        if (flush_noncoherent_bo(bo)) {
-            bo->cpu_dirtied = false;
-        } else {
-            bo->cpu_dirtied = true;
+    // CRITICAL ARM64 non-coherent BO pool safety: clean AND invalidate (`dc civac`) the ENTIRE BO
+    // whenever ANY CPU WB write may have dirtied cache lines (including Shared MTLBuffers reused via
+    // cached contents() pointers, replace_region writes, and uncommitted/cancelled CB stage BOs!).
+    // Prevents deferred ARM64 L2/L3 write-back evictions of stale 64-byte all-zero cache lines from
+    // overwriting live GPU-rendered textures with jagged 16-pixel-wide pure-black horizontal stripes!
+    const uint64_t hi_written = bo->cpu_written_hi.load(std::memory_order_acquire);
+    const bool full_cpu_unknown =
+        bo->cpu_writable_noncoherent ||
+        ((bo->cpu_dirtied.load(std::memory_order_acquire) ||
+          bo->cpu_modified_since_gpu.load(std::memory_order_acquire)) &&
+         hi_written == 0u);
+    const size_t recycle_flush_bytes =
+        full_cpu_unknown
+            ? static_cast<size_t>(bo->bytes)
+            : static_cast<size_t>(std::min<uint64_t>(bo->bytes, hi_written));
+    if (maybe_poolable && bo->needs_cpu_cache_maint() && recycle_flush_bytes > 0u) {
+        if (!flush_noncoherent_range(bo, bo->cpu_ptr, recycle_flush_bytes,
+                                     /*invalidate=*/true)) {
+            dcache_clean_invalidate_poc(bo->cpu_ptr, recycle_flush_bytes);
         }
+        bo->cpu_dirtied = false;
     }
 
     std::vector<GpuBo*> evicted;
     bool destroy_self = false;
+    bool shutting_down_snap = false;
     {
         std::lock_guard<std::mutex> lock(mu_);
+        shutting_down_snap = shutting_down_;
         if (shutting_down_ || !maybe_poolable) {
             destroy_self = true;
         } else {
             bo->immutable_flushed = false;
             bo->recycled_from_pool = false;
+            bo->logical_bytes = 0u;
             bo->is_display_scanout = false;
             bo->host_pin_is_iosurface_ref = false;
+            bo->gpu_wrote_uninvalidated.store(false, std::memory_order_relaxed);
             bo->cpu_modified_since_gpu.store(false, std::memory_order_relaxed);
             bo->cpu_accessed_since_alloc.store(false, std::memory_order_relaxed);
+            bo->cpu_written_hi.store(0u, std::memory_order_relaxed);
             bo->has_flushed_seed.store(false, std::memory_order_relaxed);
             bo->needs_iosurf_flush.store(false, std::memory_order_relaxed);
             bo->cpu_dirty_gen.store(0u, std::memory_order_relaxed);
             bo->gpu_write_gen.store(0u, std::memory_order_relaxed);
-            bo->cpu_writable_noncoherent = bo->anon_mmap && !bo->gpu_coherent;
+            bo->cpu_writable_noncoherent = false;
             bo->pool_pushed_ns = now_ns;
             bool evicted_one_stale = false;
             while (!free_bo_pool_.empty()) {
@@ -2487,13 +3068,27 @@ void SnapDevice::recycle_or_destroy_bo(GpuBo* bo) noexcept {
             free_bo_pool_bytes_ += bo->bytes;
         }
     }
-    if (destroy_self) {
-        destroy_bo_unlocked(bo);
-        delete bo;
-    }
-    for (GpuBo* old : evicted) {
-        destroy_bo_unlocked(old);
-        delete old;
+    if (shutting_down_snap) {
+        if (destroy_self) {
+            destroy_bo_unlocked(bo);
+            delete bo;
+        }
+        for (GpuBo* old : evicted) {
+            destroy_bo_unlocked(old);
+            delete old;
+        }
+    } else if (destroy_self || !evicted.empty()) {
+        std::vector<std::shared_ptr<GpuBo>> async_drop;
+        async_drop.reserve((destroy_self ? 1u : 0u) + evicted.size());
+        auto wrap_destroy = [this](GpuBo* p) {
+            return std::shared_ptr<GpuBo>(p, [this](GpuBo* q) {
+                this->destroy_bo_unlocked(q);
+                delete q;
+            });
+        };
+        if (destroy_self) async_drop.push_back(wrap_destroy(bo));
+        for (GpuBo* old : evicted) async_drop.push_back(wrap_destroy(old));
+        enqueue_async_bo_release(std::move(async_drop));
     }
 }
 
@@ -2540,7 +3135,7 @@ std::shared_ptr<GpuBo> SnapDevice::alloc_gpu_bo(uint64_t size,
         std::unique_lock<std::mutex> lock(mu_);
         // Fence-safe BO reuse: BOs only enter free_bo_pool_ once their shared_ptr refcount hits 0
         // (after all owning resources and completed SnapCommandBuffer::tracked_bos_ release them).
-        if (!free_bo_pool_.empty()) {
+        if (!probe_no_bo_pool() && !free_bo_pool_.empty()) {
             size_t best_idx = free_bo_pool_.size();
             uint64_t best_bytes = UINT64_MAX;
             // Scan MRU-first (back to front) to prefer cache-warm BOs on equal tightest fit.
@@ -2567,21 +3162,30 @@ std::shared_ptr<GpuBo> SnapDevice::alloc_gpu_bo(uint64_t size,
                 raw->immutable_flushed = false;
                 raw->recycled_from_pool = !zero_if_recycled;
                 raw->needs_initial_clear = !zero_if_recycled;
+                raw->logical_bytes = 0u;
                 raw->is_display_scanout = false;
                 raw->host_pin_is_iosurface_ref = false;
+                raw->gpu_wrote_uninvalidated.store(false, std::memory_order_relaxed);
                 raw->cpu_modified_since_gpu.store(false, std::memory_order_relaxed);
                 raw->cpu_accessed_since_alloc.store(false, std::memory_order_relaxed);
+                raw->cpu_written_hi.store(0u, std::memory_order_relaxed);
                 raw->has_flushed_seed.store(false, std::memory_order_relaxed);
                 raw->needs_iosurf_flush.store(false, std::memory_order_relaxed);
                 raw->cpu_dirty_gen.store(0u, std::memory_order_relaxed);
                 raw->gpu_write_gen.store(0u, std::memory_order_relaxed);
-                raw->cpu_writable_noncoherent = raw->anon_mmap && !raw->gpu_coherent;
+                raw->cpu_writable_noncoherent =
+                    (anon_mode != AnonMapMode::CoherentRo) &&
+                    (raw->cpu_mapped_wb || raw->anon_mmap) && !raw->gpu_coherent;
                 lock.unlock();
                 stat_bo_pool_hits.fetch_add(1u, std::memory_order_relaxed);
                 if (zero_if_recycled && raw->cpu_ptr) {
-                    std::memset(raw->cpu_ptr, 0, static_cast<size_t>(raw_aligned));
+                    wc_safe_memset_zero(raw->cpu_ptr, static_cast<size_t>(raw_aligned));
+                    raw->cpu_accessed_since_alloc.store(true, std::memory_order_release);
+                    raw->note_cpu_write(raw_aligned);
                     if (raw->needs_cpu_cache_maint()) {
-                        if (flush_noncoherent_bo(raw)) {
+                        if (flush_noncoherent_range(raw, raw->cpu_ptr,
+                                                    static_cast<size_t>(raw_aligned),
+                                                    /*invalidate=*/true)) {
                             raw->cpu_dirtied = false;
                         } else {
                             raw->cpu_dirtied = true;
@@ -2681,28 +3285,49 @@ std::shared_ptr<GpuBo> SnapDevice::alloc_gpu_bo(uint64_t size,
         // map GPU side Non-Cacheable Outer-Shareable (wb=0, sh=2) so GPU never snoops stale cacheable
         // kernel aliases and kernel publishForDevice() skips maintenance in O(1).
         if (!kmd_->bo_map({alloc_rep.handle, iova, 0x3u, 0u, 2u, 0u}, &map_rep)) {
-            const int32_t map_kr = kmd_->last_status();
-            record_error(SnapErrorCode::BoMap, map_kr,
-                         "map bytes=" + std::to_string(aligned_bytes));
-            const bool freed = kmd_->bo_free(alloc_rep.handle);
-            if (freed) {
-                std::lock_guard<std::mutex> lock(mu_);
-                (void)va_alloc_->free(iova, aligned_bytes);
+            evict_pool_bytes_unlocked(std::max<uint64_t>(aligned_bytes * 2u, 16ull * 1024ull * 1024ull));
+            map_rep = kmd::AbiBoMapReply{};
+            if (!kmd_->bo_map({alloc_rep.handle, iova, 0x3u, 0u, 2u, 0u}, &map_rep)) {
+                evict_pool_bytes_unlocked(0u);
+                map_rep = kmd::AbiBoMapReply{};
+                if (!kmd_->bo_map({alloc_rep.handle, iova, 0x3u, 0u, 2u, 0u}, &map_rep)) {
+                    const int32_t map_kr = kmd_->last_status();
+                    record_error(SnapErrorCode::BoMap, map_kr,
+                                 "map bytes=" + std::to_string(aligned_bytes));
+                    const bool freed = kmd_->bo_free(alloc_rep.handle);
+                    if (freed) {
+                        std::lock_guard<std::mutex> lock(mu_);
+                        (void)va_alloc_->free(iova, aligned_bytes);
+                    }
+                    return nullptr;
+                }
             }
-            return nullptr;
         }
         void* cpu_ptr = nullptr;
         uint64_t cpu_bytes = 0;
         uint32_t cpu_tok = 0;
-        if (kmd_->bo_cpu_map(alloc_rep.handle, &cpu_ptr, &cpu_bytes, &cpu_tok) && cpu_ptr) {
+        bool cpu_mapped = kmd_->bo_cpu_map(alloc_rep.handle, &cpu_ptr, &cpu_bytes, &cpu_tok) && cpu_ptr;
+        if (!cpu_mapped && !is_non_backboard_client() && stat_commits.load(std::memory_order_relaxed) > 0u) {
+            // Transient CPU VM map pressure in backboardd: drain cached BOs and retry before failing
+            // (prevents COREANIMATION code=4 "failed to upload compiled shader ISA BO").
+            evict_pool_bytes_unlocked(0u);
+            cpu_ptr = nullptr;
+            cpu_bytes = 0;
+            cpu_tok = 0;
+            cpu_mapped = kmd_->bo_cpu_map(alloc_rep.handle, &cpu_ptr, &cpu_bytes, &cpu_tok) && cpu_ptr;
+        }
+        if (cpu_mapped) {
             allocated_bytes_.fetch_add(aligned_bytes, std::memory_order_acq_rel);
+            const bool mapped_wb = kmd_->bo_cpu_map_is_cacheable();
+            const bool want_cpu_wr_nc = mapped_wb && (anon_mode != AnonMapMode::CoherentRo);
             auto sp = std::shared_ptr<GpuBo>(
                 new GpuBo{alloc_rep.handle, iova, aligned_bytes, cpu_ptr, cpu_tok,
                           /*imported=*/false, /*mapped_cpu=*/true, /*anon_mmap=*/false,
                           /*gpu_writable=*/true, /*gpu_coherent=*/false,
-                          /*cpu_writable_noncoherent=*/false, /*immutable_flushed=*/false,
+                          /*cpu_writable_noncoherent=*/want_cpu_wr_nc, /*immutable_flushed=*/false,
                           /*recycled_from_pool=*/false, {}, {}},
                 [this](GpuBo* p) { this->recycle_or_destroy_bo(p); });
+            sp->cpu_mapped_wb = mapped_wb;
             register_active_bo(sp);
             return sp;
         }
@@ -3145,24 +3770,39 @@ std::shared_ptr<SnapBuffer> SnapDevice::new_buffer(uint64_t length,
     // Round allocation up to 64B so promoted ST6_UBO hardware fetches (64B chunks) never fall short
     // of need_bytes on small/odd-sized buffers without wasting an extra 4 KiB page on exact-page BOs.
     const uint64_t alloc_len = (std::max<uint64_t>(length, 64u) + 63ull) & ~63ull;
+    const uint32_t storage_mode = (options >> 4u) & 0xfu;
+    const bool is_private_buf = (storage_mode == 2u /* MTLStorageModePrivate */);
     auto bo = alloc_gpu_bo(alloc_len, 4096u,
-                           /*zero_if_recycled=*/init_bytes == nullptr,
+                           /*zero_if_recycled=*/init_bytes == nullptr && !is_private_buf,
                            AnonMapMode::NonCoherentRw);
     if (!bo) {
         note_error("newBuffer allocation failed");
         return nullptr;
     }
+    bo->logical_bytes = std::min<uint64_t>(bo->bytes, alloc_len);
+    // Start non-dirty / non-persistently-flushed:
+    // - MTLStorageModePrivate has no CPU contents(), so zero submit dc cvac & zero completion dc civac.
+    // - Static newBufferWithBytes: buffers are cleaned once below and pay zero per-commit dc cvac
+    //   unless SnapBuffer::contents() is later called.
+    // - Shared/Managed buffers arm cpu_dirtied (and cpu_writable_noncoherent for Shared) in contents().
+    bo->cpu_writable_noncoherent = false;
+    bo->cpu_dirtied = false;
     if (init_bytes && bo->cpu_ptr && length > 0) {
-        std::memcpy(bo->cpu_ptr, init_bytes, static_cast<size_t>(length));
+        wc_safe_memcpy(bo->cpu_ptr, init_bytes, static_cast<size_t>(length));
+        bo->cpu_accessed_since_alloc.store(true, std::memory_order_release);
         const size_t tail_zero =
             (bo->bytes > length) ? std::min<size_t>(64u, static_cast<size_t>(bo->bytes - length)) : 0u;
+        bo->note_cpu_write(length + tail_zero);
         if (tail_zero > 0u) {
-            std::memset(static_cast<uint8_t*>(bo->cpu_ptr) + length, 0, tail_zero);
+            wc_safe_memset_zero(static_cast<uint8_t*>(bo->cpu_ptr) + length, tail_zero);
         }
         if (bo->needs_cpu_cache_maint()) {
+            // Cleaned exactly once (for logical_bytes via clean-only dc cvac) on first GPU commit,
+            // then zero per-frame flushes unless contents() is later accessed!
             bo->cpu_dirtied = true;
+        } else {
+            clean_bo_range_for_gpu(bo, bo->cpu_ptr, static_cast<size_t>(length) + tail_zero);
         }
-        flush_bo_range(bo, bo->cpu_ptr, static_cast<size_t>(length) + tail_zero);
     }
     auto b = std::make_shared<SnapBuffer>();
     b->device = this;
@@ -3689,13 +4329,15 @@ std::shared_ptr<SnapTexture> SnapDevice::new_texture(const TextureDescriptor& de
              pfmt == gmem::PixelFormat::BGR10A2Unorm || pfmt == gmem::PixelFormat::RG11B10Float ||
              pfmt == gmem::PixelFormat::RG16Float || pfmt == gmem::PixelFormat::RG8Unorm ||
              pfmt == gmem::PixelFormat::R16Float);
-        // Enable TILE6_3 + UBWC 4.0 on single-sample Private color render targets (excluding UAV
-        // ShaderWrite targets, PixelFormatView targets, XR10-promoted targets, and tiny textures).
+        // Enable TILE6_3 + UBWC 4.0 on single-sample Private color render targets (including
+        // PixelFormatView targets such as 1096x2436 / 1098x2438 sRGB/linear RTs so they stay
+        // in fast GMEM + UBWC instead of falling back to linear SYSMEM, while excluding UAV
+        // ShaderWrite targets, XR10-promoted targets, and tiny textures).
         const bool ubwc_eligible =
             ubwc_enabled && is_private && !is_memoryless && !is_3d_tex && !is_xr10_promoted &&
             samples == 1u && slices == 1u && eff_desc.mip_levels <= 1u &&
             eff_desc.texture_type == 2u && (eff_desc.usage & 0x4u) != 0u &&
-            (eff_desc.usage & (0x2u | 0x10u)) == 0u &&
+            (eff_desc.usage & 0x2u) == 0u &&
             eff_desc.width >= 64u && eff_desc.height >= 64u && ubwc_fmt_ok;
         if (ubwc_eligible) {
             ubwc_lay = a750::compute_ubwc_layout(eff_desc.width, eff_desc.height, bpp, slices,
@@ -3773,9 +4415,17 @@ std::shared_ptr<SnapTexture> SnapDevice::new_texture(const TextureDescriptor& de
     bo->needs_initial_clear = needs_init;
     t->bo = std::move(bo);
     t->needs_initial_clear = needs_init;
+    t->xray_id = xray_tex_seq_.fetch_add(1u, std::memory_order_relaxed) + 1u;
     t->bake_cached_tex_desc();
     if (t->cached_tex_desc_valid) {
         t->bindless_slot = alloc_bindless_texture_slot(t->cached_tex_desc, &t->bindless_guard);
+    }
+    if (xray_role_ == XrayRole::Compass && (t->desc.width >= 64u || t->desc.height >= 64u) &&
+        xray_ctex_cnt_.fetch_add(1u, std::memory_order_relaxed) < 64u) {
+        xray_log("CTEX id=%u %ux%u f=%u u=%x ro=%x u=%u p=%u fl=%u",
+                 t->xray_id, t->desc.width, t->desc.height, t->desc.pixel_format,
+                 t->desc.usage, t->desc.resource_options, t->ubwc ? 1u : 0u,
+                 t->bytes_per_row, static_cast<uint32_t>(t->ubwc_layout.flag_total_bytes));
     }
     return t;
 }
@@ -3789,7 +4439,9 @@ std::shared_ptr<SnapTexture> SnapDevice::new_texture_on_iosurface(const TextureD
                                                                   uint32_t iosurface_plane_count,
                                                                   uint32_t iosurface_4cc,
                                                                   uint32_t iosurface_id,
-                                                                  std::shared_ptr<void> host_pin) {
+                                                                  std::shared_ptr<void> host_pin,
+                                                                  size_t plane1_offset,
+                                                                  size_t plane1_bytes_per_row) {
     probe_.record_pixel_format(desc.pixel_format, 0x2u);
     probe_.record_iosurface_info(iosurface_4cc, iosurface_plane_count, iosurface_plane,
                                  desc.pixel_format, desc.width, desc.height,
@@ -3854,11 +4506,107 @@ std::shared_ptr<SnapTexture> SnapDevice::new_texture_on_iosurface(const TextureD
     t->iosurface_plane = iosurface_plane;
     t->iosurface_plane_count = iosurface_plane_count;
     t->iosurface_4cc = iosurface_4cc;
+    t->iosurface_id = iosurface_id;
+    // 2-plane BGR10A8_XR ('b3a8', MTLPixelFormat 550/551): Plane 0 holds 32-bit BGR10_XR,
+    // Plane 1 holds 8-bit UNORM alpha. Record Plane 1 offset relative to Plane 0 so XR10 unpack/pack
+    // preserves WebKit/Safari translucent button & layer alpha instead of forcing alpha=1.0 (black)!
+    if (iosurface_plane == 0u &&
+        (desc.pixel_format == 550u || desc.pixel_format == 551u)) {
+        size_t p1_off = plane1_offset;
+        size_t p1_row = plane1_bytes_per_row;
+        if ((p1_off == 0u || p1_row == 0u) &&
+            (iosurface_4cc == 0x62336138u /* 'b3a8' */ || iosurface_plane_count >= 2u)) {
+            const uint64_t p0_end =
+                static_cast<uint64_t>(plane_offset) +
+                static_cast<uint64_t>(bytes_per_row) * std::max(1u, desc.height);
+            const size_t calc_row = static_cast<size_t>(align_up(std::max(1u, desc.width), 64u));
+            const uint64_t p1_bytes =
+                static_cast<uint64_t>(calc_row) * std::max(1u, desc.height);
+            // iOS 27 WebKit 'b3a8' tiles pack Plane 1 (8-bit alpha) on a 64B boundary right after
+            // Plane 0 (e.g. 1254x318: 5056*318 + 1280*318 == 2014848 == alloc_bytes; 1254x319:
+            // 5056*319 + 1280*319 == 2021184 == alloc_bytes). Match exact 64B packing first, then
+            // 4096B-aligned layout if alloc_bytes includes page padding, else 64B fallback.
+            const size_t calc_off_64 = static_cast<size_t>(align_up(p0_end, 64u));
+            const size_t calc_off_4k = static_cast<size_t>(align_up(p0_end, 4096u));
+            if (calc_off_64 > plane_offset &&
+                static_cast<uint64_t>(calc_off_64) + p1_bytes == alloc_bytes) {
+                p1_off = calc_off_64;
+                p1_row = calc_row;
+            } else if (calc_off_4k > plane_offset &&
+                       static_cast<uint64_t>(calc_off_4k) + p1_bytes <= alloc_bytes) {
+                p1_off = calc_off_4k;
+                p1_row = calc_row;
+            } else if (calc_off_64 > plane_offset &&
+                       static_cast<uint64_t>(calc_off_64) + p1_bytes <= alloc_bytes) {
+                p1_off = calc_off_64;
+                p1_row = calc_row;
+            }
+        }
+        if (p1_off > plane_offset && p1_row >= std::max(1u, desc.width) &&
+            static_cast<uint64_t>(p1_off) +
+                    static_cast<uint64_t>(p1_row) * std::max(1u, desc.height) <=
+                alloc_bytes) {
+            t->alpha_plane_offset = static_cast<uint32_t>(p1_off - plane_offset);
+            t->alpha_plane_pitch = static_cast<uint32_t>(p1_row);
+        }
+    }
     t->init_mip_layout(t->bytes_per_row);
     t->desc.mip_levels = t->effective_mip_levels();
+    t->xray_id = xray_tex_seq_.fetch_add(1u, std::memory_order_relaxed) + 1u;
     t->bake_cached_tex_desc();
     if (t->cached_tex_desc_valid) {
         t->bindless_slot = alloc_bindless_texture_slot(t->cached_tex_desc, &t->bindless_guard);
+    }
+    if (xray_role_ == XrayRole::Compass &&
+        xray_ctex_cnt_.fetch_add(1u, std::memory_order_relaxed) < 64u) {
+        xray_log("CIS id=%u is=%u %ux%u f=%u 4cc=%x bpr=%zu asz=%zu pl=%u u=%x",
+                 t->xray_id, iosurface_id, t->desc.width, t->desc.height, t->desc.pixel_format,
+                 iosurface_4cc, bytes_per_row, alloc_bytes, iosurface_plane, t->desc.usage);
+    } else if (xray_role_ == XrayRole::WebKit &&
+               xray_wk_is_cnt_.fetch_add(1u, std::memory_order_relaxed) < 24u) {
+        xray_log("WKIS id=%u is=%u %ux%u f=%u 4cc=%x bpr=%zu u=%x",
+                 t->xray_id, iosurface_id, t->desc.width, t->desc.height, t->desc.pixel_format,
+                 iosurface_4cc, bytes_per_row, t->desc.usage);
+    } else if (xray_role_ == XrayRole::Backboard &&
+               t->desc.width >= 180u && t->desc.height >= 180u &&
+               !(t->desc.width == 1200u && t->desc.height == 2670u)) {
+        const uint32_t seed = t->bo && t->bo->host_pin
+                                  ? query_iosurface_seed(t->bo->host_pin.get())
+                                  : 0u;
+        if (xray_should_log_bb_surface(iosurface_id, seed)) {
+            uint32_t cmp_type = 0u;
+#if defined(__APPLE__)
+            if (t->bo && t->bo->host_pin) {
+                using FnGetCmp = uint32_t (*)(const void*, size_t);
+                static const FnGetCmp fn_cmp = reinterpret_cast<FnGetCmp>(
+                    dlsym(RTLD_DEFAULT, "IOSurfaceGetCompressionTypeOfPlane"));
+                if (fn_cmp) cmp_type = fn_cmp(t->bo->host_pin.get(), iosurface_plane);
+            }
+#endif
+            const uint8_t* p = static_cast<const uint8_t*>(base_addr) + plane_offset;
+            const size_t avail = (alloc_bytes > plane_offset) ? (alloc_bytes - plane_offset) : 0u;
+            uint32_t p0 = 0u, p1 = 0u, m0 = 0u, m1 = 0u, nz = 0u;
+            if (avail >= 16u) {
+                std::memcpy(&p0, p, 4u);
+                std::memcpy(&p1, p + 4u, 4u);
+                const size_t mid = (avail / 2u) & ~3ull;
+                if (mid + 8u <= avail) {
+                    std::memcpy(&m0, p + mid, 4u);
+                    std::memcpy(&m1, p + mid + 4u, 4u);
+                }
+                const size_t step = std::max<size_t>(4u, (avail / 128u) & ~3ull);
+                for (size_t off = 0u; off + 4u <= avail && off < step * 128u; off += step) {
+                    uint32_t wv = 0u;
+                    std::memcpy(&wv, p + off, 4u);
+                    if (wv != 0u) ++nz;
+                }
+            }
+            xray_log("BBIS is=%u sd=%u %ux%u f=%u 4cc=%x bpr=%zu asz=%zu c=%u pl=%u",
+                     iosurface_id, seed, t->desc.width, t->desc.height, t->desc.pixel_format,
+                     iosurface_4cc, bytes_per_row, alloc_bytes, cmp_type, iosurface_plane);
+            xray_log("BBIS2 is=%u u=%x sw=%x p=%x,%x m=%x,%x nz=%u/128",
+                     iosurface_id, t->desc.usage, t->desc.swizzle_packed, p0, p1, m0, m1, nz);
+        }
     }
     return t;
 }
@@ -3920,21 +4668,74 @@ std::shared_ptr<SnapTexture> SnapDevice::new_texture_view(const std::shared_ptr<
         eff_array_len = eff_slices / 6u;
     }
 
-    // Guard UBWC 4.0 texture views: Adreno FD750 supports ubwc_all_formats_compatible across
-    // same-cpp, same-UBWC-block-class color formats (e.g. BGRA8<->RGBA8, sRGB, Unorm<->Uint/Sint)
-    // on single-mip, single-slice views while rejecting cross-cpp / R8G8-vs-non-R8G8 / subrange casts.
+    // Guard UBWC 4.0 texture views: Adreno FD750 supports ubwc_all_formats_compatible within the
+    // same UBWC compression channel-packing class (e.g. BGRA8<->BGRA8_sRGB, RGBA8<->RGBA8_sRGB,
+    // BGRA8<->RGBA8 with automatic TPL1 R<->B swizzle compensation, same-bitwidth Unorm<->Uint)
+    // on single-mip, single-slice views, while rejecting cross-cpp/cross-packing casts cleanly!
     if (parent->ubwc) {
+        auto ubwc_format_class = [](gmem::PixelFormat f) noexcept -> uint8_t {
+            switch (f) {
+            case gmem::PixelFormat::RGBA8Unorm:
+            case gmem::PixelFormat::BGRA8Unorm:
+            case gmem::PixelFormat::RGBA8Snorm:
+            case gmem::PixelFormat::RGBA8Uint:
+            case gmem::PixelFormat::RGBA8Sint:
+                return 1u; // 8-8-8-8
+            case gmem::PixelFormat::RGB10A2Unorm:
+            case gmem::PixelFormat::BGR10A2Unorm:
+            case gmem::PixelFormat::RGB10A2Uint:
+                return 2u; // 10-10-10-2
+            case gmem::PixelFormat::RG11B10Float:
+                return 3u; // 11-11-10
+            case gmem::PixelFormat::RGBA16Float:
+            case gmem::PixelFormat::RGBA16Unorm:
+            case gmem::PixelFormat::RGBA16Snorm:
+            case gmem::PixelFormat::RGBA16Uint:
+            case gmem::PixelFormat::RGBA16Sint:
+                return 4u; // 16-16-16-16
+            case gmem::PixelFormat::RG16Float:
+            case gmem::PixelFormat::RG16Unorm:
+            case gmem::PixelFormat::RG16Snorm:
+            case gmem::PixelFormat::RG16Uint:
+            case gmem::PixelFormat::RG16Sint:
+                return 5u; // 16-16
+            case gmem::PixelFormat::RG8Unorm:
+            case gmem::PixelFormat::RG8Snorm:
+            case gmem::PixelFormat::RG8Uint:
+            case gmem::PixelFormat::RG8Sint:
+                return 6u; // 8-8 (16x8 UBWC blocks, 128B pitch align)
+            case gmem::PixelFormat::R16Float:
+            case gmem::PixelFormat::R16Unorm:
+            case gmem::PixelFormat::R16Snorm:
+            case gmem::PixelFormat::R16Uint:
+            case gmem::PixelFormat::R16Sint:
+                return 7u; // 16 (16x4 UBWC blocks, 256B pitch align)
+            case gmem::PixelFormat::R32Float:
+            case gmem::PixelFormat::R32Uint:
+            case gmem::PixelFormat::R32Sint:
+                return 8u; // 32
+            case gmem::PixelFormat::RG32Float:
+            case gmem::PixelFormat::RG32Uint:
+            case gmem::PixelFormat::RG32Sint:
+                return 9u; // 32-32
+            case gmem::PixelFormat::RGBA32Float:
+            case gmem::PixelFormat::RGBA32Uint:
+            case gmem::PixelFormat::RGBA32Sint:
+                return 10u; // 32-32-32-32
+            default:
+                return 0u;
+            }
+        };
         const uint32_t parent_cpp = gmem::pixel_format_cpp(parent->snap_format);
         const uint32_t view_cpp = gmem::pixel_format_cpp(pfmt);
-        const bool same_block_class =
+        const uint8_t parent_cls = ubwc_format_class(parent->snap_format);
+        const uint8_t view_cls = ubwc_format_class(pfmt);
+        const bool compat_fmt =
             (parent_cpp == view_cpp && parent_cpp != 0u) &&
             (a750::is_r8g8_ubwc_format(pfmt) == a750::is_r8g8_ubwc_format(parent->snap_format)) &&
             !is_compressed_pixel_format(pfmt) &&
-            (pfmt != gmem::PixelFormat::Depth16Unorm &&
-             pfmt != gmem::PixelFormat::Depth32Float &&
-             pfmt != gmem::PixelFormat::Stencil8 &&
-             pfmt != gmem::PixelFormat::Depth32Float_Stencil8);
-        if (!same_block_class || eff_level != 0u || eff_slice != 0u ||
+            (pfmt == parent->snap_format || (parent_cls != 0u && parent_cls == view_cls));
+        if (!compat_fmt || eff_level != 0u || eff_slice != 0u ||
             eff_mips != 1u || eff_slices != 1u) {
             record_error(SnapErrorCode::UnsupportedFmt, 0,
                          "ubwc incompatible view fmt=" + std::to_string(pixel_format));
@@ -3957,12 +4758,36 @@ std::shared_ptr<SnapTexture> SnapDevice::new_texture_view(const std::shared_ptr<
     t->desc.mip_levels = eff_mips;
     t->desc.array_length = eff_array_len;
     t->desc.swizzle_packed = (swizzle_packed != 0u) ? swizzle_packed : parent->desc.swizzle_packed;
+    if (t->ubwc) {
+        auto is_bgra_order = [](gmem::PixelFormat f) noexcept -> bool {
+            return f == gmem::PixelFormat::BGRA8Unorm || f == gmem::PixelFormat::BGR10A2Unorm;
+        };
+        if (is_bgra_order(parent->snap_format) != is_bgra_order(pfmt)) {
+            // Adreno TILE6_3+UBWC stores canonical WZYX (RGBA) order in RAM, so reinterpreting
+            // BGRA8<->RGBA8 (or BGR10A2<->RGB10A2) requires swapping R (2) <-> B (4) in TPL1 swizzle.
+            const uint32_t cur = t->desc.swizzle_packed;
+            const bool has_cur = (cur & 0x80000000u) != 0u;
+            uint32_t out_swiz = 0x80000000u;
+            for (uint32_t c = 0u; c < 4u; ++c) {
+                uint32_t src_ch = has_cur ? ((cur >> (c * 4u)) & 0xfu) : (2u + c);
+                if (src_ch == 2u) src_ch = 4u;
+                else if (src_ch == 4u) src_ch = 2u;
+                out_swiz |= (src_ch << (c * 4u));
+            }
+            t->desc.swizzle_packed = out_swiz;
+        }
+    }
     t->snap_format = pfmt;
     t->srgb = srgb;
     t->force_opaque_alpha = (pixel_format == 554u || pixel_format == 555u);
     t->bytes_per_row = parent->mip_pitch(eff_level);
     t->base_offset = static_cast<uint32_t>(
         static_cast<uint64_t>(parent->base_offset) + parent->mip_offset(eff_level, eff_slice));
+    if (eff_level == 0u && eff_slice == 0u &&
+        parent->alpha_plane_offset != 0u && parent->alpha_plane_pitch != 0u) {
+        t->alpha_plane_offset = parent->alpha_plane_offset;
+        t->alpha_plane_pitch = parent->alpha_plane_pitch;
+    }
 
     // Shift mip_layout relative to view's base_offset while preserving parent layer_stride.
     a750::LinearMipLayout vlay{};
@@ -3988,9 +4813,17 @@ std::shared_ptr<SnapTexture> SnapDevice::new_texture_view(const std::shared_ptr<
     vlay.layer_stride = parent->layer_stride_bytes();
     vlay.total_bytes = vlay.layer_stride * eff_slices;
     t->mip_layout = vlay;
+    t->xray_id = xray_tex_seq_.fetch_add(1u, std::memory_order_relaxed) + 1u;
     t->bake_cached_tex_desc();
     if (t->cached_tex_desc_valid) {
         t->bindless_slot = alloc_bindless_texture_slot(t->cached_tex_desc, &t->bindless_guard);
+    }
+    if (xray_role_ == XrayRole::Compass && (t->desc.width >= 64u || t->desc.height >= 64u) &&
+        xray_ctex_cnt_.fetch_add(1u, std::memory_order_relaxed) < 64u) {
+        xray_log("CTEX id=%u %ux%u f=%u u=%x ro=%x u=%u p=%u fl=%u",
+                 t->xray_id, t->desc.width, t->desc.height, t->desc.pixel_format,
+                 t->desc.usage, t->desc.resource_options, t->ubwc ? 1u : 0u,
+                 t->bytes_per_row, static_cast<uint32_t>(t->ubwc_layout.flag_total_bytes));
     }
     return t;
 }
@@ -4021,7 +4854,7 @@ std::shared_ptr<SnapLibrary> SnapDevice::new_library(const uint8_t* data,
 namespace {
 
 constexpr uint8_t kDiskCacheMagic[8] = {'S', 'M', 'I', 'R', '3', 'V', '3', '5'};
-constexpr uint32_t kDiskCacheVersion = 3515u;
+constexpr uint32_t kDiskCacheVersion = 3517u;
 constexpr uint32_t kDiskCacheMaxFiles = 8192u;
 
 struct Sha256Hasher {
@@ -4767,11 +5600,15 @@ bool ensure_dir_recursive(const std::string& path) noexcept {
         for (size_t i = 0u; i < path.size(); ++i) {
             cur.push_back(path[i]);
             if (path[i] == '/' && cur.size() > 1u) {
-                (void)::mkdir(cur.c_str(), 0755);
+                if (::access(cur.c_str(), F_OK) != 0) {
+                    (void)::mkdir(cur.c_str(), 0755);
+                }
             }
         }
-        if (::mkdir(path.c_str(), 0755) != 0 && errno != EEXIST) {
-            return false;
+        if (::access(path.c_str(), F_OK) != 0) {
+            if (::mkdir(path.c_str(), 0755) != 0 && errno != EEXIST) {
+                return false;
+            }
         }
         struct stat st{};
         return (::stat(path.c_str(), &st) == 0 && S_ISDIR(st.st_mode));
@@ -4796,13 +5633,13 @@ std::string serialize_function_key(const std::shared_ptr<SnapFunction>& fn) {
             out += "[" + serialize_function_key(blk) + "]";
         }
         out += ")";
-        return out;
+    } else {
+        const uint64_t bh = fn->bitcode_hash64();
+        char hbuf[32]{};
+        std::snprintf(hbuf, sizeof(hbuf), "$%016llx:%zu", static_cast<unsigned long long>(bh),
+                      fn->bitcode_size());
+        out += hbuf;
     }
-    const uint64_t bh = fn->bitcode_hash64();
-    char hbuf[32]{};
-    std::snprintf(hbuf, sizeof(hbuf), "$%016llx:%zu", static_cast<unsigned long long>(bh),
-                  fn->bitcode_size());
-    out += hbuf;
     if (!fn->constant_overrides.empty()) {
         std::vector<size_t> order(fn->constant_overrides.size());
         for (size_t i = 0; i < order.size(); ++i) order[i] = i;
@@ -5766,7 +6603,7 @@ std::shared_ptr<SnapRenderPipeline> SnapDevice::new_render_pipeline(
         Pm4Stream sds_pm4(sds_buf, 512u);
         Pm4Stream bin_pm4(bin_buf, 512u);
         a750::GraphicsPipelineDesc bake_hw = pipe->hw_desc;
-        bake_hw.pvt_mem_gpu_va = safe_zero_gpu_va();
+        bake_hw.pvt_mem_gpu_va = safe_sink_gpu_va();
         const bool ok_core =
             a750::A750GraphicsEncoder::emit_bind_pipeline_core(sds_pm4, bake_hw) &&
             !sds_pm4.overflowed() && sds_pm4.size_dwords() > 0u;
@@ -6248,7 +7085,7 @@ std::shared_ptr<GpuBo> SnapDevice::get_or_alloc_rog_lock_bo() {
     auto bo = alloc_gpu_bo(16384u, 4096u, /*zero_if_recycled=*/true, AnonMapMode::NonCoherentRw);
     if (!bo) return nullptr;
     if (bo->cpu_ptr) {
-        std::memset(bo->cpu_ptr, 0, 16384u);
+        wc_safe_memset_zero(bo->cpu_ptr, 16384u);
         if (bo->needs_cpu_cache_maint()) {
             (void)flush_noncoherent_bo(bo.get());
         } else {
@@ -6328,7 +7165,7 @@ bool SnapDevice::get_or_alloc_vsc_buffers(a750::VscBinningBuffers* out_vsc,
     out_vsc->prim_stream_stride = kVscPipeStride;
     out_vsc->size_iova = size_bo->gpu_va;
     out_vsc->vis_scratch_iova = vis_scratch_bo->gpu_va;
-    out_vsc->unk_strm_iova = safe_zero_gpu_va();
+    out_vsc->unk_strm_iova = safe_sink_gpu_va();
     if (out_draw_bo) *out_draw_bo = std::move(draw_bo);
     if (out_prim_bo) *out_prim_bo = std::move(prim_bo);
     if (out_size_bo) *out_size_bo = std::move(size_bo);
@@ -6374,6 +7211,20 @@ bool SnapArgumentEncoder::encode_buffer(uint32_t index,
                                         uint64_t offset) noexcept {
     if (!bound_buffer || !bound_buffer->contents() || bound_offset > bound_buffer->length) {
         return false;
+    }
+    if (buf && buf->bo && buf->bo->cpu_ptr && buf->bo->needs_cpu_cache_maint() &&
+        buf->bo->cpu_dirtied.load(std::memory_order_acquire)) {
+        const size_t clean_len =
+            (buf->bo->logical_bytes > 0u && buf->bo->logical_bytes < buf->bo->bytes)
+                ? static_cast<size_t>(buf->bo->logical_bytes)
+                : static_cast<size_t>(buf->bo->bytes);
+        if (buf->device && buf->device->flush_noncoherent_range(buf->bo.get(), buf->bo->cpu_ptr,
+                                                                clean_len, /*invalidate=*/false)) {
+            buf->bo->cpu_dirtied = false;
+        } else {
+            SnapDevice::dcache_clean_poc(buf->bo->cpu_ptr, clean_len);
+            buf->bo->cpu_dirtied = false;
+        }
     }
     const uint64_t va = buf ? (buf->gpu_address() + offset) : 0ull;
     uint8_t* dst = static_cast<uint8_t*>(bound_buffer->contents()) + bound_offset;
@@ -6690,7 +7541,13 @@ std::shared_ptr<SnapFunction> SnapDynamicLibrary::new_function(const std::string
     fn->library = source_library;
     fn->name = ent->name;
     fn->stage = ent->stage;
-    fn->bitcode = ent->bitcode;
+    if (store.backing_blob() && ent->backing_size > 0u) {
+        fn->bitcode_ref = store.backing_blob();
+        fn->bitcode_offset = ent->backing_offset;
+        fn->bitcode_len = ent->backing_size;
+    } else {
+        fn->bitcode = ent->bitcode;
+    }
     return fn;
 }
 
@@ -6830,7 +7687,7 @@ bool SnapDevice::ensure_mesh_passthrough_vs() noexcept {
     const size_t bytes = compiled.code.size() * sizeof(uint64_t);
     auto bo = alloc_gpu_bo(bytes, 4096u, false, AnonMapMode::CoherentRo);
     if (!bo || !bo->cpu_ptr || bo->gpu_va == 0u) return false;
-    std::memcpy(bo->cpu_ptr, compiled.code.data(), bytes);
+    wc_safe_memcpy(bo->cpu_ptr, compiled.code.data(), bytes);
     flush_bo_range(bo, bo->cpu_ptr, bytes);
     bo->immutable_flushed = true;
     bo->cpu_writable_noncoherent = false;
@@ -6968,7 +7825,7 @@ std::shared_ptr<SnapMeshPipeline> SnapDevice::new_mesh_render_pipeline(
         const size_t bytes = out_isa->code.size() * sizeof(uint64_t);
         auto bo = alloc_gpu_bo(bytes, 4096u, false, AnonMapMode::CoherentRo);
         if (!bo || !bo->cpu_ptr || bo->gpu_va == 0u) return false;
-        std::memcpy(bo->cpu_ptr, out_isa->code.data(), bytes);
+        wc_safe_memcpy(bo->cpu_ptr, out_isa->code.data(), bytes);
         flush_bo_range(bo, bo->cpu_ptr, bytes);
         bo->immutable_flushed = true;
         bo->cpu_writable_noncoherent = false;
@@ -7011,7 +7868,7 @@ std::shared_ptr<SnapMeshPipeline> SnapDevice::new_mesh_render_pipeline(
         const size_t bytes = mp->fs.code.size() * sizeof(uint64_t);
         mp->fs_bo = alloc_gpu_bo(bytes, 4096u, false, AnonMapMode::CoherentRo);
         if (!mp->fs_bo || !mp->fs_bo->cpu_ptr || mp->fs_bo->gpu_va == 0u) return nullptr;
-        std::memcpy(mp->fs_bo->cpu_ptr, mp->fs.code.data(), bytes);
+        wc_safe_memcpy(mp->fs_bo->cpu_ptr, mp->fs.code.data(), bytes);
         flush_bo_range(mp->fs_bo, mp->fs_bo->cpu_ptr, bytes);
         mp->fs_bo->immutable_flushed = true;
         mp->fs_bo->cpu_writable_noncoherent = false;
@@ -7540,7 +8397,7 @@ std::shared_ptr<SnapRenderPipeline> SnapDevice::get_or_create_mipmap_pipeline() 
         const size_t bytes = sh.code.size() * sizeof(uint64_t);
         auto bo = alloc_gpu_bo(bytes, 4096u, false, AnonMapMode::CoherentRo);
         if (!bo || !bo->cpu_ptr || bo->gpu_va == 0u) return nullptr;
-        std::memcpy(bo->cpu_ptr, sh.code.data(), bytes);
+        wc_safe_memcpy(bo->cpu_ptr, sh.code.data(), bytes);
         flush_bo_range(bo, bo->cpu_ptr, bytes);
         bo->immutable_flushed = true;
         bo->cpu_writable_noncoherent = false;
@@ -7640,7 +8497,7 @@ std::shared_ptr<SnapTilePipeline> SnapDevice::get_or_create_gmem_tile_precopy_pi
     const size_t bytes = pipe->tile_shader.code.size() * sizeof(uint64_t);
     auto bo = alloc_gpu_bo(bytes, 4096u, false, AnonMapMode::CoherentRo);
     if (!bo || !bo->cpu_ptr || bo->gpu_va == 0u) return nullptr;
-    std::memcpy(bo->cpu_ptr, pipe->tile_shader.code.data(), bytes);
+    wc_safe_memcpy(bo->cpu_ptr, pipe->tile_shader.code.data(), bytes);
     flush_bo_range(bo, bo->cpu_ptr, bytes);
     bo->immutable_flushed = true;
     bo->cpu_writable_noncoherent = false;
@@ -7762,7 +8619,7 @@ std::shared_ptr<SnapRenderPipeline> SnapDevice::get_or_create_clear_pipeline() {
         const size_t bytes = sh.code.size() * sizeof(uint64_t);
         auto bo = alloc_gpu_bo(bytes, 4096u, false, AnonMapMode::CoherentRo);
         if (!bo || !bo->cpu_ptr || bo->gpu_va == 0u) return nullptr;
-        std::memcpy(bo->cpu_ptr, sh.code.data(), bytes);
+        wc_safe_memcpy(bo->cpu_ptr, sh.code.data(), bytes);
         flush_bo_range(bo, bo->cpu_ptr, bytes);
         bo->immutable_flushed = true;
         bo->cpu_writable_noncoherent = false;
@@ -7793,7 +8650,7 @@ std::shared_ptr<SnapRenderPipeline> SnapDevice::get_or_create_clear_pipeline() {
         uint32_t sds_buf[512]{};
         Pm4Stream sds_pm4(sds_buf, 512u);
         a750::GraphicsPipelineDesc bake_hw = pipe->hw_desc;
-        bake_hw.pvt_mem_gpu_va = safe_zero_gpu_va();
+        bake_hw.pvt_mem_gpu_va = safe_sink_gpu_va();
         if (a750::A750GraphicsEncoder::emit_bind_pipeline_core(sds_pm4, bake_hw) &&
             !sds_pm4.overflowed() && sds_pm4.size_dwords() > 0u) {
             const size_t sds_bytes = sds_pm4.size_dwords() * sizeof(uint32_t);
@@ -7829,7 +8686,7 @@ std::shared_ptr<SnapDevice::UnalignedCopyPipelines> SnapDevice::get_or_create_un
         const size_t bytes = pipe->cs.code.size() * sizeof(uint64_t);
         auto bo = alloc_gpu_bo(bytes, 4096u, false, AnonMapMode::CoherentRo);
         if (!bo || !bo->cpu_ptr || bo->gpu_va == 0u) return nullptr;
-        std::memcpy(bo->cpu_ptr, pipe->cs.code.data(), bytes);
+        wc_safe_memcpy(bo->cpu_ptr, pipe->cs.code.data(), bytes);
         flush_bo_range(bo, bo->cpu_ptr, bytes);
         bo->immutable_flushed = true;
         bo->cpu_writable_noncoherent = false;
@@ -7975,9 +8832,11 @@ std::shared_ptr<SnapDevice::UnalignedCopyPipelines> SnapDevice::get_or_create_un
             uint32_t src_row_off = 0u;
             uint32_t dst_row_off = 0u;
             uint32_t flags = 0u;
+            uint32_t alpha_off = 0u;
+            uint32_t alpha_pitch = 0u;
             uint32_t lbl_exit = 2u;
         };
-        KernelPrologue begin_2d(const char* name, bool need_flags) {
+        KernelPrologue begin_2d(const char* name, bool need_flags, bool need_alpha = false) {
             fn.name = name;
             fn.stage = compiler::ShaderStage::Compute;
             auto make_buf_binding = [](uint32_t idx, const char* bname, uint32_t as) {
@@ -8019,6 +8878,10 @@ std::shared_ptr<SnapDevice::UnalignedCopyPipelines> SnapDevice::get_or_create_un
             const uint32_t dst_pitch = load_param_u32(params_ptr, 12);
             if (need_flags) {
                 p.flags = load_param_u32(params_ptr, 16);
+            }
+            if (need_alpha) {
+                p.alpha_off = load_param_u32(params_ptr, 20);
+                p.alpha_pitch = load_param_u32(params_ptr, 24);
             }
             {
                 auto& i = emit(compiler::Op::SysValue, compiler::ValueType::U32);
@@ -8215,6 +9078,127 @@ std::shared_ptr<SnapDevice::UnalignedCopyPipelines> SnapDevice::get_or_create_un
         return compile_cs_pipe(std::move(b.fn));
     };
 
+    auto build_xr10_bgr32_a8_unpack = [&]() {
+        IrBuilder b{};
+        const auto p = b.begin_2d("__snapmetal_xr10_bgr32_a8_unpack", true, true);
+        const uint32_t sx_bytes = b.op2(compiler::Op::Shl, compiler::ValueType::U32, p.tx, b.u32_c(2u));
+        const uint32_t dx_bytes = b.op2(compiler::Op::Shl, compiler::ValueType::U32, p.tx, b.u32_c(3u));
+        const uint32_t sp = b.op2(compiler::Op::PtrAdd, compiler::ValueType::Ptr64, p.src_ptr,
+                                  b.op2(compiler::Op::IAdd, compiler::ValueType::U32, p.src_row_off, sx_bytes));
+        const uint32_t dp = b.op2(compiler::Op::PtrAdd, compiler::ValueType::Ptr64, p.dst_ptr,
+                                  b.op2(compiler::Op::IAdd, compiler::ValueType::U32, p.dst_row_off, dx_bytes));
+        uint32_t word = 0u;
+        {
+            auto& ld = b.emit(compiler::Op::LoadGlobal, compiler::ValueType::U32);
+            ld.operands = {sp};
+            word = ld.id;
+        }
+        const uint32_t a_row = b.op2(compiler::Op::IMul, compiler::ValueType::U32, p.ty, p.alpha_pitch);
+        const uint32_t a_off = b.op2(compiler::Op::IAdd, compiler::ValueType::U32, p.alpha_off,
+                                     b.op2(compiler::Op::IAdd, compiler::ValueType::U32, a_row, p.tx));
+        // Use 4-byte-aligned ldg.u32 + byte-lane shift instead of ldg.u8_32 (type=7):
+        // src_ptr is 4K-aligned and alpha_off/alpha_pitch are 64B-aligned on 'b3a8' tiles,
+        // so (a_off & ~3u) is always strictly in-bounds and avoids any A750 u8_32 ISA quirk.
+        const uint32_t a_off_aligned = b.op2(compiler::Op::BitAnd, compiler::ValueType::U32, a_off, b.u32_c(~3u));
+        const uint32_t ap = b.op2(compiler::Op::PtrAdd, compiler::ValueType::Ptr64, p.src_ptr, a_off_aligned);
+        uint32_t a_word = 0u;
+        {
+            auto& ld = b.emit(compiler::Op::LoadGlobal, compiler::ValueType::U32);
+            ld.operands = {ap};
+            a_word = ld.id;
+        }
+        const uint32_t a_shift = b.op2(compiler::Op::Shl, compiler::ValueType::U32,
+                                       b.op2(compiler::Op::BitAnd, compiler::ValueType::U32, a_off, b.u32_c(3u)),
+                                       b.u32_c(3u));
+        const uint32_t a_u8 = b.op2(compiler::Op::BitAnd, compiler::ValueType::U32,
+                                    b.op2(compiler::Op::Shr, compiler::ValueType::U32, a_word, a_shift),
+                                    b.u32_c(0xffu));
+        const uint32_t a_f32 = b.op2(compiler::Op::FMul, compiler::ValueType::F32,
+                                     b.op1(compiler::Op::UIToFP, compiler::ValueType::F32, a_u8),
+                                     b.f32_c(1.0f / 255.0f));
+        const uint32_t m10 = b.u32_c(0x3ffu);
+        const uint32_t b10 = b.op2(compiler::Op::BitAnd, compiler::ValueType::U32, word, m10);
+        const uint32_t g10 = b.op2(compiler::Op::BitAnd, compiler::ValueType::U32,
+                                   b.op2(compiler::Op::Shr, compiler::ValueType::U32, word, b.u32_c(10u)), m10);
+        const uint32_t r10 = b.op2(compiler::Op::BitAnd, compiler::ValueType::U32,
+                                   b.op2(compiler::Op::Shr, compiler::ValueType::U32, word, b.u32_c(20u)), m10);
+        const uint32_t rf = b.op1(compiler::Op::FPTrunc, compiler::ValueType::F16, b.xr10_decode(r10, p.flags, true));
+        const uint32_t gf = b.op1(compiler::Op::FPTrunc, compiler::ValueType::F16, b.xr10_decode(g10, p.flags, true));
+        const uint32_t bf = b.op1(compiler::Op::FPTrunc, compiler::ValueType::F16, b.xr10_decode(b10, p.flags, true));
+        const uint32_t af = b.op1(compiler::Op::FPTrunc, compiler::ValueType::F16, a_f32);
+        const uint32_t vals[4] = {rf, gf, bf, af};
+        for (int ch = 0; ch < 4; ++ch) {
+            auto& st = b.emit(compiler::Op::StoreGlobal, compiler::ValueType::Void);
+            st.operands = {dp, vals[ch]};
+            st.offset_bytes = ch * 2;
+        }
+        b.end_2d(p.lbl_exit);
+        return compile_cs_pipe(std::move(b.fn));
+    };
+
+    auto build_xr10_bgr32_a8_pack = [&]() {
+        IrBuilder b{};
+        const auto p = b.begin_2d("__snapmetal_xr10_bgr32_a8_pack", true, true);
+        const uint32_t sx_bytes = b.op2(compiler::Op::Shl, compiler::ValueType::U32, p.tx, b.u32_c(3u));
+        const uint32_t dx_bytes = b.op2(compiler::Op::Shl, compiler::ValueType::U32, p.tx, b.u32_c(2u));
+        const uint32_t sp = b.op2(compiler::Op::PtrAdd, compiler::ValueType::Ptr64, p.src_ptr,
+                                  b.op2(compiler::Op::IAdd, compiler::ValueType::U32, p.src_row_off, sx_bytes));
+        const uint32_t dp = b.op2(compiler::Op::PtrAdd, compiler::ValueType::Ptr64, p.dst_ptr,
+                                  b.op2(compiler::Op::IAdd, compiler::ValueType::U32, p.dst_row_off, dx_bytes));
+        uint32_t chans[3]{};
+        for (int ch = 0; ch < 3; ++ch) {
+            uint32_t f16_v = 0u;
+            {
+                auto& ld = b.emit(compiler::Op::LoadGlobal, compiler::ValueType::F16);
+                ld.operands = {sp};
+                ld.offset_bytes = ch * 2;
+                f16_v = ld.id;
+            }
+            const uint32_t f32_v = b.op1(compiler::Op::FPExt, compiler::ValueType::F32, f16_v);
+            chans[ch] = b.xr10_encode(f32_v, p.flags, true);
+        }
+        uint32_t f16_a = 0u;
+        {
+            auto& ld = b.emit(compiler::Op::LoadGlobal, compiler::ValueType::F16);
+            ld.operands = {sp};
+            ld.offset_bytes = 6;
+            f16_a = ld.id;
+        }
+        const uint32_t a_f32 = b.op1(compiler::Op::FPExt, compiler::ValueType::F32, f16_a);
+        const uint32_t a_clamped = b.op2(
+            compiler::Op::FMin, compiler::ValueType::F32,
+            b.op2(compiler::Op::FMax, compiler::ValueType::F32, a_f32, b.f32_c(0.0f)),
+            b.f32_c(1.0f));
+        const uint32_t a_scaled = b.op2(
+            compiler::Op::FAdd, compiler::ValueType::F32,
+            b.op2(compiler::Op::FMul, compiler::ValueType::F32, a_clamped, b.f32_c(255.0f)),
+            b.f32_c(0.5f));
+        const uint32_t a_u8 = b.op2(compiler::Op::BitAnd, compiler::ValueType::U32,
+                                    b.op1(compiler::Op::FPToUI, compiler::ValueType::U32, a_scaled),
+                                    b.u32_c(0xffu));
+        const uint32_t g_sh = b.op2(compiler::Op::Shl, compiler::ValueType::U32, chans[1], b.u32_c(10u));
+        const uint32_t r_sh = b.op2(compiler::Op::Shl, compiler::ValueType::U32, chans[0], b.u32_c(20u));
+        const uint32_t packed = b.op2(compiler::Op::BitOr, compiler::ValueType::U32,
+                                      b.op2(compiler::Op::BitOr, compiler::ValueType::U32, chans[2], g_sh),
+                                      r_sh);
+        {
+            auto& st = b.emit(compiler::Op::StoreGlobal, compiler::ValueType::Void);
+            st.operands = {dp, packed};
+        }
+        const uint32_t a_row = b.op2(compiler::Op::IMul, compiler::ValueType::U32, p.ty, p.alpha_pitch);
+        const uint32_t a_off = b.op2(compiler::Op::IAdd, compiler::ValueType::U32, p.alpha_off,
+                                     b.op2(compiler::Op::IAdd, compiler::ValueType::U32, a_row, p.tx));
+        const uint32_t ap = b.op2(compiler::Op::PtrAdd, compiler::ValueType::Ptr64, p.dst_ptr, a_off);
+        const uint32_t a_u8_h = b.op1(compiler::Op::ITrunc, compiler::ValueType::U16, a_u8);
+        {
+            auto& st = b.emit(compiler::Op::StoreGlobal, compiler::ValueType::Void);
+            st.operands = {ap, a_u8_h};
+            st.flag = true; // U16 + flag=true -> proven Cat6 stg.u8 (type=6, half reg)
+        }
+        b.end_2d(p.lbl_exit);
+        return compile_cs_pipe(std::move(b.fn));
+    };
+
     auto pipes = std::make_shared<UnalignedCopyPipelines>();
     pipes->copy_u8 = build_raw_copy("__snapmetal_copy_u8", 0u, compiler::ValueType::U32, true);
     pipes->copy_u16 = build_raw_copy("__snapmetal_copy_u16", 1u, compiler::ValueType::U16, false);
@@ -8223,9 +9207,12 @@ std::shared_ptr<SnapDevice::UnalignedCopyPipelines> SnapDevice::get_or_create_un
     pipes->xr10_bgra64_pack = build_xr10_bgra64_pack();
     pipes->xr10_bgr32_unpack = build_xr10_bgr32_unpack();
     pipes->xr10_bgr32_pack = build_xr10_bgr32_pack();
+    pipes->xr10_bgr32_a8_unpack = build_xr10_bgr32_a8_unpack();
+    pipes->xr10_bgr32_a8_pack = build_xr10_bgr32_a8_pack();
     if (!pipes->copy_u8 || !pipes->copy_u16 || !pipes->copy_u32 ||
         !pipes->xr10_bgra64_unpack || !pipes->xr10_bgra64_pack ||
-        !pipes->xr10_bgr32_unpack || !pipes->xr10_bgr32_pack) {
+        !pipes->xr10_bgr32_unpack || !pipes->xr10_bgr32_pack ||
+        !pipes->xr10_bgr32_a8_unpack || !pipes->xr10_bgr32_a8_pack) {
         return nullptr;
     }
 
@@ -8360,6 +9347,9 @@ void SnapCommandQueue::shutdown() {
     deferred_cv_.notify_all();
     if (deferred_worker_.joinable()) {
         if (deferred_worker_.get_id() == std::this_thread::get_id()) {
+            if (deferred_destroyed_flag_) {
+                *deferred_destroyed_flag_ = true;
+            }
             deferred_worker_.detach();
         } else {
             deferred_worker_.join();
@@ -8372,6 +9362,9 @@ void SnapCommandQueue::shutdown() {
     cv_.notify_all();
     if (worker_.joinable()) {
         if (worker_.get_id() == std::this_thread::get_id()) {
+            if (worker_destroyed_flag_) {
+                *worker_destroyed_flag_ = true;
+            }
             worker_.detach();
         } else {
             worker_.join();
@@ -8407,20 +9400,30 @@ void SnapCommandQueue::deferred_submit_loop() {
 #if defined(__APPLE__)
     pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE, 0);
 #endif
+    // Track self-thread destruction cleanly: if a command buffer's destructor or handler releases
+    // the final shared_ptr<SnapCommandQueue>, keep `this` alive across all member accesses via
+    // `self_keep`, and exit immediately without touching `this` if `self_keep.reset()` destroyed us.
+    bool self_destroyed = false;
+    deferred_destroyed_flag_ = &self_destroyed;
     for (;;) {
         std::shared_ptr<SnapCommandBuffer> cb;
+        std::shared_ptr<SnapCommandQueue> self_keep;
         {
             std::unique_lock<std::mutex> lock(deferred_mu_);
             deferred_cv_.wait(lock, [this]() {
                 return !deferred_submits_.empty() || deferred_stopping_;
             });
             if (deferred_submits_.empty()) {
-                if (deferred_stopping_) break;
+                if (deferred_stopping_) {
+                    deferred_destroyed_flag_ = nullptr;
+                    break;
+                }
                 continue;
             }
             cb = std::move(deferred_submits_.front());
             deferred_submits_.pop_front();
             deferred_busy_ = true;
+            self_keep = weak_from_this().lock();
         }
         if (cb) {
             (void)cb->execute_deferred_submit();
@@ -8433,6 +9436,10 @@ void SnapCommandQueue::deferred_submit_loop() {
             if (deferred_submits_.empty()) {
                 deferred_idle_cv_.notify_all();
             }
+        }
+        self_keep.reset();
+        if (self_destroyed) {
+            return;
         }
     }
 }
@@ -8491,8 +9498,15 @@ void SnapCommandQueue::worker_loop() {
 #if defined(__APPLE__)
     pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE, 0);
 #endif
+    // Prevent UAF when a completed handler or CB teardown drops the last shared_ptr<SnapCommandQueue>
+    // on this worker thread (observed as SIGABRT in std::mutex::lock() on MercuryPosterExtension):
+    // hold `self_keep` across all member accesses, then exit immediately if `self_keep.reset()`
+    // ran ~SnapCommandQueue() on this thread.
+    bool self_destroyed = false;
+    worker_destroyed_flag_ = &self_destroyed;
     for (;;) {
         PendingEntry entry{};
+        std::shared_ptr<SnapCommandQueue> self_keep;
         {
             std::unique_lock<std::mutex> lock(mu_);
             cv_.wait(lock, [this]() {
@@ -8500,12 +9514,16 @@ void SnapCommandQueue::worker_loop() {
                        (stopping_ && pending_.empty());
             });
             if (pending_.empty()) {
-                if (stopping_) break;
+                if (stopping_) {
+                    worker_destroyed_flag_ = nullptr;
+                    break;
+                }
                 continue;
             }
             entry = std::move(pending_.front());
             pending_.pop_front();
             busy_ = true;
+            self_keep = weak_from_this().lock();
         }
         if (entry.cb) {
             (void)entry.cb->finish_completion(last_gpu_end_ns());
@@ -8524,6 +9542,10 @@ void SnapCommandQueue::worker_loop() {
             if (pending_.empty()) {
                 idle_cv_.notify_all();
             }
+        }
+        self_keep.reset();
+        if (self_destroyed) {
+            return;
         }
     }
 }
@@ -8590,6 +9612,40 @@ bool SnapCommandBuffer::ensure_ib_bo_capacity(size_t need_bytes) {
     return true;
 }
 
+bool SnapCommandBuffer::ensure_pm4_space(size_t extra_dwords) {
+    if (pm4_.overflowed()) return false;
+    const size_t need = pm4_.size_dwords() + extra_dwords;
+    if (need <= ib_dwords_.size()) return true;
+    constexpr size_t kMaxIbDwords = 2u * 1024u * 1024u; // 8 MiB
+    if (need > kMaxIbDwords) return false;
+    size_t new_cap = ib_dwords_.empty() ? 262144u : ib_dwords_.size();
+    while (new_cap < need && new_cap < kMaxIbDwords) {
+        new_cap *= 2u;
+    }
+    if (new_cap > kMaxIbDwords) new_cap = kMaxIbDwords;
+    if (new_cap < need) return false;
+    ib_dwords_.resize(new_cap);
+    pm4_.rebind_grown(ib_dwords_.data(), ib_dwords_.size());
+    return true;
+}
+
+bool SnapCommandBuffer::ensure_pass_pm4_space(size_t extra_dwords) {
+    if (pass_pm4_.overflowed()) return false;
+    const size_t need = pass_pm4_.size_dwords() + extra_dwords;
+    if (need <= pass_ib2_dwords_.size()) return true;
+    constexpr size_t kMaxPassDwords = 2u * 1024u * 1024u; // 8 MiB
+    if (need > kMaxPassDwords) return false;
+    size_t new_cap = pass_ib2_dwords_.empty() ? 131072u : pass_ib2_dwords_.size();
+    while (new_cap < need && new_cap < kMaxPassDwords) {
+        new_cap *= 2u;
+    }
+    if (new_cap > kMaxPassDwords) new_cap = kMaxPassDwords;
+    if (new_cap < need) return false;
+    pass_ib2_dwords_.resize(new_cap);
+    pass_pm4_.rebind_grown(pass_ib2_dwords_.data(), pass_ib2_dwords_.size());
+    return true;
+}
+
 uint64_t SnapCommandBuffer::stage_bytes(const void* data, size_t bytes, size_t align) noexcept {
     if (!data || bytes == 0 || !device_) return 0u;
     if (!stage_bo_ || !stage_bo_->cpu_ptr) {
@@ -8613,8 +9669,11 @@ uint64_t SnapCommandBuffer::stage_bytes(const void* data, size_t bytes, size_t a
         stage_cursor_ = 0u;
         off = 0u;
     }
-    std::memcpy(static_cast<uint8_t*>(stage_bo_->cpu_ptr) + off, data, bytes);
+    wc_safe_memcpy(static_cast<uint8_t*>(stage_bo_->cpu_ptr) + off, data, bytes);
+    stage_bo_->cpu_dirtied.store(true, std::memory_order_relaxed);
+    stage_bo_->cpu_accessed_since_alloc.store(true, std::memory_order_relaxed);
     stage_cursor_ = off + bytes;
+    stage_bo_->note_cpu_write(stage_cursor_);
     return stage_bo_->gpu_va + off;
 }
 
@@ -8647,11 +9706,14 @@ uint64_t SnapCommandBuffer::stage_bytes_zero_padded(const void* data,
         off = 0u;
     }
     uint8_t* dst = static_cast<uint8_t*>(stage_bo_->cpu_ptr) + off;
-    std::memcpy(dst, data, bytes);
+    wc_safe_memcpy(dst, data, bytes);
     if (padded > bytes) {
-        std::memset(dst + bytes, 0, padded - bytes);
+        wc_safe_memset_zero(dst + bytes, padded - bytes);
     }
+    stage_bo_->cpu_dirtied.store(true, std::memory_order_relaxed);
+    stage_bo_->cpu_accessed_since_alloc.store(true, std::memory_order_relaxed);
     stage_cursor_ = off + padded;
+    stage_bo_->note_cpu_write(stage_cursor_);
     if (out_padded_len) *out_padded_len = padded;
     return stage_bo_->gpu_va + off;
 }
@@ -8756,6 +9818,12 @@ bool SnapCommandBuffer::emit_inline_compute_copy_batch(const std::vector<Pending
         case InlineCopyMode::Xr10Bgr32Pack:
             pipe = pipes->xr10_bgr32_pack;
             break;
+        case InlineCopyMode::Xr10Bgr32A8Unpack:
+            pipe = pipes->xr10_bgr32_a8_unpack;
+            break;
+        case InlineCopyMode::Xr10Bgr32A8Pack:
+            pipe = pipes->xr10_bgr32_a8_pack;
+            break;
         }
         if (!pipe || !pipe->cs_bo || pipe->gpu_va() == 0u || disp_w == 0u) return false;
         track_bo(pipe->cs_bo);
@@ -8775,7 +9843,7 @@ bool SnapCommandBuffer::emit_inline_compute_copy_batch(const std::vector<Pending
         const uint32_t gy = (op.height + ly - 1u) / ly;
         const uint32_t params[16] = {
             disp_w, op.height, op.src_pitch, op.dst_pitch,
-            op.ext_srgb ? 1u : 0u, 0u, 0u, 0u,
+            op.ext_srgb ? 1u : 0u, op.alpha_plane_offset, op.alpha_plane_pitch, 0u,
             0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u,
         };
         const uint64_t params_va = stage_bytes(params, sizeof(params), 64u);
@@ -8870,8 +9938,10 @@ bool SnapCommandBuffer::emit_inline_compute_copy_batch(const std::vector<Pending
         cd.local_x = lx;
         cd.local_y = ly;
         cd.local_z = 1u;
-        cd.pvt_mem_gpu_va = zva;
+        cd.pvt_mem_gpu_va = device_->safe_sink_gpu_va();
         cd.border_color_gpu_va = zva;
+        if (cd.pvt_mem_gpu_va != 0u) track_bo(device_->safe_sink_bo());
+        if (!ensure_pm4_space(4096u)) return false;
         cd.tex_descs_gpu_va = safe_tva ? safe_tva : zva;
         cd.samp_descs_gpu_va = safe_sva ? safe_sva : zva;
         // Single CacheClean+WFI+CacheInvalidate7 after the entire batch at L8382 avoids 2x flush!
@@ -8983,8 +10053,14 @@ std::shared_ptr<SnapTexture> SnapCommandBuffer::resolve_tpl1_sample_texture(
         // earlier in this CB is unpacked AT MOST ONCE instead of on every draw/dispatch!
         const bool in_cb_ccu_dirty =
             bo_h != 0ull && ccu_dirty_color_bos_.count(bo_h) && !ccu_unpacked_bos_.count(bo_h);
+        // On iOS 27 houji, IOSurfaceGetSeed() stays 0 on recycled WebKit/CoreGraphics IOSurfaces
+        // ('b3a8'/'w30r'). When cur_seed == 0, never trust st.last_iosurf_seed == 0 across CBs —
+        // re-unpack at most once per CB (deduplicated by ccu_unpacked_bos_) so scrolling Safari
+        // tiles never composite stale rows from a previous scroll offset!
+        const bool seed_untracked_repack =
+            has_seed && (cur_seed == 0u) && (bo_h == 0ull || !ccu_unpacked_bos_.count(bo_h));
         if (!st.initialized || cur_cpu_gen != st.last_cpu_gen || cur_gpu_gen != st.last_gpu_gen ||
-            in_cb_ccu_dirty ||
+            in_cb_ccu_dirty || seed_untracked_repack ||
             (has_seed && (!st.has_iosurf_seed || cur_seed != st.last_iosurf_seed))) {
             if (skip_initial_unpack) {
                 ++cb_xr10_skipped_unpacks_;
@@ -9009,11 +10085,17 @@ std::shared_ptr<SnapTexture> SnapCommandBuffer::resolve_tpl1_sample_texture(
 
     if (need_repack) {
         const bool is_bgra64 = (tex->desc.pixel_format == 552u || tex->desc.pixel_format == 553u);
+        const bool is_bgr32_a8 =
+            (tex->desc.pixel_format == 550u || tex->desc.pixel_format == 551u) &&
+            tex->alpha_plane_offset != 0u && tex->alpha_plane_pitch != 0u;
         const bool ext_srgb = (tex->desc.pixel_format == 551u || tex->desc.pixel_format == 553u ||
                                tex->desc.pixel_format == 555u);
         const InlineCopyMode mode =
-            is_raw_xr10 ? (is_bgra64 ? InlineCopyMode::Xr10Bgra64Unpack : InlineCopyMode::Xr10Bgr32Unpack)
-                        : InlineCopyMode::RawCopy;
+            is_raw_xr10
+                ? (is_bgra64 ? InlineCopyMode::Xr10Bgra64Unpack
+                             : (is_bgr32_a8 ? InlineCopyMode::Xr10Bgr32A8Unpack
+                                            : InlineCopyMode::Xr10Bgr32Unpack))
+                : InlineCopyMode::RawCopy;
         const uint32_t src_cpp = std::max(1u, gmem::pixel_format_cpp(tex->snap_format));
         const uint32_t slices =
             (tex->desc.texture_type == 5u)
@@ -9042,6 +10124,8 @@ std::shared_ptr<SnapTexture> SnapCommandBuffer::resolve_tpl1_sample_texture(
                     op.src_pitch = spitch;
                     op.dst_pitch = dpitch;
                     op.cpp = src_cpp;
+                    op.alpha_plane_offset = is_bgr32_a8 ? tex->alpha_plane_offset : 0u;
+                    op.alpha_plane_pitch = is_bgr32_a8 ? tex->alpha_plane_pitch : 0u;
                     op.mode = mode;
                     op.ext_srgb = ext_srgb;
                     if (!emit_or_queue_compute_copy(op)) {
@@ -9108,12 +10192,17 @@ bool SnapCommandBuffer::emit_uav_shadow_copybacks(const std::vector<UavShadowCop
         }
         const bool is_bgra64 =
             (real_tex->desc.pixel_format == 552u || real_tex->desc.pixel_format == 553u);
+        const bool is_bgr32_a8 =
+            (real_tex->desc.pixel_format == 550u || real_tex->desc.pixel_format == 551u) &&
+            real_tex->alpha_plane_offset != 0u && real_tex->alpha_plane_pitch != 0u;
         const bool ext_srgb =
             (real_tex->desc.pixel_format == 551u || real_tex->desc.pixel_format == 553u ||
              real_tex->desc.pixel_format == 555u);
         const InlineCopyMode mode =
             cb.is_raw_xr10
-                ? (is_bgra64 ? InlineCopyMode::Xr10Bgra64Pack : InlineCopyMode::Xr10Bgr32Pack)
+                ? (is_bgra64 ? InlineCopyMode::Xr10Bgra64Pack
+                             : (is_bgr32_a8 ? InlineCopyMode::Xr10Bgr32A8Pack
+                                            : InlineCopyMode::Xr10Bgr32Pack))
                 : InlineCopyMode::RawCopy;
         const uint32_t dst_cpp = std::max(1u, gmem::pixel_format_cpp(real_tex->snap_format));
         const uint32_t mips = std::min(real_tex->effective_mip_levels(), shadow->effective_mip_levels());
@@ -9145,6 +10234,8 @@ bool SnapCommandBuffer::emit_uav_shadow_copybacks(const std::vector<UavShadowCop
                     op.src_pitch = spitch;
                     op.dst_pitch = dpitch;
                     op.cpp = dst_cpp;
+                    op.alpha_plane_offset = is_bgr32_a8 ? real_tex->alpha_plane_offset : 0u;
+                    op.alpha_plane_pitch = is_bgr32_a8 ? real_tex->alpha_plane_pitch : 0u;
                     op.mode = mode;
                     op.ext_srgb = ext_srgb;
                     ops.push_back(std::move(op));
@@ -9198,9 +10289,10 @@ uint64_t SnapCommandBuffer::stage_dynamic_mip_uav_table(
     const uint32_t total_descs = (max_slot + 1u) * 16u;
     std::vector<uint32_t> table(static_cast<size_t>(total_descs) * 16u, 0u);
     uint32_t dummy_desc[16]{};
-    if (zva != 0u) {
+    const uint64_t sink_va = device_ ? device_->safe_sink_gpu_va() : zva;
+    if (sink_va != 0u) {
         a750::Texture2DDesc td{};
-        td.gpu_va = zva;
+        td.gpu_va = sink_va;
         td.width = 1u;
         td.height = 1u;
         td.pitch_bytes = 64u;
@@ -9400,7 +10492,8 @@ void SnapCommandBuffer::flush_tracked_for_gpu() noexcept {
     if (device_) {
         device_->flush_bindless_heap_if_dirty();
     }
-    const bool force_all = SnapDevice::force_dcache_flush_enabled();
+    const bool force_all =
+        SnapDevice::force_dcache_flush_enabled() || (device_ && device_->probe_sync_cb());
     if (force_all) {
         for (const auto& s : tracked_surfaces_) {
             SnapDevice::force_dcache_flush(s.base, s.bytes);
@@ -9415,6 +10508,7 @@ void SnapCommandBuffer::flush_tracked_for_gpu() noexcept {
     bool flushed_any = force_all;
     for (const auto& bo : tracked_bos_) {
         if (!bo || !bo->cpu_ptr || bo->bytes == 0u || bo == device_->safe_zero_bo() ||
+            bo == device_->safe_sink_bo() ||
             bo == ib_bo_ || bo == stage_bo_ || is_extra_stage(bo)) {
             continue;
         }
@@ -9426,38 +10520,75 @@ void SnapCommandBuffer::flush_tracked_for_gpu() noexcept {
         bool iosurf_needs_flush = is_pinned_iosurf;
         if (has_iosurf_ref) {
             cur_seed = SnapDevice::query_iosurface_seed(bo->host_pin.get());
+            // IOSurfaceGetSeed() returns 0 on CPU-updated cross-process IOSurfaces on iOS 27 houji.
+            // Never skip clean-only dc cvac on GPU-read external IOSurfaces (or app-owned RTs) when
+            // cur_seed == 0, or dirty ARM64 CPU L2/L3 64B cache lines cause jagged horizontal black
+            // stripes until naturally evicted! Backboardd's own GPU-written display scanout still
+            // hits skip_display_rt_preflush below with zero extra maintenance.
+            const bool seed_untracked = (cur_seed == 0u);
             iosurf_needs_flush =
                 force_all || was_dirtied ||
                 bo->needs_iosurf_flush.load(std::memory_order_acquire) ||
                 !bo->has_flushed_seed.load(std::memory_order_acquire) ||
                 cur_seed != bo->last_flushed_seed.load(std::memory_order_acquire) ||
-                bo->cpu_modified_since_gpu.load(std::memory_order_acquire);
+                bo->cpu_modified_since_gpu.load(std::memory_order_acquire) ||
+                (seed_untracked && (!gpu_writes_bo || SnapDevice::is_non_backboard_client()));
         }
         // backboardd's own GPU-written IOSurface render targets (display scanout 1200x2670 AND
         // offscreen backdrop/glass targets like 1202x2672 / 1203x2673) are never written on CPU
-        // once initially cleaned; skip redundant per-frame dc civac when clean!
+        // once initially cleaned; skip redundant per-frame dc civac ONLY when IOSurface seed has
+        // not changed and no external flush was flagged (prevents stale DRAM if another process
+        // such as Compass CoreGraphics updated the IOSurface on CPU!).
         const bool skip_display_rt_preflush =
             is_pinned_iosurf && !was_dirtied && gpu_writes_bo &&
             !SnapDevice::is_non_backboard_client() &&
             !bo->cpu_modified_since_gpu.load(std::memory_order_acquire) &&
-            ((bo->is_display_scanout && bo->bytes >= 8ull * 1024ull * 1024ull) ||
-             bo->has_flushed_seed.load(std::memory_order_acquire));
+            !bo->needs_iosurf_flush.load(std::memory_order_acquire) &&
+            ((bo->is_display_scanout && bo->bytes >= 8ull * 1024ull * 1024ull &&
+              (!has_iosurf_ref || cur_seed == bo->last_flushed_seed.load(std::memory_order_acquire))) ||
+             (bo->has_flushed_seed.load(std::memory_order_acquire) &&
+              (!has_iosurf_ref || (cur_seed != 0u && cur_seed == bo->last_flushed_seed.load(std::memory_order_acquire)))));
         if (bo->needs_cpu_cache_maint() && !bo->immutable_flushed && !skip_display_rt_preflush &&
             (bo->cpu_writable_noncoherent || was_dirtied || iosurf_needs_flush)) {
             // Use clean-only (dc cvac) for GPU-read-only BOs (never dc civac on PROT_READ
             // new_buffer_no_copy PTEs!) and clean+invalidate (dc civac) ONLY when GPU writes it.
             const bool need_inval = gpu_writes_bo;
+            const size_t clean_len =
+                (bo->logical_bytes > 0u && bo->logical_bytes < bo->bytes)
+                    ? static_cast<size_t>(bo->logical_bytes)
+                    : static_cast<size_t>(bo->bytes);
             if (device_ && device_->flush_noncoherent_range(bo.get(), bo->cpu_ptr,
-                                                            static_cast<size_t>(bo->bytes),
+                                                            clean_len,
                                                             need_inval)) {
                 bo->cpu_dirtied = false;
             } else {
                 if (need_inval) {
-                    SnapDevice::dcache_clean_invalidate_poc(bo->cpu_ptr, static_cast<size_t>(bo->bytes));
+                    SnapDevice::dcache_clean_invalidate_poc(bo->cpu_ptr, clean_len);
                 } else {
-                    SnapDevice::dcache_clean_poc(bo->cpu_ptr, static_cast<size_t>(bo->bytes));
+                    SnapDevice::dcache_clean_poc(bo->cpu_ptr, clean_len);
                 }
             }
+            if (has_iosurf_ref) {
+                bo->last_flushed_seed.store(cur_seed, std::memory_order_release);
+                bo->has_flushed_seed.store(true, std::memory_order_release);
+                bo->needs_iosurf_flush.store(false, std::memory_order_release);
+            }
+            flushed_any = true;
+        } else if (!bo->needs_cpu_cache_maint() && !bo->immutable_flushed &&
+                   is_pinned_iosurf && !bo->is_display_scanout && !force_all &&
+                   (!bo->has_flushed_seed.load(std::memory_order_acquire) || was_dirtied ||
+                    bo->cpu_modified_since_gpu.load(std::memory_order_acquire) ||
+                    (has_iosurf_ref && cur_seed != 0u &&
+                     cur_seed != bo->last_flushed_seed.load(std::memory_order_acquire)))) {
+            // Read-only IOSurfaces imported with wb=1,sh=3 (gpu_coherent=true) rely on SM8650
+            // hardware IO-coherency (coh=1/1) for steady-state frames (zero per-frame overhead on
+            // multi-MB layers), while running a one-time clean-only dc cvac on first use or explicit
+            // seed/CPU updates so initial cross-process writes are always visible at PoC.
+            const size_t clean_len =
+                (bo->logical_bytes > 0u && bo->logical_bytes < bo->bytes)
+                    ? static_cast<size_t>(bo->logical_bytes)
+                    : static_cast<size_t>(bo->bytes);
+            SnapDevice::dcache_clean_poc(bo->cpu_ptr, clean_len);
             if (has_iosurf_ref) {
                 bo->last_flushed_seed.store(cur_seed, std::memory_order_release);
                 bo->has_flushed_seed.store(true, std::memory_order_release);
@@ -9481,9 +10612,15 @@ void SnapCommandBuffer::flush_tracked_for_gpu() noexcept {
                                                               len, /*invalidate=*/false)) {
                 SnapDevice::dcache_clean_poc(sbo->cpu_ptr, len);
             }
+            sbo->cpu_dirtied.store(false, std::memory_order_release);
             flushed_any = true;
         } else if (force_all) {
             SnapDevice::force_dcache_flush(sbo->cpu_ptr, len);
+            sbo->cpu_dirtied.store(false, std::memory_order_release);
+            flushed_any = true;
+        } else if (sbo->cpu_dirtied.load(std::memory_order_acquire)) {
+            SnapDevice::dcache_clean_poc(sbo->cpu_ptr, len);
+            sbo->cpu_dirtied.store(false, std::memory_order_release);
             flushed_any = true;
         }
     };
@@ -9501,7 +10638,8 @@ void SnapCommandBuffer::flush_tracked_for_gpu() noexcept {
 }
 
 void SnapCommandBuffer::flush_tracked_for_cpu() noexcept {
-    const bool force_all = SnapDevice::force_dcache_flush_enabled();
+    const bool force_all =
+        SnapDevice::force_dcache_flush_enabled() || (device_ && device_->probe_sync_cb());
     if (force_all) {
         for (const auto& s : tracked_surfaces_) {
             SnapDevice::force_dcache_flush(s.base, s.bytes);
@@ -9510,6 +10648,7 @@ void SnapCommandBuffer::flush_tracked_for_cpu() noexcept {
     bool flushed_any = force_all;
     for (const auto& bo : tracked_bos_) {
         if (!bo || !bo->cpu_ptr || bo->bytes == 0u || bo == device_->safe_zero_bo() ||
+            bo == device_->safe_sink_bo() ||
             bo == ib_bo_ || bo == stage_bo_) {
             continue;
         }
@@ -9526,6 +10665,9 @@ void SnapCommandBuffer::flush_tracked_for_cpu() noexcept {
                     break;
                 }
             }
+        }
+        if (!is_probe_rt && !bo->cpu_writable_noncoherent && !bo->imported) {
+            continue;
         }
         if (!is_probe_rt && bo->imported && bo->is_display_scanout &&
             !SnapDevice::is_non_backboard_client() && bo->bytes >= 8ull * 1024ull * 1024ull) {
@@ -9614,6 +10756,7 @@ bool SnapCommandBuffer::begin_render_pass(const RenderPassBeginDesc& pass) {
         if (device_) device_->record_error(SnapErrorCode::RenderPassFail, 0, "begin_render_pass invalid state");
         return false;
     }
+    (void)device_->poll_live_probe_mode();
     if (cb_encode_start_ns_ == 0ull && device_->service_port() != 0u) {
         cb_encode_start_ns_ = monotonic_media_ns();
     }
@@ -9628,6 +10771,7 @@ bool SnapCommandBuffer::begin_render_pass(const RenderPassBeginDesc& pass) {
     pass_pre_compute_copies_.clear();
     cs_ps_instrlen_rolled_ = 0u;
     pass_ubwc_dontcare_init_mask_ = 0u;
+    pass_ubwc_recycled_mask_ = 0u;
     pass_draw0_fullscreen_opaque_mask_ = 0u;
     RenderPassBeginDesc eff_pass = pass;
     for (uint32_t i = 0u; i < gmem::kMaxColorAttachments; ++i) {
@@ -9700,6 +10844,9 @@ bool SnapCommandBuffer::begin_render_pass(const RenderPassBeginDesc& pass) {
                             if (shadow->bo) shadow->bo->needs_initial_clear = false;
                             const bool is_bgra64 =
                                 (real_tex->desc.pixel_format == 552u || real_tex->desc.pixel_format == 553u);
+                            const bool is_bgr32_a8 =
+                                (real_tex->desc.pixel_format == 550u || real_tex->desc.pixel_format == 551u) &&
+                                real_tex->alpha_plane_offset != 0u && real_tex->alpha_plane_pitch != 0u;
                             const bool ext_srgb =
                                 (real_tex->desc.pixel_format == 551u || real_tex->desc.pixel_format == 553u ||
                                  real_tex->desc.pixel_format == 555u);
@@ -9714,9 +10861,12 @@ bool SnapCommandBuffer::begin_render_pass(const RenderPassBeginDesc& pass) {
                             op.src_pitch = real_tex->mip_pitch(lvl);
                             op.dst_pitch = shadow->mip_pitch(0u);
                             op.cpp = std::max(1u, gmem::pixel_format_cpp(real_tex->snap_format));
+                            op.alpha_plane_offset = is_bgr32_a8 ? real_tex->alpha_plane_offset : 0u;
+                            op.alpha_plane_pitch = is_bgr32_a8 ? real_tex->alpha_plane_pitch : 0u;
                             op.mode = xr10_conv
                                           ? (is_bgra64 ? InlineCopyMode::Xr10Bgra64Unpack
-                                                       : InlineCopyMode::Xr10Bgr32Unpack)
+                                                       : (is_bgr32_a8 ? InlineCopyMode::Xr10Bgr32A8Unpack
+                                                                      : InlineCopyMode::Xr10Bgr32Unpack))
                                           : InlineCopyMode::RawCopy;
                             op.ext_srgb = ext_srgb;
                             pass_pre_compute_copies_.push_back(std::move(op));
@@ -9761,7 +10911,7 @@ bool SnapCommandBuffer::begin_render_pass(const RenderPassBeginDesc& pass) {
                     if ((rshadow->needs_initial_clear ||
                          (rshadow->bo && rshadow->bo->needs_initial_clear)) &&
                         rshadow->bo && rshadow->bo->cpu_ptr && rshadow->bo->bytes > 0u) {
-                        std::memset(rshadow->bo->cpu_ptr, 0, static_cast<size_t>(rshadow->bo->bytes));
+                        wc_safe_memset_zero(rshadow->bo->cpu_ptr, static_cast<size_t>(rshadow->bo->bytes));
                         if (rshadow->bo->needs_cpu_cache_maint()) {
                             (void)device_->flush_noncoherent_bo(rshadow->bo.get());
                         } else {
@@ -9834,14 +10984,18 @@ bool SnapCommandBuffer::begin_render_pass(const RenderPassBeginDesc& pass) {
                 return false;
             }
         }
-        if (zva != 0u) {
-            if (!pm4_.emit_reg64(a750::regs::kRbDepthBufferBaseLo, zva)) return false;
-            if (!pm4_.emit_reg64(a750::regs::kRbStencilBufferBaseLo, zva)) return false;
+        const uint64_t sink_va = device_->safe_sink_gpu_va() ? device_->safe_sink_gpu_va() : zva;
+        if (sink_va != 0u) {
+            if (device_->safe_sink_bo()) track_bo(device_->safe_sink_bo());
+            if (!pm4_.emit_reg64(a750::regs::kRbDepthBufferBaseLo, sink_va)) return false;
+            if (!pm4_.emit_reg64(a750::regs::kRbStencilBufferBaseLo, sink_va)) return false;
             for (uint32_t i = 0; i < gmem::kMaxColorAttachments; ++i) {
                 const uint16_t mrt_base_lo =
                     static_cast<uint16_t>(a750::regs::kRbMrtBase + i * 8u + 5u);
-                if (!pm4_.emit_reg64(mrt_base_lo, zva)) return false;
+                if (!pm4_.emit_reg64(mrt_base_lo, sink_va)) return false;
             }
+        }
+        if (zva != 0u) {
             std::array<a750::VertexBufferBinding, kMaxBufferSlots> init_vbs{};
             for (uint32_t s = 0; s < kMaxBufferSlots; ++s) {
                 init_vbs[s] = a750::VertexBufferBinding{s, zva, 0u, 0u};
@@ -9975,8 +11129,6 @@ bool SnapCommandBuffer::begin_render_pass(const RenderPassBeginDesc& pass) {
                     c.resolve_texture->ubwc_layout.flag_pitch_bytes;
                 hw.colors[i].resolve_flag_array_pitch_bytes =
                     c.resolve_texture->ubwc_layout.flag_array_pitch_bytes;
-                c.resolve_texture->needs_initial_clear = false;
-                if (c.resolve_texture->bo) c.resolve_texture->bo->needs_initial_clear = false;
             }
             track_bo(c.resolve_texture->bo);
             if (c.resolve_texture->is_iosurface) {
@@ -9990,28 +11142,6 @@ bool SnapCommandBuffer::begin_render_pass(const RenderPassBeginDesc& pass) {
             }
         }
         std::memcpy(hw.colors[i].clear_rgba, c.clear_rgba, sizeof(c.clear_rgba));
-        // Metal guarantees newly allocated textures read as 0 on Load. If backed by a recycled BO
-        // from free_bo_pool_ (skipping CPU memset), promote an initial Load pass to a fast GPU clear.
-        const bool rt_needs_init =
-            !is_memless &&
-            (c.texture->bo ? c.texture->bo->needs_initial_clear : c.texture->needs_initial_clear);
-        if (rt_needs_init) {
-            c.texture->needs_initial_clear = false;
-            if (c.texture->bo) c.texture->bo->needs_initial_clear = false;
-            if (hw.colors[i].load == gmem::LoadAction::Load) {
-                hw.colors[i].load = gmem::LoadAction::Clear;
-                hw.colors[i].clear_rgba[0] = 0.0f;
-                hw.colors[i].clear_rgba[1] = 0.0f;
-                hw.colors[i].clear_rgba[2] = 0.0f;
-                hw.colors[i].clear_rgba[3] = 0.0f;
-            } else if (c.texture->ubwc && hw.colors[i].load == gmem::LoadAction::DontCare) {
-                // Defer UBWC DontCare initial clear decision until end_render_pass() so passes
-                // whose Draw 0 is a fullscreen opaque draw skip the wasted UBWC 3D clear!
-                pass_ubwc_dontcare_init_mask_ |= static_cast<uint8_t>(1u << i);
-            }
-        } else if (!is_memless && c.texture->needs_initial_clear) {
-            c.texture->needs_initial_clear = false;
-        }
     }
     const bool s_needs_init_pre =
         pass.stencil.texture && !pass.stencil.texture->is_memoryless &&
@@ -10236,18 +11366,78 @@ bool SnapCommandBuffer::begin_render_pass(const RenderPassBeginDesc& pass) {
     // zero-overhead inline Sysmem Direct Render!
     active_hw_pass_ = hw;
     active_gmem_plan_ = gmem::GmemPlan{};
-    if (pass_ib2_dwords_.size() < 65536u) {
+    if (pass_ib2_dwords_.size() < 131072u) {
         if (device_) {
             pass_ib2_dwords_ = device_->acquire_pass_ib_scratch();
         } else {
-            pass_ib2_dwords_.resize(65536u);
+            pass_ib2_dwords_.resize(131072u);
         }
     }
     pass_pm4_ = Pm4Stream(pass_ib2_dwords_.data(), pass_ib2_dwords_.size());
     pass_buffered_ = true;
     pass_segs_.clear();
     pass_fb_fetch_patches_.clear();
+    pass_pending_uav_clears_.clear();
     pass_draw_marks_.clear();
+
+    // Finalize initial-clear handling for newly allocated / pool-recycled color & resolve targets
+    // AFTER all attachments and renderTargetWidth/Height have established final hw.width/hw.height.
+    // If a UBWC 4.0 target (or Load target) is first rendered through a sub-rect smaller than its
+    // full mip dimensions, queue a full-texture pre-pass clear into pass_pending_uav_clears_ so
+    // the entire UBWC flag buffer is zero-initialized instead of leaving recycled DRAM garbage
+    // outside [0..hw.width, 0..hw.height]!
+    for (uint32_t i = 0u; i < gmem::kMaxColorAttachments; ++i) {
+        const auto& c = eff_pass.colors[i];
+        if (!c.texture || !active_hw_pass_.colors[i].active) continue;
+        const bool is_memless = c.texture->is_memoryless;
+        const uint32_t lvl = std::min(c.level, c.texture->effective_mip_levels() - 1u);
+        const bool partial_rect =
+            (active_hw_pass_.width < c.texture->mip_width(lvl) ||
+             active_hw_pass_.height < c.texture->mip_height(lvl));
+        const bool rt_needs_init =
+            !is_memless &&
+            (c.texture->bo ? c.texture->bo->needs_initial_clear : c.texture->needs_initial_clear);
+        if (rt_needs_init) {
+            if (partial_rect) {
+                pass_pending_uav_clears_.push_back(PendingUavClear{c.texture, false});
+            } else {
+                if (c.texture->ubwc) {
+                    pass_ubwc_recycled_mask_ |= static_cast<uint8_t>(1u << i);
+                }
+                c.texture->needs_initial_clear = false;
+                if (c.texture->bo) c.texture->bo->needs_initial_clear = false;
+                if (active_hw_pass_.colors[i].load == gmem::LoadAction::Load) {
+                    active_hw_pass_.colors[i].load = gmem::LoadAction::Clear;
+                    active_hw_pass_.colors[i].clear_rgba[0] = 0.0f;
+                    active_hw_pass_.colors[i].clear_rgba[1] = 0.0f;
+                    active_hw_pass_.colors[i].clear_rgba[2] = 0.0f;
+                    active_hw_pass_.colors[i].clear_rgba[3] = 0.0f;
+                } else if (active_hw_pass_.colors[i].load == gmem::LoadAction::DontCare) {
+                    // Promote DontCare -> fast GMEM zero-clear on ALL recycled BOs (Linear AND UBWC)
+                    // so undrawn rounded-rect/scissor/skipped-bin pixels never show stale pool data.
+                    pass_ubwc_dontcare_init_mask_ |= static_cast<uint8_t>(1u << i);
+                }
+            }
+        } else if (!is_memless && c.texture->needs_initial_clear) {
+            c.texture->needs_initial_clear = false;
+        }
+        if (c.resolve_texture && active_hw_pass_.colors[i].resolve_ubwc) {
+            const uint32_t rlvl =
+                std::min(c.resolve_level, c.resolve_texture->effective_mip_levels() - 1u);
+            const bool res_partial =
+                (active_hw_pass_.width < c.resolve_texture->mip_width(rlvl) ||
+                 active_hw_pass_.height < c.resolve_texture->mip_height(rlvl));
+            const bool res_needs_init = c.resolve_texture->bo
+                                            ? c.resolve_texture->bo->needs_initial_clear
+                                            : c.resolve_texture->needs_initial_clear;
+            if (res_needs_init && res_partial) {
+                pass_pending_uav_clears_.push_back(PendingUavClear{c.resolve_texture, false});
+            } else {
+                c.resolve_texture->needs_initial_clear = false;
+                if (c.resolve_texture->bo) c.resolve_texture->bo->needs_initial_clear = false;
+            }
+        }
+    }
     pass_last_ib2_va_ = 0u;
     pass_used_sds_ = false;
     pass_all_draws_have_binning_sds_ = true;
@@ -10259,6 +11449,13 @@ bool SnapCommandBuffer::begin_render_pass(const RenderPassBeginDesc& pass) {
     open_gfx_seg_y0_ = 0u;
     open_gfx_seg_x1_ = 0u;
     open_gfx_seg_y1_ = 0u;
+    open_gfx_seg_fb_bbox_valid_ = false;
+    open_gfx_seg_fb_bbox_unbounded_ = false;
+    open_gfx_seg_fb_x0_ = 0u;
+    open_gfx_seg_fb_y0_ = 0u;
+    open_gfx_seg_fb_x1_ = 0u;
+    open_gfx_seg_fb_y1_ = 0u;
+    open_gfx_seg_fb_cells_ = 0ull;
     open_gfx_seg_written_rt_mask_ = 0u;
     open_gfx_seg_fb_fetch_mask_ = 0u;
     open_gfx_seg_had_shader_store_ = false;
@@ -10547,6 +11744,7 @@ void SnapCommandBuffer::render_set_vertex_amplification_count(uint32_t count,
 
 void SnapCommandBuffer::render_set_visibility_result_mode(uint32_t mode, uint64_t offset) {
     if (!in_render_) return;
+    if (!ensure_active_render_pm4_space(256u)) return;
     Pm4Stream& rstream = active_render_pm4();
     if (cur_vis_active_ && cur_vis_scratch_iova_ != 0ull) {
         (void)a750::A750GraphicsEncoder::emit_visibility_query_end(rstream, cur_vis_scratch_iova_);
@@ -10565,8 +11763,8 @@ void SnapCommandBuffer::render_set_visibility_result_mode(uint32_t mode, uint64_
             device_->alloc_gpu_bo(4096u, 4096u, /*zero_if_recycled=*/true,
                                   SnapDevice::AnonMapMode::NonCoherentRw);
         if (vis_query_scratch_bo_ && vis_query_scratch_bo_->cpu_ptr) {
-            std::memset(vis_query_scratch_bo_->cpu_ptr, 0,
-                        static_cast<size_t>(vis_query_scratch_bo_->bytes));
+            wc_safe_memset_zero(vis_query_scratch_bo_->cpu_ptr,
+                                static_cast<size_t>(vis_query_scratch_bo_->bytes));
             flush_bo_range(vis_query_scratch_bo_, vis_query_scratch_bo_->cpu_ptr,
                            static_cast<size_t>(vis_query_scratch_bo_->bytes));
         }
@@ -10863,18 +12061,38 @@ SnapCommandBuffer::FlushState SnapCommandBuffer::flush_render_state_and_descript
 
 bool SnapCommandBuffer::flush_render_state_and_descriptors_impl() {
     if (!cur_rpipe_) return false;
-    const uint32_t cur_sc_x0 = has_sc_ ? cur_sc_.x : 0u;
-    const uint32_t cur_sc_y0 = has_sc_ ? cur_sc_.y : 0u;
-    const uint32_t cur_sc_x1 = has_sc_ ? std::min(active_hw_pass_.width, cur_sc_.x + cur_sc_.width)
-                                       : active_hw_pass_.width;
-    const uint32_t cur_sc_y1 = has_sc_ ? std::min(active_hw_pass_.height, cur_sc_.y + cur_sc_.height)
-                                       : active_hw_pass_.height;
-    const uint64_t draw_cells = rect_to_grid8x8_mask(
-        cur_sc_x0, cur_sc_y0, cur_sc_x1, cur_sc_y1, active_hw_pass_.width, active_hw_pass_.height);
+    uint32_t cur_sc_x0 = has_sc_ ? cur_sc_.x : 0u;
+    uint32_t cur_sc_y0 = has_sc_ ? cur_sc_.y : 0u;
+    uint32_t cur_sc_x1 = has_sc_ ? std::min(active_hw_pass_.width, cur_sc_.x + cur_sc_.width)
+                                 : active_hw_pass_.width;
+    uint32_t cur_sc_y1 = has_sc_ ? std::min(active_hw_pass_.height, cur_sc_.y + cur_sc_.height)
+                                 : active_hw_pass_.height;
+    if (has_vp_ && cur_vp_count_ <= 1u && cur_sc_count_ <= 1u &&
+        cur_vp_.width > 0.0f && cur_vp_.height > 0.0f) {
+        const float max_wf = static_cast<float>(active_hw_pass_.width);
+        const float max_hf = static_cast<float>(active_hw_pass_.height);
+        const float vx0_f = std::floor(cur_vp_.origin_x);
+        const float vy0_f = std::floor(cur_vp_.origin_y);
+        const float vx1_f = std::ceil(cur_vp_.origin_x + cur_vp_.width);
+        const float vy1_f = std::ceil(cur_vp_.origin_y + cur_vp_.height);
+        const uint32_t vx0 = (vx0_f > 0.0f) ? static_cast<uint32_t>(std::min(vx0_f, max_wf)) : 0u;
+        const uint32_t vy0 = (vy0_f > 0.0f) ? static_cast<uint32_t>(std::min(vy0_f, max_hf)) : 0u;
+        const uint32_t vx1 = (vx1_f > 0.0f) ? static_cast<uint32_t>(std::min(vx1_f, max_wf)) : 0u;
+        const uint32_t vy1 = (vy1_f > 0.0f) ? static_cast<uint32_t>(std::min(vy1_f, max_hf)) : 0u;
+        cur_sc_x0 = std::max(cur_sc_x0, vx0);
+        cur_sc_y0 = std::max(cur_sc_y0, vy0);
+        cur_sc_x1 = std::min(cur_sc_x1, vx1);
+        cur_sc_y1 = std::min(cur_sc_y1, vy1);
+    }
+    const uint64_t draw_cells =
+        (cur_sc_x1 > cur_sc_x0 && cur_sc_y1 > cur_sc_y0)
+            ? rect_to_grid8x8_mask(cur_sc_x0, cur_sc_y0, cur_sc_x1, cur_sc_y1,
+                                   active_hw_pass_.width, active_hw_pass_.height)
+            : 0ull;
     if (pass_buffered_ && cur_rpipe_->fs.fb_fetch_mask != 0u) {
         // Per-RT 8x8 tile-grid fb_fetch hazard check: opposite-corner / disjoint Liquid Glass cards
         // never expand a single union AABB to fullscreen, skipping redundant CCU->UCHE WFI storms!
-        bool grid_hazard = false;
+        bool grid_hazard = (device_ && device_->probe_full_barriers());
         const uint8_t fetch_mask = cur_rpipe_->fs.fb_fetch_mask & pass_fb_dirty_rt_mask_;
         if (fetch_mask != 0u && draw_cells != 0ull) {
             for (uint32_t rt = 0u; rt < gmem::kMaxColorAttachments; ++rt) {
@@ -10888,10 +12106,21 @@ bool SnapCommandBuffer::flush_render_state_and_descriptors_impl() {
         if (grid_hazard) {
             seal_open_gfx_segment();
             open_gfx_seg_needs_fb_barrier_ = true;
-            pass_fb_dirty_rt_mask_ = 0u;
-            pass_fb_dirty_grid_.fill(0ull);
+            // Clear only the 8x8 cells covered by this fb_fetch draw on the fetched RTs;
+            // wiping the entire screen drops lower-bin fb_fetch barriers after a regional tile shader.
+            uint8_t remaining_dirty_rts = 0u;
+            for (uint32_t rt = 0u; rt < gmem::kMaxColorAttachments; ++rt) {
+                if ((fetch_mask & (1u << rt)) != 0u) {
+                    pass_fb_dirty_grid_[rt] &= ~draw_cells;
+                }
+                if (pass_fb_dirty_grid_[rt] != 0ull) {
+                    remaining_dirty_rts |= static_cast<uint8_t>(1u << rt);
+                }
+            }
+            pass_fb_dirty_rt_mask_ = remaining_dirty_rts;
         }
     }
+    if (!ensure_active_render_pm4_space(8192u)) return false;
     Pm4Stream& rstream = active_render_pm4();
     uint32_t fbuf_m = 0, ftex_m = 0, fsamp_m = 0;
     const uint32_t dirty = tracker_.consume_dirty_groups(&fbuf_m, &ftex_m, &fsamp_m);
@@ -10904,6 +12133,24 @@ bool SnapCommandBuffer::flush_render_state_and_descriptors_impl() {
         pass_has_fb_fetch_ = true;
         pass_fb_fetch_mask_ |= cur_rpipe_->fs.fb_fetch_mask;
         open_gfx_seg_fb_fetch_mask_ |= cur_rpipe_->fs.fb_fetch_mask;
+        if (!has_sc_ || cur_vp_count_ > 1u || cur_sc_count_ > 1u) {
+            open_gfx_seg_fb_bbox_unbounded_ = true;
+            open_gfx_seg_fb_cells_ = 0xffffffffffffffffull;
+        } else if (cur_sc_x1 > cur_sc_x0 && cur_sc_y1 > cur_sc_y0) {
+            if (!open_gfx_seg_fb_bbox_valid_) {
+                open_gfx_seg_fb_bbox_valid_ = true;
+                open_gfx_seg_fb_x0_ = cur_sc_x0;
+                open_gfx_seg_fb_y0_ = cur_sc_y0;
+                open_gfx_seg_fb_x1_ = cur_sc_x1;
+                open_gfx_seg_fb_y1_ = cur_sc_y1;
+            } else {
+                open_gfx_seg_fb_x0_ = std::min(open_gfx_seg_fb_x0_, cur_sc_x0);
+                open_gfx_seg_fb_y0_ = std::min(open_gfx_seg_fb_y0_, cur_sc_y0);
+                open_gfx_seg_fb_x1_ = std::max(open_gfx_seg_fb_x1_, cur_sc_x1);
+                open_gfx_seg_fb_y1_ = std::max(open_gfx_seg_fb_y1_, cur_sc_y1);
+            }
+            open_gfx_seg_fb_cells_ |= draw_cells;
+        }
     }
     if (cur_rpipe_->fs.uses_rog_attachment || cur_rpipe_->fs.uses_rog_buffer) pass_has_rog_ = true;
     if (cur_rpipe_->fs.uses_imageblock) {
@@ -11060,8 +12307,9 @@ bool SnapCommandBuffer::flush_render_state_and_descriptors_impl() {
             hw.bindless_desc_sizes[0] = static_cast<uint8_t>(apple8::kBindlessDescSizeCode);
             hw.bindless_mask = 1u;
         }
-        if (zva != 0u) {
-            hw.pvt_mem_gpu_va = zva;
+        const uint64_t sink_va = device_ ? device_->safe_sink_gpu_va() : zva;
+        if (sink_va != 0u) {
+            hw.pvt_mem_gpu_va = sink_va;
             used_zero_guard = true;
         }
         fill_ds_state(hw);
@@ -11127,16 +12375,19 @@ bool SnapCommandBuffer::flush_render_state_and_descriptors_impl() {
         }
         // Scope GRAS_SC_CNTL SINGLE_PRIM_MODE per draw/pipeline instead of pass-wide so a single
         // ROG (`inplace_copy_lph`) or `fb_fetch` draw never serializes overlapping quads in the
-        // other ~80 normal draws of a 105-draw desktop pass!
+        // other ~80 normal draws of a 105-draw desktop pass! (When !use_sds, emit_bind_pipeline_core
+        // already emitted GRAS_SC_CNTL inline; when use_sds, Group 0 SDS carries it too.)
         const uint8_t want_single_prim =
             (cur_rpipe_->fs.uses_rog_attachment || cur_rpipe_->fs.uses_rog_buffer)
                 ? 1u /* FLUSH_PER_OVERLAP_AND_OVERWRITE */
                 : ((cur_rpipe_->fs.fb_fetch_mask != 0u) ? 3u /* FLUSH_PER_OVERLAP */ : 0u);
         if (want_single_prim != cur_single_prim_mode_) {
-            if (!rstream.emit_reg(a750::regs::kGrasScCntl,
-                                  2u /* CCUSINGLECACHELINESIZE=2 */ |
-                                      (static_cast<uint32_t>(want_single_prim) << 3u))) {
-                return false;
+            if (use_sds) {
+                if (!rstream.emit_reg(a750::regs::kGrasScCntl,
+                                      2u /* CCUSINGLECACHELINESIZE=2 */ |
+                                          (static_cast<uint32_t>(want_single_prim) << 3u))) {
+                    return false;
+                }
             }
             cur_single_prim_mode_ = want_single_prim;
         }
@@ -11236,8 +12487,13 @@ bool SnapCommandBuffer::flush_render_state_and_descriptors_impl() {
             return ccu_dirty_color_bos_.count(bo->handle) ||
                    ccu_dirty_depth_bos_.count(bo->handle);
         };
-        bool hazard = false;
-        if (cur_rpipe_->fs.fb_fetch_mask != 0u) {
+        bool hazard =
+            (device_ && device_->probe_full_barriers()) ||
+            (cur_rpipe_->fs.uses_bindless_tex || cur_rpipe_->fs.uses_bindless_uav ||
+             cur_rpipe_->fs.uses_argbuf_bindless_uav || cur_rpipe_->fs.uses_bindless_ubo ||
+             cur_rpipe_->vs.uses_bindless_tex || cur_rpipe_->vs.uses_bindless_uav ||
+             cur_rpipe_->vs.uses_argbuf_bindless_uav || cur_rpipe_->vs.uses_bindless_ubo);
+        if (!hazard && cur_rpipe_->fs.fb_fetch_mask != 0u) {
             for (uint32_t rt = 0u; rt < gmem::kMaxColorAttachments && !hazard; ++rt) {
                 if ((cur_rpipe_->fs.fb_fetch_mask & (1u << rt)) != 0u &&
                     active_pass_.colors[rt].texture &&
@@ -11397,9 +12653,12 @@ bool SnapCommandBuffer::flush_render_state_and_descriptors_impl() {
                         device_->record_error(SnapErrorCode::SlotOverflow, 0,
                                               "stage buf metal_index=" + std::to_string(b.metal_index));
                     }
-                    if (zva != 0u) {
+                    if ((!sh.has_global_store || b.addr_space == 2u) && zva != 0u) {
                         va = zva;
                         used_zero_guard = true;
+                    } else if (device_ && device_->safe_sink_gpu_va() != 0u) {
+                        va = device_->safe_sink_gpu_va();
+                        track_bo(device_->safe_sink_bo());
                     }
                 } else {
                     const auto& arg = args[b.metal_index];
@@ -11690,7 +12949,10 @@ bool SnapCommandBuffer::flush_render_state_and_descriptors_impl() {
             }
         }
         const uint64_t tva = stage_bytes(tdescs, t_dwords * sizeof(uint32_t), 64u);
-        if (pass_buffered_ && !is_vs && tva != 0u && stage_bo_ && stage_bo_->gpu_va <= tva) {
+        if (pass_buffered_ && !is_vs && tva != 0u && stage_bo_ &&
+            tva >= stage_bo_->gpu_va &&
+            (tva - stage_bo_->gpu_va) + static_cast<uint64_t>(t_dwords) * sizeof(uint32_t) <=
+                stage_bo_->bytes) {
             const size_t base_off = static_cast<size_t>(tva - stage_bo_->gpu_va);
             for (uint32_t i = 0u; i < nt && i < staged_fb_rt.size(); ++i) {
                 if (staged_fb_rt[i] != 0xffu) {
@@ -11734,11 +12996,14 @@ bool SnapCommandBuffer::flush_render_state_and_descriptors_impl() {
     }
     // Bind Fragment Read-Write Texture UAV/IBO descriptors (`ldib.b`/`stib.b`) when used.
     if (cur_rpipe_->fs.uav_count > 0u && (dirty & (kDirtyPipeline | kDirtyFragmentTextures))) {
+        const uint64_t uav_sink_va =
+            (device_ && device_->safe_sink_gpu_va()) ? device_->safe_sink_gpu_va() : zva;
+        if (device_ && device_->safe_sink_bo()) track_bo(device_->safe_sink_bo());
         const uint32_t nu = std::min<uint32_t>(cur_rpipe_->fs.uav_count, 16u);
         std::array<uint32_t, 16u * 16u> udescs{};
         for (uint32_t i = 0u; i < nu; ++i) {
             a750::Texture2DDesc td{};
-            td.gpu_va = zva;
+            td.gpu_va = uav_sink_va;
             td.width = 1u;
             td.height = 1u;
             td.pitch_bytes = 64u;
@@ -11774,8 +13039,53 @@ bool SnapCommandBuffer::flush_render_state_and_descriptors_impl() {
                     ud.flag_logh = ut->ubwc_layout.flag_logh;
                 }
                 a750::encode_tex_descriptor_2d(ud, &udescs[u.hw_slot * 16u]);
-                ut->needs_initial_clear = false;
-                if (ut->bo) ut->bo->needs_initial_clear = false;
+                const bool bo_needs_init =
+                    ut->bo ? ut->bo->needs_initial_clear : ut->needs_initial_clear;
+                if (bo_needs_init) {
+                    const bool cpu_safe =
+                        ut->bo && ut->bo->cpu_ptr && ut->bo->bytes > 0u &&
+                        ut->bo->active_gpu_writes.load(std::memory_order_acquire) == 0u &&
+                        ut->bo->submitted_gpu_uses.load(std::memory_order_acquire) == 0u &&
+                        !gpu_write_bo_handles_.count(ut->bo->handle);
+                    if (pass_buffered_) {
+                        // Never emit A2D/compute clears inside a recorded GMEM bin loop! Queue
+                        // deduplicated per-pass UAV clears and GPU-clear them strictly BEFORE
+                        // emit_begin_render_pass_gmem()/sysmem() in end_render_pass().
+                        const std::shared_ptr<SnapTexture>& clr_tex =
+                            ut->parent_texture ? ut->parent_texture : ut;
+                        bool already_queued = false;
+                        for (const auto& pq : pass_pending_uav_clears_) {
+                            if (!pq.tex) continue;
+                            const std::shared_ptr<SnapTexture>& pq_root =
+                                pq.tex->parent_texture ? pq.tex->parent_texture : pq.tex;
+                            if (clr_tex->bo && pq_root->bo) {
+                                if (pq_root->bo.get() == clr_tex->bo.get() ||
+                                    (clr_tex->bo->handle != 0u &&
+                                     pq_root->bo->handle == clr_tex->bo->handle)) {
+                                    already_queued = true;
+                                    break;
+                                }
+                            } else if (pq_root.get() == clr_tex.get()) {
+                                already_queued = true;
+                                break;
+                            }
+                        }
+                        if (!already_queued) {
+                            pass_pending_uav_clears_.push_back(PendingUavClear{ut, cpu_safe});
+                        }
+                    } else if (cpu_safe) {
+                        wc_safe_memset_zero(ut->bo->cpu_ptr, static_cast<size_t>(ut->bo->bytes));
+                        flush_bo_range(ut->bo, ut->bo->cpu_ptr, static_cast<size_t>(ut->bo->bytes));
+                        ut->needs_initial_clear = false;
+                        ut->bo->needs_initial_clear = false;
+                        ut->bo->recycled_from_pool = false;
+                    }
+                } else if (ut->needs_initial_clear) {
+                    ut->needs_initial_clear = false;
+                    if (device_) {
+                        device_->stat_uav_view_clear_skipped.fetch_add(1u, std::memory_order_relaxed);
+                    }
+                }
                 if (ut->bo) ut->bo->gpu_write_gen.fetch_add(1u, std::memory_order_release);
                 if (ut->bo && ut->bo->handle != 0u &&
                     gpu_write_bo_handles_.insert(ut->bo->handle)) {
@@ -11811,6 +13121,7 @@ bool SnapCommandBuffer::flush_render_state_and_descriptors_impl() {
     cb_last_ft_ = cur_rpipe_->fs.tex_count;
     if (used_zero_guard && device_) {
         track_bo(device_->safe_zero_bo());
+        track_bo(device_->safe_sink_bo());
     }
     if (early_diag && ((vs_fallback_mask | fs_fallback_mask | fst_fallback_mask | vst_fallback_mask) != 0u ||
                        cur_rpipe_.get() != last_logged_pipe_ptr_ ||
@@ -11874,14 +13185,18 @@ bool SnapCommandBuffer::rebegin_split_render_pass() {
                 return false;
             }
         }
-        if (zva != 0u) {
-            if (!pm4_.emit_reg64(a750::regs::kRbDepthBufferBaseLo, zva)) return false;
-            if (!pm4_.emit_reg64(a750::regs::kRbStencilBufferBaseLo, zva)) return false;
+        const uint64_t sink_va = device_->safe_sink_gpu_va() ? device_->safe_sink_gpu_va() : zva;
+        if (sink_va != 0u) {
+            if (device_->safe_sink_bo()) track_bo(device_->safe_sink_bo());
+            if (!pm4_.emit_reg64(a750::regs::kRbDepthBufferBaseLo, sink_va)) return false;
+            if (!pm4_.emit_reg64(a750::regs::kRbStencilBufferBaseLo, sink_va)) return false;
             for (uint32_t i = 0; i < gmem::kMaxColorAttachments; ++i) {
                 const uint16_t mrt_base_lo =
                     static_cast<uint16_t>(a750::regs::kRbMrtBase + i * 8u + 5u);
-                if (!pm4_.emit_reg64(mrt_base_lo, zva)) return false;
+                if (!pm4_.emit_reg64(mrt_base_lo, sink_va)) return false;
             }
+        }
+        if (zva != 0u) {
             std::array<a750::VertexBufferBinding, kMaxBufferSlots> init_vbs{};
             for (uint32_t s = 0; s < kMaxBufferSlots; ++s) {
                 init_vbs[s] = a750::VertexBufferBinding{s, zva, 0u, 0u};
@@ -13314,6 +14629,7 @@ void SnapCommandBuffer::emit_pending_mesh_prepass_dispatches() {
             (void)pm4_.emit_event_write7(a750::A7xxEvent::CacheFlush7);
             (void)pm4_.emit_wait_for_idle();
             (void)pm4_.emit_event_write7(a750::A7xxEvent::CacheInvalidate7);
+            (void)pm4_.emit_wait_for_idle();
             mesh_indirect_va = pre.layout.object_dispatch_indirect_gpu_va(pre.staging_bo->gpu_va);
         }
         if (pre.mpipe->mesh_bo) {
@@ -13328,10 +14644,117 @@ void SnapCommandBuffer::emit_pending_mesh_prepass_dispatches() {
             (void)pm4_.emit_event_write7(a750::A7xxEvent::CacheFlush7);
             (void)pm4_.emit_wait_for_idle();
             (void)pm4_.emit_event_write7(a750::A7xxEvent::CacheInvalidate7);
+            (void)pm4_.emit_wait_for_idle();
         }
     }
     ccu_needs_invalidate_ = true;
     seg_needs_uche_flush_ = true;
+}
+
+bool SnapCommandBuffer::emit_pending_uav_clears() {
+    if (pass_pending_uav_clears_.empty() || !device_) return true;
+    auto pending = std::move(pass_pending_uav_clears_);
+    pass_pending_uav_clears_.clear();
+
+    bool cleared_any_uav = false;
+    for (const auto& pq : pending) {
+        const auto& ut = pq.tex;
+        if (!ut || ut->gpu_address() == 0u) continue;
+        const bool bo_needs_init =
+            ut->bo ? ut->bo->needs_initial_clear : ut->needs_initial_clear;
+        if (!bo_needs_init) {
+            if (ut->needs_initial_clear) {
+                ut->needs_initial_clear = false;
+                device_->stat_uav_view_clear_skipped.fetch_add(1u, std::memory_order_relaxed);
+            }
+            continue;
+        }
+        const std::shared_ptr<SnapTexture>& clr_tex =
+            ut->parent_texture ? ut->parent_texture : ut;
+        if (clr_tex->bo) track_bo(clr_tex->bo);
+        bool cleared_ok = false;
+        if (!clr_tex->ubwc && !clr_tex->is_3d() && clr_tex->gpu_address() != 0u &&
+            is_gpu_copyable_color(clr_tex->snap_format)) {
+            const uint32_t mips = clr_tex->effective_mip_levels();
+            const uint32_t slices = clr_tex->total_slices();
+            bool all_subres_ok = true;
+            for (uint32_t sl = 0u; sl < slices && all_subres_ok; ++sl) {
+                for (uint32_t lvl = 0u; lvl < mips && all_subres_ok; ++lvl) {
+                    const uint32_t mp = clr_tex->mip_pitch(lvl);
+                    const uint64_t mva = clr_tex->gpu_address() + clr_tex->mip_offset(lvl, sl);
+                    if (mp < 64u || (mp & 63u) != 0u || (mva & 63ull) != 0ull) {
+                        all_subres_ok = false;
+                    }
+                }
+            }
+            if (all_subres_ok && ensure_3d_ready_for_blit()) {
+                if (!ccu_dirty_color_bos_.empty() || !ccu_dirty_depth_bos_.empty()) {
+                    if (!flush_ccu_to_uche_if_needed(true)) return false;
+                }
+                if (sds_active_) {
+                    if (!pm4_.emit_set_draw_state(0u, 0u, 0ull, 0u)) return false;
+                    sds_active_ = false;
+                }
+                const a750::TileMode tm = tile_mode_for_desc(clr_tex->desc);
+                bool all_emitted = true;
+                for (uint32_t sl = 0u; sl < slices && all_emitted; ++sl) {
+                    for (uint32_t lvl = 0u; lvl < mips && all_emitted; ++lvl) {
+                        const uint64_t mva =
+                            clr_tex->gpu_address() + clr_tex->mip_offset(lvl, sl);
+                        if (!a750::A750GraphicsEncoder::emit_a2d_clear_texture_zero(
+                                pm4_, clr_tex->mip_width(lvl), clr_tex->mip_height(lvl),
+                                mva, clr_tex->mip_pitch(lvl), clr_tex->snap_format, tm,
+                                clr_tex->srgb, /*ccu_is_dirty=*/false)) {
+                            all_emitted = false;
+                        }
+                    }
+                }
+                if (all_emitted) {
+                    cleared_ok = true;
+                    cs_ps_instrlen_rolled_ = 0u;
+                    cleared_any_uav = true;
+                    last_pass_was_gmem_ = false;
+                    ccu_needs_invalidate_ = true;
+                }
+            }
+        }
+        if (!cleared_ok && clr_tex->ubwc && !clr_tex->is_3d() &&
+            clr_tex->effective_mip_levels() == 1u && clr_tex->total_slices() == 1u) {
+            if (sds_active_) {
+                if (!pm4_.emit_set_draw_state(0u, 0u, 0ull, 0u)) return false;
+                sds_active_ = false;
+            }
+            init_tex_on_gpu_if_needed(clr_tex, 0u, 0u, false);
+            if (!clr_tex->bo || !clr_tex->bo->needs_initial_clear) {
+                cleared_ok = true;
+                cs_ps_instrlen_rolled_ = 0u;
+                cleared_any_uav = true;
+                last_pass_was_gmem_ = false;
+                ccu_needs_invalidate_ = true;
+            }
+        }
+        if (!cleared_ok && pq.cpu_zero_safe_at_bind && ut->bo && ut->bo->cpu_ptr &&
+            ut->bo->bytes > 0u &&
+            ut->bo->submitted_gpu_uses.load(std::memory_order_acquire) == 0u) {
+            wc_safe_memset_zero(ut->bo->cpu_ptr, static_cast<size_t>(ut->bo->bytes));
+            flush_bo_range(ut->bo, ut->bo->cpu_ptr, static_cast<size_t>(ut->bo->bytes));
+            cleared_any_uav = true;
+        }
+        ut->needs_initial_clear = false;
+        clr_tex->needs_initial_clear = false;
+        if (ut->bo) {
+            ut->bo->needs_initial_clear = false;
+            ut->bo->recycled_from_pool = false;
+        }
+    }
+    if (cleared_any_uav) {
+        if (!pm4_.emit_event_write7(a750::A7xxEvent::CacheInvalidate7) ||
+            !pm4_.emit_wait_for_idle()) {
+            device_->record_error(SnapErrorCode::Pm4Overflow, 0, "frag uav init clear inv PM4 overflow");
+            return false;
+        }
+    }
+    return true;
 }
 
 void SnapCommandBuffer::render_set_vertex_acceleration_structure(
@@ -13879,6 +15302,13 @@ void SnapCommandBuffer::seal_open_gfx_segment() noexcept {
         seg.y0 = open_gfx_seg_y0_;
         seg.x1 = open_gfx_seg_x1_;
         seg.y1 = open_gfx_seg_y1_;
+        seg.fb_bbox_valid = open_gfx_seg_fb_bbox_valid_;
+        seg.fb_bbox_unbounded = open_gfx_seg_fb_bbox_unbounded_;
+        seg.fb_x0 = open_gfx_seg_fb_x0_;
+        seg.fb_y0 = open_gfx_seg_fb_y0_;
+        seg.fb_x1 = open_gfx_seg_fb_x1_;
+        seg.fb_y1 = open_gfx_seg_fb_y1_;
+        seg.fb_fetch_cells = open_gfx_seg_fb_cells_;
         seg.written_rt_mask = open_gfx_seg_written_rt_mask_;
         seg.fb_fetch_mask = open_gfx_seg_fb_fetch_mask_;
         seg.gfx_dw_start = open_gfx_seg_start_;
@@ -13892,6 +15322,13 @@ void SnapCommandBuffer::seal_open_gfx_segment() noexcept {
         open_gfx_seg_y0_ = 0u;
         open_gfx_seg_x1_ = 0u;
         open_gfx_seg_y1_ = 0u;
+        open_gfx_seg_fb_bbox_valid_ = false;
+        open_gfx_seg_fb_bbox_unbounded_ = false;
+        open_gfx_seg_fb_x0_ = 0u;
+        open_gfx_seg_fb_y0_ = 0u;
+        open_gfx_seg_fb_x1_ = 0u;
+        open_gfx_seg_fb_y1_ = 0u;
+        open_gfx_seg_fb_cells_ = 0ull;
         open_gfx_seg_written_rt_mask_ = 0u;
         open_gfx_seg_fb_fetch_mask_ = 0u;
     }
@@ -13947,8 +15384,9 @@ void SnapCommandBuffer::render_dispatch_threads_per_tile(uint32_t width,
     tp.tg_mem_bytes = std::max(tg_bytes, idx_bytes);
     const uint32_t def_tw = (active_pass_.tile_width > 0u) ? active_pass_.tile_width : 32u;
     const uint32_t def_th = (active_pass_.tile_height > 0u) ? active_pass_.tile_height : 32u;
-    tp.threads_w = std::clamp<uint32_t>(width ? width : def_tw, 1u, 64u);
-    tp.threads_h = std::clamp<uint32_t>(height ? height : def_th, 1u, 64u);
+    tp.threads_w = std::clamp<uint32_t>(width ? width : def_tw, 1u, 1024u);
+    tp.threads_h = std::clamp<uint32_t>(height ? height : def_th, 1u,
+                                        std::max<uint32_t>(1u, 1024u / tp.threads_w));
     tp.has_region = has_region;
     tp.rx = rx;
     tp.ry = ry;
@@ -13981,6 +15419,20 @@ void SnapCommandBuffer::render_dispatch_threads_per_tile(uint32_t width,
                 pass_dirty_y0_ = std::min(pass_dirty_y0_, ty0);
                 pass_dirty_x1_ = std::max(pass_dirty_x1_, tx1);
                 pass_dirty_y1_ = std::max(pass_dirty_y1_, ty1);
+            }
+            const uint8_t tile_wb_mask =
+                static_cast<uint8_t>(cur_tpipe_->tile_shader.tile_color_write_mask & 0xffu);
+            if (tile_wb_mask != 0u) {
+                const uint64_t tile_cells = rect_to_grid8x8_mask(
+                    tx0, ty0, tx1, ty1, active_hw_pass_.width, active_hw_pass_.height);
+                if (tile_cells != 0ull) {
+                    pass_fb_dirty_rt_mask_ |= tile_wb_mask;
+                    for (uint32_t rt = 0u; rt < gmem::kMaxColorAttachments; ++rt) {
+                        if ((tile_wb_mask & (1u << rt)) != 0u) {
+                            pass_fb_dirty_grid_[rt] |= tile_cells;
+                        }
+                    }
+                }
             }
         }
     }
@@ -14058,7 +15510,8 @@ void SnapCommandBuffer::render_memory_barrier() {
         (flush_ds && !pm4_.emit_event_write7(a750::A7xxEvent::CcuFlushDepth)) ||
         !pm4_.emit_event_write7(a750::A7xxEvent::CacheClean) ||
         !pm4_.emit_wait_for_idle() ||
-        !pm4_.emit_event_write7(a750::A7xxEvent::CacheInvalidate7)) {
+        !pm4_.emit_event_write7(a750::A7xxEvent::CacheInvalidate7) ||
+        !pm4_.emit_wait_for_idle()) {
         if (device_) device_->record_error(SnapErrorCode::Pm4Overflow, 0, "render barrier PM4 overflow");
     }
     ccu_dirty_color_bos_.clear(); ccu_unpacked_bos_.clear();
@@ -14354,11 +15807,14 @@ bool SnapCommandBuffer::prestage_in_bin_tile_dispatch(const PassSegment& seg,
         ts.uav_count,
         (out->wb_rt_mask != 0u) ? gmem::kMaxColorAttachments : 0u);
     if (need_uavs > 0u) {
+        const uint64_t uav_sink_va =
+            (device_ && device_->safe_sink_gpu_va()) ? device_->safe_sink_gpu_va() : zva;
+        if (device_ && device_->safe_sink_bo()) track_bo(device_->safe_sink_bo());
         const uint32_t nu = std::min<uint32_t>(need_uavs, 16u);
         std::array<uint32_t, 16u * 16u> udescs{};
         for (uint32_t i = 0u; i < nu; ++i) {
             a750::Texture2DDesc td{};
-            td.gpu_va = zva;
+            td.gpu_va = uav_sink_va;
             td.width = 1u;
             td.height = 1u;
             td.pitch_bytes = 64u;
@@ -14475,7 +15931,10 @@ bool SnapCommandBuffer::prestage_in_bin_tile_dispatch(const PassSegment& seg,
             if (out->dyn_mip_uav_base_va == 0u) return false;
         }
     }
-    if (used_zero_guard || zva != 0u) track_bo(device_->safe_zero_bo());
+    if (used_zero_guard || zva != 0u) {
+        track_bo(device_->safe_zero_bo());
+        track_bo(device_->safe_sink_bo());
+    }
     out->valid = true;
     return true;
 }
@@ -14565,8 +16024,12 @@ bool SnapCommandBuffer::emit_in_bin_tile_dispatch(const PassSegment& seg,
     for (uint32_t i = 0u; i < prestaged->extra_ubo_count; ++i) {
         cd.extra_ubos[i] = prestaged->extra_ubos[i];
     }
+    const uint64_t sink_va = device_->safe_sink_gpu_va();
+    if (sink_va != 0u) {
+        cd.pvt_mem_gpu_va = sink_va;
+        track_bo(device_->safe_sink_bo());
+    }
     if (zva != 0u) {
-        cd.pvt_mem_gpu_va = zva;
         cd.border_color_gpu_va = zva;
     }
     cd.tex_descs_gpu_va = prestaged->tex_descs_va;
@@ -14715,8 +16178,14 @@ bool SnapCommandBuffer::emit_recorded_pass_sysmem() {
         }
     };
     const bool pass_had_sds = sds_active_;
+    if (!ensure_pm4_space(pass_pm4_.size_dwords() + 16384u)) {
+        device_->record_error(SnapErrorCode::Pm4Overflow, 0, "sysmem pass PM4 grow failed");
+        return false;
+    }
     a750::RenderPassTargetDesc sys_hw = active_hw_pass_;
+    sys_hw.uses_fb_fetch = pass_has_fb_fetch_ || (pass_fb_fetch_mask_ != 0u);
     uint32_t color_3d_clear_mask = 0u;
+    uint32_t color_a2d_clear_mask = 0u;
     bool remaining_a2d_clear =
         (sys_hw.depth.active && sys_hw.depth.load == gmem::LoadAction::Clear) ||
         (sys_hw.stencil.active && sys_hw.stencil.load == gmem::LoadAction::Clear);
@@ -14726,9 +16195,11 @@ bool SnapCommandBuffer::emit_recorded_pass_sysmem() {
             color_3d_clear_mask |= (1u << i);
             sys_hw.colors[i].load = gmem::LoadAction::DontCare;
         } else {
+            color_a2d_clear_mask |= (1u << i);
             remaining_a2d_clear = true;
         }
     }
+    (void)color_a2d_clear_mask;
     bool need_fresh_ccu = ccu_needs_invalidate_;
     if (!need_fresh_ccu) {
         auto att_needs_fresh_ccu = [&](const std::shared_ptr<SnapTexture>& t,
@@ -14740,10 +16211,11 @@ bool SnapCommandBuffer::emit_recorded_pass_sysmem() {
                 (h != 0u) && (is_ds ? (ccu_dirty_depth_bos_.count(h) != 0u)
                                     : (ccu_dirty_color_bos_.count(h) != 0u));
             if (t->bo->cpu_modified_since_gpu.load(std::memory_order_acquire) ||
-                t->bo->cpu_dirtied.load(std::memory_order_acquire)) {
+                t->bo->cpu_dirtied.load(std::memory_order_acquire) ||
+                t->bo->recycled_from_pool) {
                 return true;
             }
-            if (load == gmem::LoadAction::Load && !in_ccu) {
+            if ((load == gmem::LoadAction::Load || t->ubwc) && !in_ccu) {
                 return true;
             }
             return false;
@@ -15029,7 +16501,9 @@ bool SnapCommandBuffer::emit_sysmem_3d_clear_colors(Pm4Stream& dst,
     track_bo(clear_pipe->vs_bo);
     track_bo(clear_pipe->fs_bo);
     const uint64_t zva = device_->safe_zero_gpu_va();
+    const uint64_t sink_va = device_->safe_sink_gpu_va();
     if (zva != 0u) track_bo(device_->safe_zero_bo());
+    if (sink_va != 0u) track_bo(device_->safe_sink_bo());
 
     uint32_t active_rt_end = 0u;
     uint32_t first_clear_rt = gmem::kMaxColorAttachments;
@@ -15053,7 +16527,7 @@ bool SnapCommandBuffer::emit_sysmem_3d_clear_colors(Pm4Stream& dst,
     pd.stencil_test_enable = false;
     pd.cull_mode = a750::CullMode::None;
     pd.front_face = a750::FrontFace::Clockwise;
-    pd.pvt_mem_gpu_va = zva;
+    pd.pvt_mem_gpu_va = sink_va;
     for (uint32_t j = 0u; j < active_rt_end; ++j) {
         pd.color_formats[j] = hw_pass.colors[j].active ? hw_pass.colors[j].format
                                                        : gmem::PixelFormat::BGRA8Unorm;
@@ -15319,7 +16793,9 @@ bool SnapCommandBuffer::emit_sysmem_3d_copy_2d(uint64_t src_va,
     pd.depth_test_enable = false;
     pd.depth_write_enable = false;
     pd.stencil_test_enable = false;
-    pd.pvt_mem_gpu_va = device_->safe_zero_gpu_va();
+    pd.pvt_mem_gpu_va = device_->safe_sink_gpu_va();
+    if (pd.pvt_mem_gpu_va != 0u) track_bo(device_->safe_sink_bo());
+    if (!ensure_pm4_space(4096u)) return false;
 
     auto stage_lit_consts = [&](const compiler::CompiledShader& sh, bool is_vs) -> bool {
         if (sh.literal_consts.empty() && sh.const_dwords_needed == 0u) return true;
@@ -15444,7 +16920,8 @@ bool SnapCommandBuffer::emit_in_bin_gmem_load_3d(Pm4Stream& dst,
     pd.cull_mode = a750::CullMode::None;
     pd.front_face = a750::FrontFace::Clockwise;
     pd.clip_depth_clamp = false;
-    pd.pvt_mem_gpu_va = device_->safe_zero_gpu_va();
+    pd.pvt_mem_gpu_va = device_->safe_sink_gpu_va();
+    if (pd.pvt_mem_gpu_va != 0u) track_bo(device_->safe_sink_bo());
 
     if (!a750::A750GraphicsEncoder::emit_bind_pipeline(dst, pd)) return false;
     const a750::ViewportDesc vp =
@@ -15537,6 +17014,8 @@ bool SnapCommandBuffer::emit_recorded_pass_gmem() {
     uint64_t unres_fs_ubo0_va = 0ull;
     uint32_t unres_fs_ubo0_vec4s = 0u;
     std::array<uint64_t, gmem::kMaxColorAttachments> unres_tex_va{};
+    std::array<uint32_t, gmem::kMaxColorAttachments> unres_tex_w{};
+    std::array<uint32_t, gmem::kMaxColorAttachments> unres_tex_h{};
     if (unres_any || pass_has_tile_wb) {
         unres_pipe = device_->get_or_create_mipmap_pipeline();
         if (!unres_pipe || !unres_pipe->vs_bo || !unres_pipe->fs_bo) return false;
@@ -15587,10 +17066,17 @@ bool SnapCommandBuffer::emit_recorded_pass_gmem() {
             const auto& ca = active_hw_pass_.colors[i];
             const auto& pa = plan.colors[i];
             if (!ca.active || !pa.active || !pa.needs_gmem_load || ca.gpu_va == 0u) continue;
+            const auto& ctex = active_pass_.colors[i].texture;
+            const uint32_t clvl =
+                ctex ? std::min(active_pass_.colors[i].level, ctex->effective_mip_levels() - 1u) : 0u;
+            const uint32_t full_w = ctex ? ctex->mip_width(clvl) : active_hw_pass_.width;
+            const uint32_t full_h = ctex ? ctex->mip_height(clvl) : active_hw_pass_.height;
             a750::Texture2DDesc td{};
             td.gpu_va = ca.gpu_va;
-            td.width = active_hw_pass_.width;
-            td.height = active_hw_pass_.height;
+            // Always program the texture's full mip dimensions so UBWC flag_logw/flag_logh match
+            // td.width/td.height and normalized UV maps 1:1 to exact pixels even on partial-rect passes!
+            td.width = full_w;
+            td.height = full_h;
             td.depth = 1u;
             td.pitch_bytes = ca.pitch_bytes;
             td.mip_levels = 1u;
@@ -15607,13 +17093,15 @@ bool SnapCommandBuffer::emit_recorded_pass_gmem() {
             td.flag_gpu_va = ca.flag_gpu_va;
             td.flag_pitch_bytes = ca.flag_pitch_bytes;
             td.flag_array_pitch_bytes = ca.flag_array_pitch_bytes;
-            if (ca.ubwc && active_pass_.colors[i].texture) {
-                td.flag_logw = active_pass_.colors[i].texture->ubwc_layout.flag_logw;
-                td.flag_logh = active_pass_.colors[i].texture->ubwc_layout.flag_logh;
+            if (ca.ubwc && ctex) {
+                td.flag_logw = ctex->ubwc_layout.flag_logw;
+                td.flag_logh = ctex->ubwc_layout.flag_logh;
             }
             uint32_t tdesc[16]{};
             a750::encode_tex_descriptor_2d(td, tdesc);
             unres_tex_va[i] = stage_bytes(tdesc, sizeof(tdesc), 64u);
+            unres_tex_w[i] = full_w;
+            unres_tex_h[i] = full_h;
             if (unres_tex_va[i] == 0u) return false;
         }
     }
@@ -15674,7 +17162,8 @@ bool SnapCommandBuffer::emit_recorded_pass_gmem() {
         const uint32_t horiz_pitch = static_cast<uint32_t>(
             align_up(static_cast<uint64_t>((active_hw_pass_.width + 15u) & ~15u) * dst_cpp,
                      std::max<uint32_t>(64u, 16u * dst_cpp)));
-        const bool horiz_unpadded = (horiz_pitch > dst_pitch);
+        const bool horiz_unpadded =
+            (horiz_pitch > dst_pitch) || (device_ && device_->probe_no_bin_skip_or_bottom());
         const uint32_t eff_shadow_pitch = std::max(dst_pitch, horiz_pitch);
         const uint64_t eff_padded_h = horiz_unpadded ? padded_full_h : padded_strip_h;
         const uint64_t shadow_bytes =
@@ -15776,6 +17265,13 @@ bool SnapCommandBuffer::emit_recorded_pass_gmem() {
         uint32_t sy0 = pass_segs_[i].y0;
         uint32_t sx1 = pass_segs_[i].x1;
         uint32_t sy1 = pass_segs_[i].y1;
+        bool seg_fb_bbox_valid = pass_segs_[i].fb_bbox_valid;
+        bool seg_fb_bbox_unbounded = pass_segs_[i].fb_bbox_unbounded;
+        uint32_t fbx0 = pass_segs_[i].fb_x0;
+        uint32_t fby0 = pass_segs_[i].fb_y0;
+        uint32_t fbx1 = pass_segs_[i].fb_x1;
+        uint32_t fby1 = pass_segs_[i].fb_y1;
+        uint64_t fb_cells = pass_segs_[i].fb_fetch_cells;
         uint8_t written_rt = pass_segs_[i].written_rt_mask;
         uint8_t fb_fetch_rt = pass_segs_[i].fb_fetch_mask;
         size_t j = i + 1u;
@@ -15786,6 +17282,22 @@ bool SnapCommandBuffer::emit_recorded_pass_gmem() {
             seg_had_store = seg_had_store || pass_segs_[j].had_shader_store;
             written_rt |= pass_segs_[j].written_rt_mask;
             fb_fetch_rt |= pass_segs_[j].fb_fetch_mask;
+            seg_fb_bbox_unbounded = seg_fb_bbox_unbounded || pass_segs_[j].fb_bbox_unbounded;
+            fb_cells |= pass_segs_[j].fb_fetch_cells;
+            if (pass_segs_[j].fb_bbox_valid) {
+                if (!seg_fb_bbox_valid) {
+                    seg_fb_bbox_valid = true;
+                    fbx0 = pass_segs_[j].fb_x0;
+                    fby0 = pass_segs_[j].fb_y0;
+                    fbx1 = pass_segs_[j].fb_x1;
+                    fby1 = pass_segs_[j].fb_y1;
+                } else {
+                    fbx0 = std::min(fbx0, pass_segs_[j].fb_x0);
+                    fby0 = std::min(fby0, pass_segs_[j].fb_y0);
+                    fbx1 = std::max(fbx1, pass_segs_[j].fb_x1);
+                    fby1 = std::max(fby1, pass_segs_[j].fb_y1);
+                }
+            }
             if (pass_segs_[j].bbox_valid) {
                 if (!seg_bbox_valid) {
                     seg_bbox_valid = true;
@@ -15819,6 +17331,13 @@ bool SnapCommandBuffer::emit_recorded_pass_gmem() {
             st.y0 = sy0;
             st.x1 = sx1;
             st.y1 = sy1;
+            st.fb_bbox_valid = seg_fb_bbox_valid;
+            st.fb_bbox_unbounded = seg_fb_bbox_unbounded;
+            st.fb_x0 = fbx0;
+            st.fb_y0 = fby0;
+            st.fb_x1 = fbx1;
+            st.fb_y1 = fby1;
+            st.fb_fetch_cells = fb_cells;
             st.written_rt_mask = written_rt;
             st.fb_fetch_mask = fb_fetch_rt;
             st.orig_seg_idx = i;
@@ -15919,7 +17438,8 @@ bool SnapCommandBuffer::emit_recorded_pass_gmem() {
                 track_bo(vsc_p);
                 track_bo(vsc_s);
                 if (vsc_vis) track_bo(vsc_vis);
-                if (vsc.unk_strm_iova != 0ull) track_bo(device_->safe_zero_bo());
+                if (vsc.unk_strm_iova != 0ull) track_bo(device_->safe_sink_bo());
+                if (!ensure_pm4_space(4096u)) return false;
                 vsc.pipe_w = best_pw;
                 vsc.pipe_h = best_ph;
                 vsc.num_pipes = best_pipes;
@@ -16013,10 +17533,15 @@ bool SnapCommandBuffer::emit_recorded_pass_gmem() {
         if (!unres_pm4.emit_set_draw_state(0u, 0u, 0ull, 0u)) return false;
         for (uint32_t i = 0u; i < gmem::kMaxColorAttachments; ++i) {
             if (unres_tex_va[i] == 0u) continue;
+            const a750::ViewportDesc unres_vp{
+                0.0f, 0.0f,
+                static_cast<float>(unres_tex_w[i] ? unres_tex_w[i] : active_hw_pass_.width),
+                static_cast<float>(unres_tex_h[i] ? unres_tex_h[i] : active_hw_pass_.height),
+                0.0f, 1.0f};
             if (!emit_in_bin_gmem_load_3d(unres_pm4, i, active_rt_end, *unres_pipe, unres_tex_va[i],
                                           unres_samp_va, unres_vs_ubo0_va, unres_vs_ubo0_vec4s,
                                           unres_fs_ubo0_va, unres_fs_ubo0_vec4s, 0u, 0u,
-                                          active_hw_pass_.width, active_hw_pass_.height)) {
+                                          active_hw_pass_.width, active_hw_pass_.height, &unres_vp)) {
                 return false;
             }
         }
@@ -16045,6 +17570,18 @@ bool SnapCommandBuffer::emit_recorded_pass_gmem() {
     }
 
     const bool pass_had_sds = sds_active_;
+    {
+        const size_t total_bins =
+            static_cast<size_t>(std::max(1u, plan.num_bins_x)) *
+            static_cast<size_t>(std::max(1u, plan.num_bins_y));
+        const size_t est_gmem_dw =
+            (single_bin ? pass_pm4_.size_dwords() : 0u) +
+            total_bins * (staged_segs.size() * 64u + 2048u) + 16384u;
+        if (!ensure_pm4_space(est_gmem_dw)) {
+            device_->record_error(SnapErrorCode::Pm4Overflow, 0, "gmem pass PM4 grow failed");
+            return false;
+        }
+    }
     if (sds_active_) {
         if (!pm4_.emit_set_draw_state(0u, 0u, 0ull, 0u)) return false;
         sds_active_ = false;
@@ -16093,20 +17630,30 @@ bool SnapCommandBuffer::emit_recorded_pass_gmem() {
             pass_has_any_clear_or_msaa_res = true;
         }
     }
-    const bool pass_all_load_skip_ok = !single_bin && !pass_has_any_clear_or_msaa_res;
+    const bool probe_no_skip = device_ && device_->probe_no_bin_skip_or_bottom();
+    const bool probe_full_bar = device_ && device_->probe_full_barriers();
+    const bool pass_all_load_skip_ok =
+        !single_bin && !pass_has_any_clear_or_msaa_res && !probe_no_skip;
     // Enable hardware empty-bin skip for ALL VSC passes (zero-downgrade):
     // 1. Whole-bin skip on Load/DontCare bins that do not touch shadow_bounces (83% of 1200x2670 bins!).
     // 2. Draw-body-only skip on Clear passes and bottom shadow-bounce bins: fast BLIT Clear+Resolve still
     //    run, while VSC bind + IB2 replay + fb_fetch WFI/UCHE-wipe are skipped completely on empty bins!
     const bool can_hw_skip_entire_bin =
         use_vsc && vsc.vis_scratch_iova != 0ull && !single_bin && !boot_gmem_ckpt &&
-        !pass_has_any_clear_or_msaa_res && !pass_has_tile_shader_;
+        !pass_has_any_clear_or_msaa_res && !pass_has_tile_shader_ &&
+        !pass_had_shader_store_ && !probe_no_skip && !probe_full_bar;
     const bool can_hw_skip_draw_body =
         use_vsc && vsc.vis_scratch_iova != 0ull && !single_bin && !boot_gmem_ckpt &&
-        !pass_has_tile_shader_;
-    std::vector<uint32_t> skip_bin_buf;
+        !pass_has_tile_shader_ && !pass_had_shader_store_ &&
+        !probe_no_skip && !probe_full_bar;
+    // Keep CP_SKIP_IB2 disabled: hardware VIS_CULL=1 + CP_COND_REG_EXEC already skip empty bins
+    // and invisible draws without exposing Adreno 750 SQE to mid-IB2 early-exit VSD hangs.
+    constexpr bool can_skip_ib2 = false;
     if (can_hw_skip_entire_bin || can_hw_skip_draw_body) {
-        skip_bin_buf.resize(std::max<size_t>(2048u, 512u + staged_segs.size() * 24u));
+        const size_t want_skip_dw = std::max<size_t>(2048u, 512u + staged_segs.size() * 24u);
+        if (skip_bin_buf_.size() < want_skip_dw) {
+            skip_bin_buf_.resize(want_skip_dw);
+        }
     }
     const uint32_t vsc_pw = std::max(1u, vsc.pipe_w);
     const uint32_t vsc_ph = std::max(1u, vsc.pipe_h);
@@ -16127,6 +17674,10 @@ bool SnapCommandBuffer::emit_recorded_pass_gmem() {
             const uint32_t bin_idx = by * plan.num_bins_x + bx;
             const uint32_t bin_x0 = bx * plan.bin_w;
             const uint32_t bin_y0 = by * plan.bin_h;
+            const uint32_t bin_x1 = std::min(active_hw_pass_.width, bin_x0 + plan.bin_w);
+            const uint32_t bin_y1 = std::min(active_hw_pass_.height, bin_y0 + plan.bin_h);
+            const uint64_t bin_cells = rect_to_grid8x8_mask(
+                bin_x0, bin_y0, bin_x1, bin_y1, active_hw_pass_.width, active_hw_pass_.height);
             const bool bin_touches_dirty =
                 pass_dirty_valid_ &&
                 !(bin_x0 + plan.bin_w <= pass_dirty_x0_ || pass_dirty_x1_ <= bin_x0 ||
@@ -16161,8 +17712,8 @@ bool SnapCommandBuffer::emit_recorded_pass_gmem() {
             const bool skip_draw_body_hw =
                 !skip_this_bin_hw && can_hw_skip_draw_body && run_bin_work &&
                 vsc_pipe_idx < a750::kNumVscPipes && vsc_slot < 32u;
-            Pm4Stream skip_bin_pm4((skip_this_bin_hw || skip_draw_body_hw) ? skip_bin_buf.data() : nullptr,
-                                   (skip_this_bin_hw || skip_draw_body_hw) ? skip_bin_buf.size() : 0u);
+            Pm4Stream skip_bin_pm4((skip_this_bin_hw || skip_draw_body_hw) ? skip_bin_buf_.data() : nullptr,
+                                   (skip_this_bin_hw || skip_draw_body_hw) ? skip_bin_buf_.size() : 0u);
             Pm4Stream& bin_out = skip_this_bin_hw ? skip_bin_pm4 : pm4_;
             Pm4Stream& draw_out = skip_draw_body_hw ? skip_bin_pm4 : bin_out;
             if (!a750::A750GraphicsEncoder::emit_gmem_tile_pass_begin(
@@ -16173,6 +17724,8 @@ bool SnapCommandBuffer::emit_recorded_pass_gmem() {
             if (!skip_this_bin_hw) {
                 emitted_gmem_att_state = true;
             }
+            bool bin_gpu_idle_wfi = false;
+            uint8_t bin_uche_stale_rt_mask = 0u;
             if (unres_ib2_dwords > 0u) {
                 if (use_vsc) {
                     // Isolate non-VSC 3D unresolve draws from previous bin's PC_VIS_STREAM_CNTL:
@@ -16203,20 +17756,22 @@ bool SnapCommandBuffer::emit_recorded_pass_gmem() {
                 if (!bin_out.emit_reg(a750::regs::kSpUpdateCntl, 0x01fffeffu)) return false;
                 if (use_vsc) {
                     // Drain unresolve draws via WFI + WFM before restoring visibility override=0.
+                    // Marks bin_gpu_idle_wfi=true so emit_gmem_tile_bind_vsc immediately below
+                    // skips its duplicate WFI + WFM!
                     if (!bin_out.emit_wait_for_idle() ||
                         !bin_out.emit_wait_for_me() ||
                         !bin_out.emit_set_visibility_override(0u)) {
                         return false;
                     }
+                    bin_gpu_idle_wfi = true;
                 }
             } else if (pass_has_fb_fetch_ && (bin_touches_dirty || single_bin)) {
-                // Invalidate stale UCHE lines at kGmemBase from previous bins/passes after
-                // BLIT_EVENT_CLEAR so Draw 0 `fb_fetch` (`isaml`) always reads fresh GMEM pixels.
-                if (!draw_out.emit_wait_for_idle() ||
-                    !draw_out.emit_event_write7(a750::A7xxEvent::CacheInvalidate7) ||
-                    !draw_out.emit_wait_for_idle()) {
-                    return false;
-                }
+                // Defer UCHE invalidation after BLIT_EVENT_CLEAR until the FIRST overlapping
+                // segment in this bin that actually executes fb_fetch (`sseg.fb_fetch_mask != 0`).
+                // If an earlier non-fb_fetch segment dirties GMEM first, `need_bin_fb_flush` will
+                // already emit `CcuFlushColor + WFI + CacheInvalidate7 + WFI`, eliminating the
+                // redundant pre-Draw-0 WFI + UCHE wipe completely!
+                bin_uche_stale_rt_mask = pass_fb_fetch_mask_;
             }
             emit_gmem_ckpt(1u, 0x81000000u | (bin_idx & 0xffffffu), true);
 
@@ -16274,14 +17829,15 @@ bool SnapCommandBuffer::emit_recorded_pass_gmem() {
             if (run_bin_work) {
                 if (use_vsc) {
                     // Bind per-bin VSC stream offsets (WFI + WFM + CP_SET_BIN_DATA5_OFFSET).
-                    // Keep CP_SKIP_IB2 disabled so multi-segment stateful fb_fetch IB2s never
-                    // early-return mid-segment; hardware VIS_CULL=1 + VSC_CHANNEL_VISIBILITY
-                    // empty-bin skip already cull 100% of invisible draws/primitives/bins!
+                    // Enable CP_SKIP_IB2 strictly on single-segment non-fb_fetch SDS VSC passes
+                    // (can_skip_ib2) so CP exits the IB2 immediately after the bin's last visible
+                    // draw without ever skipping state required by a later segment!
                     emit_gmem_ckpt(2u, 0x82000000u | (bin_idx & 0xffffffu), false);
                     if (!a750::A750GraphicsEncoder::emit_gmem_tile_bind_vsc(
-                            draw_out, plan, bx, by, vsc)) {
+                            draw_out, plan, bx, by, vsc, /*skip_leading_wfi=*/bin_gpu_idle_wfi)) {
                         return false;
                     }
+                    bin_gpu_idle_wfi = true;
                     if (bin_ubo15_sds_va != 0ull && bin_ubo15_sds_dw > 0u) {
                         if (!draw_out.emit_set_draw_state(7u, 0x6u /* GMEM|SYSMEM */,
                                                           bin_ubo15_sds_va, bin_ubo15_sds_dw,
@@ -16289,8 +17845,19 @@ bool SnapCommandBuffer::emit_recorded_pass_gmem() {
                             return false;
                         }
                     }
+                    if (can_skip_ib2) {
+                        if (!draw_out.emit_skip_ib2_enable_global(1u) ||
+                            !draw_out.emit_skip_ib2_enable_local(1u)) {
+                            return false;
+                        }
+                    }
                     emit_gmem_ckpt(2u, 0x83000000u | (bin_idx & 0xffffffu), false);
                     vsc_armed = true;
+                }
+                // Reset GRAS_SC_CNTL SINGLE_PRIM_MODE=0 at the start of every bin's draw replay so
+                // a trailing fb_fetch/ROG draw in Bin N never leaks into Bin N+1's first draw!
+                if (!draw_out.emit_reg(a750::regs::kGrasScCntl, 2u /* CCUSINGLECACHELINESIZE=2 */)) {
+                    return false;
                 }
                 // State-safe per-bin culling: MetalRenderStateTracker is stateful across earlier
                 // GFX segments, so we never skip a segment that precedes an overlapping segment in
@@ -16298,7 +17865,7 @@ bool SnapCommandBuffer::emit_recorded_pass_gmem() {
                 // segment (or ALL segments if none overlap this bin!) have zero observable effect
                 // when !pass_had_shader_store_ && !use_vsc && !single_bin.
                 size_t seg_end = staged_segs.size();
-                if (!single_bin && !use_vsc && !pass_had_shader_store_) {
+                if (!single_bin && !use_vsc && !pass_had_shader_store_ && !probe_no_skip) {
                     size_t last_active_plus1 = 0u;
                     for (size_t si = 0u; si < staged_segs.size(); ++si) {
                         const auto& sseg = staged_segs[si];
@@ -16334,6 +17901,8 @@ bool SnapCommandBuffer::emit_recorded_pass_gmem() {
                                 !bin_out.emit_wait_for_idle()) {
                                 return false;
                             }
+                            bin_uche_stale_rt_mask = 0u;
+                            bin_gpu_idle_wfi = true;
                         } else {
                             // GFX-to-GFX barrier inside on-chip GMEM bin: emit into `draw_out`
                             // (so `skip_draw_body_hw` keeps strict ordering with buffered draws!),
@@ -16350,6 +17919,8 @@ bool SnapCommandBuffer::emit_recorded_pass_gmem() {
                             bin_had_gfx_draw = false;
                             bin_had_shader_store = false;
                             bin_dirty_rt_mask = 0u;
+                            bin_uche_stale_rt_mask = 0u;
+                            bin_gpu_idle_wfi = true;
                         }
                         continue;
                     }
@@ -16425,8 +17996,12 @@ bool SnapCommandBuffer::emit_recorded_pass_gmem() {
                                     pcd.sampler_count = 1u;
                                     pcd.uav_descs_gpu_va = pt->wb_scratch_uav_va[rt];
                                     pcd.uav_count = 1u;
+                                    const uint64_t sink_pc = device_->safe_sink_gpu_va();
+                                    if (sink_pc != 0u) {
+                                        pcd.pvt_mem_gpu_va = sink_pc;
+                                        track_bo(device_->safe_sink_bo());
+                                    }
                                     if (zva_pc != 0u) {
-                                        pcd.pvt_mem_gpu_va = zva_pc;
                                         pcd.border_color_gpu_va = zva_pc;
                                     }
                                     const uint32_t req_il = std::max<uint32_t>(pcd.shader_instrlen, 1u);
@@ -16454,6 +18029,14 @@ bool SnapCommandBuffer::emit_recorded_pass_gmem() {
                             }
                             if (!bin_out.emit_set_draw_state(0u, 0u, 0ull, 0u)) {
                                 return false;
+                            }
+                            if (use_vsc) {
+                                // Isolate non-VSC fullscreen writeback draw from bin VSC stream state.
+                                if (!bin_out.emit_wait_for_idle() ||
+                                    !bin_out.emit_wait_for_me() ||
+                                    !bin_out.emit_set_visibility_override(1u)) {
+                                    return false;
+                                }
                             }
                             uint32_t sc_x0 = bin_x0;
                             uint32_t sc_y0 = bin_y0;
@@ -16485,6 +18068,16 @@ bool SnapCommandBuffer::emit_recorded_pass_gmem() {
                                     }
                                 }
                             }
+                            if (!bin_out.emit_reg(a750::regs::kSpUpdateCntl, 0x01fffeffu)) {
+                                return false;
+                            }
+                            if (use_vsc) {
+                                if (!bin_out.emit_wait_for_idle() ||
+                                    !bin_out.emit_wait_for_me() ||
+                                    !bin_out.emit_set_visibility_override(0u)) {
+                                    return false;
+                                }
+                            }
                             if (bin_ubo15_va != 0ull) {
                                 if (!a750::A750GraphicsEncoder::emit_bind_ubo_direct(
                                         bin_out, compiler::ShaderStage::Fragment, 15u, bin_ubo15_va, 4u)) {
@@ -16496,6 +18089,7 @@ bool SnapCommandBuffer::emit_recorded_pass_gmem() {
                             bin_had_gfx_draw = true;
                             bin_dirty_rt_mask |= pt->wb_rt_mask;
                         }
+                        bin_gpu_idle_wfi = false;
                         continue;
                     }
                     if (in_compute_mode) {
@@ -16510,14 +18104,28 @@ bool SnapCommandBuffer::emit_recorded_pass_gmem() {
                         }
                         in_compute_mode = false;
                         bin_cs_instrlen_rolled = 0u;
+                        bin_gpu_idle_wfi = true;
                     }
                     const bool sseg_overlaps_bin =
                         !sseg.bbox_valid ||
                         !(bin_x0 + plan.bin_w <= sseg.x0 || sseg.x1 <= bin_x0 ||
                           bin_y0 + plan.bin_h <= sseg.y0 || sseg.y1 <= bin_y0);
+                    const bool sseg_fb_overlaps_bin =
+                        sseg.fb_bbox_unbounded || !sseg.fb_bbox_valid ||
+                        (!(bin_x1 <= sseg.fb_x0 || sseg.fb_x1 <= bin_x0 ||
+                           bin_y1 <= sseg.fb_y0 || sseg.fb_y1 <= bin_y0) &&
+                         (sseg.fb_fetch_cells == 0ull || (sseg.fb_fetch_cells & bin_cells) != 0ull));
+                    // Per-bin `bin_dirty_rt_mask` tracks exact CCU dirty state in this bin (cleared
+                    // on bin flush/tile-writeback), so any fb_fetch segment overlapping this bin
+                    // with dirty target RTs must flush CCU->GMEM even if an earlier regional tile
+                    // shader or 8x8 grid row straddling cleared `sseg.needs_fb_barrier`.
                     const bool need_bin_fb_flush =
-                        sseg.needs_fb_barrier && bin_had_gfx_draw && sseg_overlaps_bin &&
-                        ((sseg.fb_fetch_mask & bin_dirty_rt_mask) != 0u);
+                        (bin_had_gfx_draw && sseg_fb_overlaps_bin &&
+                         ((sseg.fb_fetch_mask & bin_dirty_rt_mask) != 0u)) ||
+                        (probe_full_bar && sseg.fb_fetch_mask != 0u);
+                    const bool need_bin_init_uche_inv =
+                        !need_bin_fb_flush && sseg_fb_overlaps_bin &&
+                        ((sseg.fb_fetch_mask & bin_uche_stale_rt_mask) != 0u);
                     if (need_bin_fb_flush) {
                         // On-chip GMEM CCU -> UCHE coherency before an fb_fetch (`isaml`) draw
                         // (zero DDR traffic, preserves ST6_UBO #15 and all CP_LOAD_STATE6 state!).
@@ -16532,7 +18140,19 @@ bool SnapCommandBuffer::emit_recorded_pass_gmem() {
                             return false;
                         }
                         bin_dirty_rt_mask = 0u;
+                        bin_uche_stale_rt_mask = 0u;
                         bin_had_shader_store = false;
+                        bin_gpu_idle_wfi = true;
+                    } else if (need_bin_init_uche_inv) {
+                        // First fb_fetch draw in this bin reading cleared GMEM: invalidate stale
+                        // UCHE lines at kGmemBase (skip leading WFI if VSC bind just ran WFI+WFM).
+                        if ((!bin_gpu_idle_wfi && !draw_out.emit_wait_for_idle()) ||
+                            !draw_out.emit_event_write7(a750::A7xxEvent::CacheInvalidate7) ||
+                            !draw_out.emit_wait_for_idle()) {
+                            return false;
+                        }
+                        bin_uche_stale_rt_mask = 0u;
+                        bin_gpu_idle_wfi = true;
                     }
                     if (sseg.ib2_dwords > 0u) {
                         if (single_bin && !use_vsc) {
@@ -16547,6 +18167,7 @@ bool SnapCommandBuffer::emit_recorded_pass_gmem() {
                         } else {
                             if (!draw_out.emit_indirect_buffer(sseg.ib2_va, sseg.ib2_dwords)) return false;
                         }
+                        bin_gpu_idle_wfi = false;
                         if (sseg_overlaps_bin) {
                             bin_had_gfx_draw = true;
                             bin_dirty_rt_mask |= sseg.written_rt_mask;
@@ -16812,6 +18433,9 @@ bool SnapCommandBuffer::end_render_pass() {
             const uint32_t dp = sh.real_depth_plane;
             const bool is_bgra64 =
                 (real_tex->desc.pixel_format == 552u || real_tex->desc.pixel_format == 553u);
+            const bool is_bgr32_a8 =
+                (real_tex->desc.pixel_format == 550u || real_tex->desc.pixel_format == 551u) &&
+                real_tex->alpha_plane_offset != 0u && real_tex->alpha_plane_pitch != 0u;
             const bool ext_srgb =
                 (real_tex->desc.pixel_format == 551u || real_tex->desc.pixel_format == 553u ||
                  real_tex->desc.pixel_format == 555u);
@@ -16826,8 +18450,12 @@ bool SnapCommandBuffer::end_render_pass() {
             op.src_pitch = shadow_tex->mip_pitch(0u);
             op.dst_pitch = real_tex->mip_pitch(lvl);
             op.cpp = std::max(1u, gmem::pixel_format_cpp(real_tex->snap_format));
+            op.alpha_plane_offset = is_bgr32_a8 ? real_tex->alpha_plane_offset : 0u;
+            op.alpha_plane_pitch = is_bgr32_a8 ? real_tex->alpha_plane_pitch : 0u;
             op.mode = sh.xr10_conv
-                          ? (is_bgra64 ? InlineCopyMode::Xr10Bgra64Pack : InlineCopyMode::Xr10Bgr32Pack)
+                          ? (is_bgra64 ? InlineCopyMode::Xr10Bgra64Pack
+                                       : (is_bgr32_a8 ? InlineCopyMode::Xr10Bgr32A8Pack
+                                                      : InlineCopyMode::Xr10Bgr32Pack))
                           : InlineCopyMode::RawCopy;
             op.ext_srgb = ext_srgb;
             copybacks.push_back(std::move(op));
@@ -16845,6 +18473,7 @@ bool SnapCommandBuffer::end_render_pass() {
         pass_split_pending_rebegin_ = false;
         pass_buffered_ = false;
         pass_pre_compute_copies_.clear();
+        pass_pending_uav_clears_.clear();
         pass_had_a2d_clear_ = false;
         pass_total_draws_ = 0u;
         stage_cursor_ = 0u;
@@ -16855,6 +18484,7 @@ bool SnapCommandBuffer::end_render_pass() {
     }
     if (pass_buffered_) {
         if (cur_vis_active_ && cur_vis_scratch_iova_ != 0ull) {
+            (void)ensure_pass_pm4_space(64u);
             (void)a750::A750GraphicsEncoder::emit_visibility_query_end(
                 pass_pm4_, cur_vis_scratch_iova_);
             cur_vis_active_ = false;
@@ -16864,6 +18494,7 @@ bool SnapCommandBuffer::end_render_pass() {
         if (pass_pm4_.overflowed()) {
             pass_pre_compute_copies_.clear();
             pass_pre_mesh_dispatches_.clear();
+            pass_pending_uav_clears_.clear();
             pass_vis_queries_.clear();
             (void)enqueue_unaligned_shadow_copybacks(false);
             device_->record_error(SnapErrorCode::Pm4Overflow, 0, "buffered render pass PM4 overflow");
@@ -16897,6 +18528,7 @@ bool SnapCommandBuffer::end_render_pass() {
             pass_pre_compute_copies_.clear();
             if (!emit_inline_compute_copy_batch(pre_ops)) {
                 pass_pre_mesh_dispatches_.clear();
+                pass_pending_uav_clears_.clear();
                 pass_vis_queries_.clear();
                 (void)enqueue_unaligned_shadow_copybacks(false);
                 device_->record_error(SnapErrorCode::RenderPassFail, 0,
@@ -16908,6 +18540,17 @@ bool SnapCommandBuffer::end_render_pass() {
         // the render pass executes indirect draws from the generated geometry!
         if (!pass_pre_mesh_dispatches_.empty()) {
             emit_pending_mesh_prepass_dispatches();
+        }
+        // GPU-clear any recycled Fragment UAV textures (`inplace_copy_lph`, etc.) ONCE strictly
+        // BEFORE emit_begin_render_pass_gmem() / emit_begin_render_pass_sysmem() (outside GMEM bin loop)!
+        if (!pass_pending_uav_clears_.empty()) {
+            if (!emit_pending_uav_clears()) {
+                pass_vis_queries_.clear();
+                (void)enqueue_unaligned_shadow_copybacks(false);
+                device_->record_error(SnapErrorCode::RenderPassFail, 0,
+                                      "pre-pass fragment UAV initial clear failed");
+                return false;
+            }
         }
 
         // P0-1 Optimization: Prune dead Memoryless attachments that are never read (no fb_fetch,
@@ -17085,6 +18728,19 @@ bool SnapCommandBuffer::end_render_pass() {
                 live_target_bytes += static_cast<uint64_t>(ca.pitch_bytes) * active_hw_pass_.height;
                 if (!ca.ubwc && ca.tile_mode == a750::TileMode::Linear) {
                     hint.any_uncompressed_linear = true;
+                    const bool msaa_res =
+                        ((ca.store == gmem::StoreAction::MultisampleResolve ||
+                          ca.store == gmem::StoreAction::StoreAndMultisampleResolve) &&
+                         ca.resolve_gpu_va != 0u);
+                    const uint32_t dst_pitch = msaa_res ? ca.resolve_pitch_bytes : ca.pitch_bytes;
+                    const uint32_t dst_cpp = std::max(1u, gmem::pixel_format_cpp(ca.format));
+                    const uint32_t horiz_pitch = static_cast<uint32_t>(align_up(
+                        static_cast<uint64_t>((active_hw_pass_.width + 15u) & ~15u) * dst_cpp,
+                        std::max<uint32_t>(64u, 16u * dst_cpp)));
+                    if ((horiz_pitch > dst_pitch || ((active_hw_pass_.width & 15u) != 0u)) &&
+                        ca.store != gmem::StoreAction::DontCare) {
+                        hint.any_horiz_unpadded_linear = true;
+                    }
                 }
             }
             if (ca.load == gmem::LoadAction::Clear) hint.any_clear = true;
@@ -17134,6 +18790,28 @@ bool SnapCommandBuffer::end_render_pass() {
             hint.gmem_mode_override = device_->env_gmem_mode();
         }
         bool use_gmem = gmem::GmemPlanner::should_use_gmem(active_gmem_plan_, hint);
+        // Adreno A750 UBWC 4.0 flag-coherency & speed optimization:
+        // Small/medium UBWC render passes (<= 4 bins, e.g. 512x512 RGBA16F Compass, 770x770
+        // Compass dial, 488x130 / 986x162 Liquid Glass tags — all 1 single bin!) with Clear or
+        // recycled UBWC attachments MUST prefer fast GMEM hardware BLIT_EVENT_CLEAR + BLIT_EVENT_STORE
+        // over Sysmem 3D clear! GMEM BLIT_EVENT_STORE unconditionally overwrites every 16x4 UBWC
+        // data + flag block without ever reading stale recycled DRAM flag bytes, AND eliminates the
+        // Sysmem 3D clear draw shader completely (faster + zero UBWC corruption!).
+        if (!use_gmem && active_gmem_plan_.valid && active_gmem_plan_.uses_gmem &&
+            !hint.force_sysmem_override && hint.gmem_mode_override != 1 &&
+            !hint.has_frag_uav_store &&
+            (active_gmem_plan_.num_bins_x * active_gmem_plan_.num_bins_y) <= 4u) {
+            for (uint32_t i = 0u; i < gmem::kMaxColorAttachments; ++i) {
+                const auto& ca = active_hw_pass_.colors[i];
+                const auto& pa = active_gmem_plan_.colors[i];
+                if (ca.active && pa.active && ca.ubwc &&
+                    (ca.load == gmem::LoadAction::Clear ||
+                     (pass_ubwc_recycled_mask_ & (1u << i)) != 0u)) {
+                    use_gmem = true;
+                    break;
+                }
+            }
+        }
         if (use_gmem) {
             auto is_int_fmt = [](gmem::PixelFormat f) noexcept -> bool {
                 switch (f) {
@@ -17163,6 +18841,12 @@ bool SnapCommandBuffer::end_render_pass() {
             const bool strictly_requires_gmem =
                 hint.has_memoryless || hint.has_tile_shader || hint.has_explicit_imageblock ||
                 hint.has_msaa;
+            // Guard A750's 20-bit CP_INDIRECT_BUFFER dword count limit (1,048,575 dwords) for
+            // huge multi-bin passes: fall back cleanly to inline Sysmem instead of truncating IB2.
+            if (!strictly_requires_gmem && pass_pm4_.size_dwords() > 524288u &&
+                (active_gmem_plan_.num_bins_x * active_gmem_plan_.num_bins_y) > 1u) {
+                use_gmem = false;
+            }
             // Non-memoryless Depth/Stencil LoadAction::Load or integer/MSAA Color LoadAction::Load
             // is natively zero-copy in Sysmem Direct Render (no GMEM unresolve shader needed).
             bool has_unsupported_gmem_load =
@@ -17224,11 +18908,14 @@ bool SnapCommandBuffer::end_render_pass() {
                     if (is_unpadded_linear_gmem_target(dst_tex, dst_lvl, dst_sl, dst_tile,
                                                        active_hw_pass_.width, active_hw_pass_.height,
                                                        dst_pitch, dst_cpp)) {
-                        const uint64_t horiz_need =
-                            static_cast<uint64_t>((active_hw_pass_.width + 15u) & ~15u) * dst_cpp;
+                        const uint32_t horiz_pitch = static_cast<uint32_t>(align_up(
+                            static_cast<uint64_t>((active_hw_pass_.width + 15u) & ~15u) * dst_cpp,
+                            std::max<uint32_t>(64u, 16u * dst_cpp)));
+                        const bool horiz_unpadded =
+                            (horiz_pitch > dst_pitch) || ((active_hw_pass_.width & 15u) != 0u);
                         if (keep_gmem_large_linear_strip &&
-                            (horiz_need <= dst_pitch || hint.draw_count >= 24u)) {
-                            continue; // Bottom-strip / high-draw horiz-unpadded shadow bounce!
+                            (!horiz_unpadded || hint.draw_count > 32u)) {
+                            continue; // Bottom-strip (16px-aligned width, e.g. 1200x2670) or >32-draw horiz-unpadded!
                         }
                         use_gmem = false;
                         break;
@@ -17244,6 +18931,22 @@ bool SnapCommandBuffer::end_render_pass() {
                                    static_cast<uint64_t>(pass_ts_idx) * 16ull;
             (void)a750::A750Context::emit_gpu_timestamp_sample_nowait(pm4_, ts_va);
         }
+        // If a pass with recycled UBWC color attachments MUST execute in Sysmem (e.g. fragment UAV
+        // stores, >4 bins, or FORCE_SYSMEM=1), initialize their UBWC flag + data buffers cleanly
+        // via 1-pass hardware GMEM BLIT_EVENT_CLEAR + BLIT_EVENT_STORE BEFORE Sysmem CCU touches
+        // them, so recycled DRAM garbage bytes are NEVER interpreted as live UBWC metadata flags!
+        if (!use_gmem && pass_ubwc_recycled_mask_ != 0u) {
+            for (uint32_t i = 0u; i < gmem::kMaxColorAttachments; ++i) {
+                if ((pass_ubwc_recycled_mask_ & (1u << i)) == 0u) continue;
+                const auto& ca = active_hw_pass_.colors[i];
+                const auto& ct = active_pass_.colors[i].texture;
+                if (ca.active && ca.ubwc && ct && ct->ubwc) {
+                    (void)emit_gmem_clear_ubwc_texture_zero(
+                        ct, active_pass_.colors[i].level, active_pass_.colors[i].slice);
+                }
+            }
+        }
+        pass_ubwc_recycled_mask_ = 0u;
         const size_t ib_start_dw = pm4_.size_dwords();
         const bool ok = use_gmem ? emit_recorded_pass_gmem() : emit_recorded_pass_sysmem();
         const size_t ib_end_dw = pm4_.size_dwords();
@@ -17305,6 +19008,97 @@ bool SnapCommandBuffer::end_render_pass() {
                                                 static_cast<uint16_t>(pb.width),
                                                 static_cast<uint16_t>(pb.height));
                 }
+                const auto xr = device_->xray_role();
+                const auto& dst0 = active_pass_.colors[0].texture;
+                if ((xr == SnapDevice::XrayRole::VoiceMemos ||
+                     xr == SnapDevice::XrayRole::Backboard ||
+                     xr == SnapDevice::XrayRole::WebKit) &&
+                    dst0 && dst0->desc.width >= 128u && dst0->desc.height >= 64u &&
+                    xray_passes_.size() < 24u) {
+                    XrayPassSummary xs{};
+                    xs.pass_idx = static_cast<uint8_t>(pb.pass_idx);
+                    xs.path_ch = path_ch;
+                    xs.load = static_cast<uint8_t>(active_pass_.colors[0].load);
+                    xs.store = static_cast<uint8_t>(active_pass_.colors[0].store);
+                    xs.fb_mask = pass_fb_fetch_mask_;
+                    xs.dst_ubwc = dst0->ubwc ? 1u : 0u;
+                    xs.dst_recycled = (dst0->bo && dst0->bo->recycled_from_pool) ? 1u : 0u;
+                    xs.w = static_cast<uint16_t>(pb.width);
+                    xs.h = static_cast<uint16_t>(pb.height);
+                    xs.f0 = pb.f0;
+                    xs.draws = static_cast<uint16_t>(std::min<uint32_t>(pb.draws, 65535u));
+                    xs.dst_is = dst0->iosurface_id;
+                    xs.dst_seed = (dst0->bo && dst0->bo->host_pin && dst0->bo->host_pin_is_iosurface_ref)
+                                      ? SnapDevice::query_iosurface_seed(dst0->bo->host_pin.get())
+                                      : 0u;
+                    xs.dst_bo_h = dst0->bo ? dst0->bo->handle : 0u;
+                    xs.dst_bo_va_lo = static_cast<uint32_t>(dst0->gpu_address() & 0xffffffffull);
+                    xs.dst_p1_off = static_cast<uint32_t>(dst0->alpha_plane_offset);
+                    xs.dst_4cc = dst0->iosurface_4cc;
+                    const size_t slen = std::min<size_t>(15u, std::strlen(fsn));
+                    std::memcpy(xs.shader, fsn, slen);
+                    xs.shader[slen] = '\0';
+                    xs.dst0 = dst0;
+                    for (uint32_t ti = 0u; ti < 8u && xs.in_count < 3u; ++ti) {
+                        const auto& st = fs_tex_[ti];
+                        if (!st || !st->bo) continue;
+                        if (st->desc.width < 128u || st->desc.height < 64u) continue;
+                        if (xr == SnapDevice::XrayRole::Backboard && !st->is_iosurface) continue;
+                        if (st->desc.width == 1200u && st->desc.height == 2670u &&
+                            st == dst0) continue;
+                        auto& slot_in = xs.ins[xs.in_count++];
+                        slot_in.tex = st;
+                        slot_in.slot = static_cast<uint8_t>(ti);
+                        slot_in.enc_seed =
+                            (st->bo->host_pin && st->bo->host_pin_is_iosurface_ref)
+                                ? SnapDevice::query_iosurface_seed(st->bo->host_pin.get())
+                                : 0u;
+                    }
+                    xray_passes_.push_back(std::move(xs));
+                }
+                if (xr == SnapDevice::XrayRole::Compass &&
+                    device_->xray_crp_cnt_.fetch_add(1u, std::memory_order_relaxed) < 48u) {
+                    const uint32_t dst_id = dst0 ? dst0->xray_id : 0u;
+                    const uint32_t dst_is = dst0 ? dst0->iosurface_id : 0u;
+                    const uint32_t dst_u = (dst0 && dst0->ubwc) ? 1u : 0u;
+                    device_->xray_log("CRP p=%u %c(%ux%u) d=%u(%ux%u,f%u,u%u,is%u) ld=%u st=%u rc=%x dr=%u %.10s",
+                                      static_cast<unsigned>(pb.pass_idx), path_ch,
+                                      static_cast<unsigned>(pb.bins_x), static_cast<unsigned>(pb.bins_y),
+                                      dst_id, pb.width, pb.height, static_cast<unsigned>(pb.f0),
+                                      dst_u, dst_is,
+                                      static_cast<unsigned>(active_pass_.colors[0].load),
+                                      static_cast<unsigned>(active_pass_.colors[0].store),
+                                      static_cast<unsigned>(pass_ubwc_recycled_mask_),
+                                      pb.draws, fsn);
+                    if (dst0 && dst0->desc.width >= 180u && dst0->desc.height >= 180u &&
+                        xray_color_targets_.size() < 4u) {
+                        xray_color_targets_.push_back(dst0);
+                    }
+                    uint32_t logged_s = 0u;
+                    for (uint32_t ti = 0u; ti < 8u && logged_s < 3u; ++ti) {
+                        const auto& st = fs_tex_[ti];
+                        if (!st || (st->desc.width < 64u && st->desc.height < 64u)) continue;
+                        device_->xray_log("CSMP p=%u t%u=%u(%ux%u,f%u,u%u,p%u,is%u,sw%x)",
+                                          static_cast<unsigned>(pb.pass_idx), ti, st->xray_id,
+                                          st->desc.width, st->desc.height, st->desc.pixel_format,
+                                          st->ubwc ? 1u : 0u, st->bytes_per_row,
+                                          st->iosurface_id,
+                                          st->desc.swizzle_packed);
+                        ++logged_s;
+                    }
+                } else if (xr == SnapDevice::XrayRole::VoiceMemos &&
+                           device_->xray_crp_cnt_.fetch_add(1u, std::memory_order_relaxed) < 48u) {
+                    const uint32_t dst_is = dst0 ? dst0->iosurface_id : 0u;
+                    const uint32_t dst_u = (dst0 && dst0->ubwc) ? 1u : 0u;
+                    device_->xray_log("VM-R m=%u %c(%ux%u) %ux%u f%u u%u is%u fb=%x ld=%u dr=%u %.10s",
+                                      device_->live_probe_mode(), path_ch,
+                                      static_cast<unsigned>(pb.bins_x), static_cast<unsigned>(pb.bins_y),
+                                      pb.width, pb.height, static_cast<unsigned>(pb.f0), dst_u,
+                                      dst_is, static_cast<unsigned>(pass_fb_fetch_mask_),
+                                      static_cast<unsigned>(active_pass_.colors[0].load), pb.draws, fsn);
+                } else if (xr == SnapDevice::XrayRole::Backboard) {
+                    // Per-frame LG-R / BBUSE logging silenced for zero-interference Volume-Down capture.
+                }
             }
         }
         pass_segs_.clear();
@@ -17358,6 +19152,7 @@ void SnapCommandBuffer::emit_gpu_fence_barrier_pm4(Pm4Stream& dst) noexcept {
 
 bool SnapCommandBuffer::begin_compute_pass() {
     if (!device_ || in_render_ || in_compute_ || in_blit_ || in_accel_struct_) return false;
+    (void)device_->poll_live_probe_mode();
     if (cb_encode_start_ns_ == 0ull && device_->service_port() != 0u) {
         cb_encode_start_ns_ = monotonic_media_ns();
     }
@@ -17530,7 +19325,8 @@ void SnapCommandBuffer::emit_compute_dispatch_core(const compiler::CompiledShade
     // (or uses bindless resources). Eliminates 30-40 redundant full-chip WFIs + UCHE L2 wipes/frame
     // on disjoint backdrop_capture_compute_tile_lph batches!
     if (in_compute_ && cs_has_pending_writes_) {
-        bool cs_hazard = (cs.uses_bindless_tex || cs.uses_argbuf_bindless_uav ||
+        bool cs_hazard = (device_->probe_full_barriers() ||
+                          cs.uses_bindless_tex || cs.uses_argbuf_bindless_uav ||
                           cs.uses_bindless_ubo || indirect_iova != 0ull);
         if (!cs_hazard) {
             for (const auto& b : cs.buffer_bindings) {
@@ -17673,7 +19469,7 @@ void SnapCommandBuffer::emit_compute_dispatch_core(const compiler::CompiledShade
                 ut->bo->active_gpu_writes.load(std::memory_order_acquire) == 0u &&
                 ut->bo->submitted_gpu_uses.load(std::memory_order_acquire) == 0u &&
                 !gpu_write_bo_handles_.count(ut->bo->handle)) {
-                std::memset(ut->bo->cpu_ptr, 0, static_cast<size_t>(ut->bo->bytes));
+                wc_safe_memset_zero(ut->bo->cpu_ptr, static_cast<size_t>(ut->bo->bytes));
                 flush_bo_range(ut->bo, ut->bo->cpu_ptr, static_cast<size_t>(ut->bo->bytes));
                 cleared_any_uav = true;
             }
@@ -17906,10 +19702,18 @@ void SnapCommandBuffer::emit_compute_dispatch_core(const compiler::CompiledShade
                               "cs barrier occupancy exceeded: " + cs.name);
         return;
     }
+    const uint64_t sink_va = device_->safe_sink_gpu_va();
+    if (sink_va != 0u) {
+        cd.pvt_mem_gpu_va = sink_va;
+        used_zero_guard = true;
+    }
     if (zva != 0u) {
-        cd.pvt_mem_gpu_va = zva;
         cd.border_color_gpu_va = zva;
         used_zero_guard = true;
+    }
+    if (!ensure_pm4_space(4096u)) {
+        device_->record_error(SnapErrorCode::Pm4Overflow, 0, "cs dispatch PM4 grow failed");
+        return;
     }
     // Resolve raw XR10 (BGRA10XR/BGR10XR) and unaligned-pitch linear UAV textures through a
     // 64B-aligned RGBA16Float/linear shadow so Compute UAV loads/stores work with exact XR10
@@ -18020,11 +19824,14 @@ void SnapCommandBuffer::emit_compute_dispatch_core(const compiler::CompiledShade
         }
     }
     if (cs.uav_count > 0u) {
+        const uint64_t uav_sink_va =
+            (device_ && device_->safe_sink_gpu_va()) ? device_->safe_sink_gpu_va() : zva;
+        if (device_ && device_->safe_sink_bo()) track_bo(device_->safe_sink_bo());
         const uint32_t nu = std::min<uint32_t>(cs.uav_count, 16u);
         std::array<uint32_t, 16u * 16u> udescs{};
         for (uint32_t i = 0u; i < nu; ++i) {
             a750::Texture2DDesc td{};
-            td.gpu_va = zva;
+            td.gpu_va = uav_sink_va;
             td.width = 1u;
             td.height = 1u;
             td.pitch_bytes = 64u;
@@ -18091,7 +19898,10 @@ void SnapCommandBuffer::emit_compute_dispatch_core(const compiler::CompiledShade
             cd.uses_bindless_uav = true;
         }
     }
-    if (used_zero_guard) track_bo(device_->safe_zero_bo());
+    if (used_zero_guard) {
+        track_bo(device_->safe_zero_bo());
+        track_bo(device_->safe_sink_bo());
+    }
     const uint32_t cur_op_idx = cb_ckpt_ops_++;
     const uint32_t cur_pipe_id = cur_cpipe_ ? cur_cpipe_->pipe_id : 0u;
     if (cb_has_ckpt_ && cb_draw_diags_.size() < 1024u) {
@@ -18144,7 +19954,8 @@ void SnapCommandBuffer::emit_compute_dispatch_core(const compiler::CompiledShade
     // end_compute_pass() (unless uav_copybacks or unknown argbuf bindless UAVs need an immediate flush;
     // static dynamic-mip UAVs like `variable_blur_*` are tracked accurately in `cs_written_bos_`!).
     cd.flush_after_dispatch = !in_compute_ || !uav_copybacks.empty() ||
-                              cs.uses_argbuf_bindless_uav || cs.uses_hw_rt;
+                              cs.uses_argbuf_bindless_uav || cs.uses_hw_rt ||
+                              device_->probe_full_barriers();
     if (!a750::A750Context::emit_compute_dispatch(pm4_, cd)) {
         device_->record_error(SnapErrorCode::Pm4Overflow, 0, "compute_dispatch PM4 overflow");
         return;
@@ -18637,6 +20448,100 @@ bool SnapCommandBuffer::ensure_3d_ready_for_blit() {
     return true;
 }
 
+bool SnapCommandBuffer::emit_gmem_clear_ubwc_texture_zero(const std::shared_ptr<SnapTexture>& t,
+                                                          uint32_t lvl,
+                                                          uint32_t sl) {
+    if (!device_ || !t || !t->ubwc || t->gpu_address() == 0u || t->flag_gpu_address() == 0u ||
+        !is_gpu_copyable_color(t->snap_format)) {
+        return false;
+    }
+    const uint32_t tw = t->mip_width(lvl);
+    const uint32_t th = t->mip_height(lvl);
+    const uint32_t tpitch = t->ubwc_layout.data_pitch_bytes;
+    if (tw == 0u || th == 0u || tpitch < 64u || (tpitch & 63u) != 0u) {
+        return false;
+    }
+    gmem::RenderPassConfig clr_cfg{};
+    clr_cfg.target_width = tw;
+    clr_cfg.target_height = th;
+    clr_cfg.colors[0].active = true;
+    clr_cfg.colors[0].format = t->snap_format;
+    clr_cfg.colors[0].storage = gmem::StorageMode::Private;
+    clr_cfg.colors[0].load = gmem::LoadAction::Clear;
+    clr_cfg.colors[0].store = gmem::StoreAction::Store;
+    clr_cfg.colors[0].samples = 1u;
+    const gmem::GmemPlan clr_plan = gmem::GmemPlanner::plan(clr_cfg);
+    if (!clr_plan.valid || !clr_plan.uses_gmem || clr_plan.bin_w == 0u || clr_plan.bin_h == 0u) {
+        return false;
+    }
+    if (!ensure_3d_ready_for_blit()) {
+        return false;
+    }
+    if (!ccu_dirty_color_bos_.empty() || !ccu_dirty_depth_bos_.empty()) {
+        (void)flush_ccu_to_uche_if_needed(true);
+    }
+    a750::RenderPassTargetDesc clr_hw{};
+    clr_hw.width = tw;
+    clr_hw.height = th;
+    clr_hw.colors[0].active = true;
+    clr_hw.colors[0].gpu_va = t->gpu_address() + t->mip_offset(lvl, sl);
+    clr_hw.colors[0].pitch_bytes = tpitch;
+    clr_hw.colors[0].array_pitch_bytes =
+        static_cast<uint32_t>(t->ubwc_layout.data_array_pitch_bytes);
+    clr_hw.colors[0].format = t->snap_format;
+    clr_hw.colors[0].srgb = t->srgb;
+    clr_hw.colors[0].tile_mode = a750::TileMode::Tile3;
+    clr_hw.colors[0].ubwc = true;
+    clr_hw.colors[0].flag_gpu_va =
+        t->flag_gpu_address() + static_cast<uint64_t>(sl) * t->ubwc_layout.flag_array_pitch_bytes;
+    clr_hw.colors[0].flag_pitch_bytes = t->ubwc_layout.flag_pitch_bytes;
+    clr_hw.colors[0].flag_array_pitch_bytes = t->ubwc_layout.flag_array_pitch_bytes;
+    clr_hw.colors[0].load = gmem::LoadAction::Clear;
+    clr_hw.colors[0].store = gmem::StoreAction::Store;
+    clr_hw.colors[0].samples = 1u;
+    clr_hw.colors[0].clear_rgba[0] = 0.0f;
+    clr_hw.colors[0].clear_rgba[1] = 0.0f;
+    clr_hw.colors[0].clear_rgba[2] = 0.0f;
+    clr_hw.colors[0].clear_rgba[3] = 0.0f;
+    track_bo(t->bo);
+    if (t->bo && t->bo->handle != 0u) {
+        gpu_write_bo_handles_.insert(t->bo->handle);
+    }
+    if (!a750::A750GraphicsEncoder::emit_begin_render_pass_gmem(
+            pm4_, clr_hw, clr_plan, /*use_vsc_visibility=*/false, /*skip_entry_ccu_drain=*/false)) {
+        return false;
+    }
+    bool first_bin = true;
+    for (uint32_t by = 0u; by < clr_plan.num_bins_y; ++by) {
+        for (uint32_t bx = 0u; bx < clr_plan.num_bins_x; ++bx) {
+            if (!a750::A750GraphicsEncoder::emit_gmem_tile_pass_begin(
+                    pm4_, clr_hw, clr_plan, bx, by, /*vsc=*/nullptr, /*emit_att_state=*/first_bin)) {
+                return false;
+            }
+            if (!a750::A750GraphicsEncoder::emit_gmem_tile_pass_resolve(
+                    pm4_, clr_hw, clr_plan, bx, by)) {
+                return false;
+            }
+            first_bin = false;
+        }
+    }
+    if (!a750::A750GraphicsEncoder::emit_end_render_pass_gmem(pm4_, /*flush_caches=*/true)) {
+        return false;
+    }
+    ccu_dirty_color_bos_.clear();
+    ccu_unpacked_bos_.clear();
+    ccu_dirty_depth_bos_.clear();
+    ccu_needs_invalidate_ = false;
+    cs_ps_instrlen_rolled_ = 0u;
+    t->needs_initial_clear = false;
+    if (t->bo) {
+        t->bo->needs_initial_clear = false;
+        t->bo->recycled_from_pool = false;
+        t->bo->cpu_modified_since_gpu.store(false, std::memory_order_release);
+    }
+    return true;
+}
+
 void SnapCommandBuffer::init_tex_on_gpu_if_needed(const std::shared_ptr<SnapTexture>& t,
                                                   uint32_t lvl,
                                                   uint32_t sl,
@@ -18697,8 +20602,12 @@ void SnapCommandBuffer::init_tex_on_gpu_if_needed(const std::shared_ptr<SnapText
             }
         }
     }
-    if (!full_overwrite && single_subres && t->gpu_address() != 0u &&
+    if ((!full_overwrite || t->ubwc) && single_subres && t->gpu_address() != 0u &&
         is_gpu_copyable_color(t->snap_format)) {
+        if (t->ubwc && emit_gmem_clear_ubwc_texture_zero(t, lvl, sl)) {
+            clr_tex->needs_initial_clear = false;
+            return;
+        }
         const uint32_t tw = t->mip_width(lvl);
         const uint32_t th = t->mip_height(lvl);
         const uint32_t tpitch = t->ubwc ? t->ubwc_layout.data_pitch_bytes : t->mip_pitch(lvl);
@@ -18790,6 +20699,14 @@ void SnapCommandBuffer::blit_copy_texture_region(const std::shared_ptr<SnapTextu
         track_iosurface(dst->iosurface_base, dst->iosurface_alloc_bytes);
         cb_writes_iosurface_rt_ = true;
     }
+    if (device_ && device_->xray_role() == SnapDevice::XrayRole::Compass &&
+        (copy_w >= 64u || copy_h >= 64u) &&
+        device_->xray_cblt_cnt_.fetch_add(1u, std::memory_order_relaxed) < 40u) {
+        device_->xray_log("CBLT t2t s=%u(%ux%u,f%u,u%u)->d=%u(%ux%u,f%u,u%u) %ux%u",
+                          src->xray_id, src_w, src_h, src->desc.pixel_format, src->ubwc ? 1u : 0u,
+                          dst->xray_id, dst_w, dst_h, dst->desc.pixel_format, dst->ubwc ? 1u : 0u,
+                          copy_w, copy_h);
+    }
 
     // Fast async GPU 3D blit path: avoids mid-CB synchronous `wait_fence()` + CPU `memmove`
     // splits on live hardware AND handles Linear <-> TILE6_3 + UBWC 4.0 copies natively!
@@ -18863,9 +20780,12 @@ void SnapCommandBuffer::blit_copy_texture_region(const std::shared_ptr<SnapTextu
         const uint32_t d_pitch = dst->ubwc ? dst->ubwc_layout.data_pitch_bytes : dst->mip_pitch(dst_level);
         const a750::TileMode s_tile = src->ubwc ? a750::TileMode::Tile3 : tile_mode_for_desc(src->desc);
         const a750::TileMode d_tile = dst->ubwc ? a750::TileMode::Tile3 : tile_mode_for_desc(dst->desc);
+        const bool dst_in_ccu =
+            dst->bo && dst->bo->handle != 0u && ccu_dirty_color_bos_.count(dst->bo->handle) != 0u;
         const bool dst_needs_fresh_ccu =
             dst->bo && (dst->bo->cpu_modified_since_gpu.load(std::memory_order_acquire) ||
-                        dst->bo->recycled_from_pool);
+                        dst->bo->recycled_from_pool ||
+                        ((!dst_full_copy || dst->ubwc) && !dst_in_ccu));
         if (emit_sysmem_3d_copy_2d(s_va, s_pitch, d_va, d_pitch, copy_w, copy_h,
                                    src->snap_format, s_tile, d_tile,
                                    src_w, src_h, src_x, src_y, dst_w, dst_h, dst_x, dst_y,
@@ -19351,6 +21271,14 @@ void SnapCommandBuffer::blit_copy_buffer_to_texture(const std::shared_ptr<SnapBu
         track_iosurface(dst->iosurface_base, dst->iosurface_alloc_bytes);
         cb_writes_iosurface_rt_ = true;
     }
+    if (device_ && device_->xray_role() == SnapDevice::XrayRole::Compass &&
+        (width >= 64u || height >= 64u) &&
+        device_->xray_cblt_cnt_.fetch_add(1u, std::memory_order_relaxed) < 40u) {
+        device_->xray_log("CBLT b2t sbpr=%llu->d=%u(%ux%u,f%u,u%u) %ux%u",
+                          static_cast<unsigned long long>(eff_src_row), dst->xray_id,
+                          dst->desc.width, dst->desc.height, dst->desc.pixel_format,
+                          dst->ubwc ? 1u : 0u, width, height);
+    }
 
     // Handle MTLBlitOptionDepthFromDepthStencil (1) and MTLBlitOptionStencilFromDepthStencil (2).
     if (opt_depth_only || opt_stencil_only) {
@@ -19512,7 +21440,7 @@ void SnapCommandBuffer::blit_copy_buffer_to_texture(const std::shared_ptr<SnapBu
                 (dst_level == 0u && dst_slice == 0u && dst->effective_mip_levels() == 1u &&
                  dst->desc.array_length <= 1u && dst_x == 0u && dst_y == 0u &&
                  width == dst_w_lvl && height == dst_h_lvl);
-            init_tex_on_gpu_if_needed(dst, dst_level, dst_slice, full_dst_upload);
+            init_tex_on_gpu_if_needed(dst, dst_level, dst_slice, full_dst_upload && !dst->ubwc);
             const bool dst_needs_init =
                 dst->bo ? dst->bo->needs_initial_clear : dst->needs_initial_clear;
             if (dst_needs_init) {
@@ -19713,6 +21641,8 @@ void SnapCommandBuffer::blit_copy_texture_to_buffer(const std::shared_ptr<SnapTe
         enqueue_cpu_blit_op([src, src_slice, src_level, src_x, src_y, width, height,
                              dst, dst_offset, eff_dst_row, row_bytes, req_span,
                              opt_stencil_only, bpp]() {
+            const bool dst_was_dirtied =
+                dst->bo && dst->bo->cpu_dirtied.load(std::memory_order_acquire);
             if (!src->cpu_base() || !dst->contents()) return;
             uint8_t* sbase = static_cast<uint8_t*>(src->cpu_base());
             size_t src_pitch = 0u;
@@ -19741,8 +21671,11 @@ void SnapCommandBuffer::blit_copy_texture_to_buffer(const std::shared_ptr<SnapTe
                             sbase + src_off + static_cast<size_t>(r) * src_pitch,
                             static_cast<size_t>(row_bytes));
             }
-            if (dst->bo && dst->bo->needs_cpu_cache_maint()) dst->bo->cpu_dirtied = true;
             flush_bo_range(dst->bo, dp, static_cast<size_t>(req_span));
+            if (dst->bo && dst->bo->needs_cpu_cache_maint() &&
+                (!dst_was_dirtied || req_span >= dst->length)) {
+                dst->bo->cpu_dirtied = false;
+            }
         });
         if (device_) {
             device_->probe().hit(ApiHitKind::BlitTexToBuf);
@@ -19787,6 +21720,8 @@ void SnapCommandBuffer::blit_copy_texture_to_buffer(const std::shared_ptr<SnapTe
                 const uint32_t src_mtl_fmt = src->desc.pixel_format;
                 enqueue_cpu_blit_op([lin_bo, lin_pitch, row_bytes, width, height, dst, dst_offset,
                                      eff_dst_row, req_span, src_xr_fp16, src_mtl_fmt]() {
+                    const bool dst_was_dirtied =
+                        dst->bo && dst->bo->cpu_dirtied.load(std::memory_order_acquire);
                     if (!dst->contents() || !lin_bo->cpu_ptr) return;
                     flush_bo_range(lin_bo, lin_bo->cpu_ptr, static_cast<size_t>(lin_bo->bytes));
                     const auto* sp = static_cast<const uint8_t*>(lin_bo->cpu_ptr);
@@ -19804,8 +21739,11 @@ void SnapCommandBuffer::blit_copy_texture_to_buffer(const std::shared_ptr<SnapTe
                                         static_cast<size_t>(row_bytes));
                         }
                     }
-                    if (dst->bo && dst->bo->needs_cpu_cache_maint()) dst->bo->cpu_dirtied = true;
                     flush_bo_range(dst->bo, dp, static_cast<size_t>(req_span));
+                    if (dst->bo && dst->bo->needs_cpu_cache_maint() &&
+                        (!dst_was_dirtied || req_span >= dst->length)) {
+                        dst->bo->cpu_dirtied = false;
+                    }
                 });
             }
         }
@@ -19813,12 +21751,17 @@ void SnapCommandBuffer::blit_copy_texture_to_buffer(const std::shared_ptr<SnapTe
     if (!handled_ubwc_t2b) {
         enqueue_cpu_blit_op([src, src_slice, src_level, src_x, src_y, src_z, width, height, depth,
                              dst, dst_offset, dst_bytes_per_row, dst_bytes_per_image, req_span]() {
+            const bool dst_was_dirtied =
+                dst->bo && dst->bo->cpu_dirtied.load(std::memory_order_acquire);
             if (!dst->contents()) return;
             uint8_t* dp = static_cast<uint8_t*>(dst->contents()) + dst_offset;
             if (src->get_bytes(dp, dst_bytes_per_row, dst_bytes_per_image, src_x, src_y, src_z,
                                width, height, depth, src_level, src_slice)) {
-                if (dst->bo && dst->bo->needs_cpu_cache_maint()) dst->bo->cpu_dirtied = true;
                 flush_bo_range(dst->bo, dp, static_cast<size_t>(req_span));
+                if (dst->bo && dst->bo->needs_cpu_cache_maint() &&
+                    (!dst_was_dirtied || req_span >= dst->length)) {
+                    dst->bo->cpu_dirtied = false;
+                }
             }
         });
     }
@@ -19880,7 +21823,7 @@ bool SnapCommandBuffer::emit_gpu_generate_mipmaps(const std::shared_ptr<SnapText
     if (!mip_pipe || !mip_pipe->vs_bo || !mip_pipe->fs_bo) return false;
 
     const size_t est_dwords = 512u + static_cast<size_t>(slices) * static_cast<size_t>(mips - 1u) * 280u;
-    if (pm4_.size_dwords() + est_dwords > pm4_.capacity_dwords()) return false;
+    if (!ensure_pm4_space(est_dwords)) return false;
 
     if (!preamble_emitted_) {
         if (!a750::A750Context::emit_preamble(pm4_, device_->info())) return false;
@@ -19911,13 +21854,15 @@ bool SnapCommandBuffer::emit_gpu_generate_mipmaps(const std::shared_ptr<SnapText
             if (!pm4_.emit_reg64(a750::regs::kSpPsSamplerBaseLo, zva)) return false;
             if (!pm4_.emit_reg64(a750::regs::kSpVsSamplerBaseLo, zva)) return false;
         }
-        if (zva != 0u) {
-            if (!pm4_.emit_reg64(a750::regs::kRbDepthBufferBaseLo, zva)) return false;
-            if (!pm4_.emit_reg64(a750::regs::kRbStencilBufferBaseLo, zva)) return false;
+        const uint64_t sink_va = device_->safe_sink_gpu_va() ? device_->safe_sink_gpu_va() : zva;
+        if (sink_va != 0u) {
+            if (device_->safe_sink_bo()) track_bo(device_->safe_sink_bo());
+            if (!pm4_.emit_reg64(a750::regs::kRbDepthBufferBaseLo, sink_va)) return false;
+            if (!pm4_.emit_reg64(a750::regs::kRbStencilBufferBaseLo, sink_va)) return false;
             for (uint32_t i = 0; i < gmem::kMaxColorAttachments; ++i) {
                 const uint16_t mrt_base_lo =
                     static_cast<uint16_t>(a750::regs::kRbMrtBase + i * 8u + 5u);
-                if (!pm4_.emit_reg64(mrt_base_lo, zva)) return false;
+                if (!pm4_.emit_reg64(mrt_base_lo, sink_va)) return false;
             }
         }
         static_3d_emitted_ = true;
@@ -19962,7 +21907,9 @@ bool SnapCommandBuffer::emit_gpu_generate_mipmaps(const std::shared_ptr<SnapText
     pd.depth_test_enable = false;
     pd.depth_write_enable = false;
     pd.stencil_test_enable = false;
-    pd.pvt_mem_gpu_va = device_->safe_zero_gpu_va();
+    pd.pvt_mem_gpu_va = device_->safe_sink_gpu_va();
+    if (pd.pvt_mem_gpu_va != 0u) track_bo(device_->safe_sink_bo());
+    if (!ensure_pm4_space(4096u)) return false;
 
     pd.cull_mode = a750::CullMode::None;
     pd.front_face = a750::FrontFace::Clockwise;
@@ -21092,6 +23039,7 @@ void SnapCommandBuffer::release_runtime_resources() noexcept {
     pass_pre_compute_copies_.clear();
     cs_ps_instrlen_rolled_ = 0u;
     pass_ubwc_dontcare_init_mask_ = 0u;
+    pass_ubwc_recycled_mask_ = 0u;
     pass_draw0_fullscreen_opaque_mask_ = 0u;
     pass_used_sds_ = false;
     ccu_needs_invalidate_ = false;
@@ -21170,6 +23118,7 @@ bool SnapCommandBuffer::commit() {
         set_error_message("command buffer missing device or IB backing BO");
         return execute_deferred_submit();
     }
+    (void)device_->poll_live_probe_mode();
     kernel_start_ns_.store(monotonic_media_ns(), std::memory_order_release);
     status_.store(2u, std::memory_order_release); // Committed
 
@@ -21197,7 +23146,8 @@ bool SnapCommandBuffer::commit() {
     // out the swapchain IOSurface mid-render (horizontal black tearing bands under fast motion!).
     // Drain any prior deferred submits and submit synchronously BEFORE commit() returns!
     const bool must_submit_before_return =
-        (device_->is_backboard_compositor() || cb_writes_iosurface_rt_) && all_waits_sync_safe;
+        (device_->is_backboard_compositor() || cb_writes_iosurface_rt_ || device_->probe_sync_cb()) &&
+        all_waits_sync_safe;
     if (q && (needs_deferred_wait || q->has_deferred_submits())) {
         if (must_submit_before_return) {
             if (q->has_deferred_submits()) {
@@ -21349,8 +23299,15 @@ bool SnapCommandBuffer::execute_deferred_submit() {
                 ++device_->stat_commit_failures;
                 return fail_commit("KMD IB BO grow failed (pre-blit segment)");
             }
-            std::memcpy(ib_bo_->cpu_ptr, ib_dwords_.data() + step.gpu_dword_offset, seg_bytes);
-            flush_bo_range(ib_bo_, ib_bo_->cpu_ptr, seg_bytes);
+            {
+                auto* dst_dw = reinterpret_cast<volatile uint32_t*>(ib_bo_->cpu_ptr);
+                const uint32_t* src_dw = ib_dwords_.data() + step.gpu_dword_offset;
+                for (size_t k = 0u; k < step.gpu_dword_count; ++k) dst_dw[k] = src_dw[k];
+            }
+            ib_bo_->cpu_accessed_since_alloc.store(true, std::memory_order_release);
+            ib_bo_->cpu_dirtied.store(true, std::memory_order_release);
+            ib_bo_->note_cpu_write(seg_bytes);
+            clean_bo_range_for_gpu(ib_bo_, ib_bo_->cpu_ptr, seg_bytes);
             (void)device_->stat_commits.fetch_add(1u, std::memory_order_relaxed);
             kmd::AbiSubmit req{};
             req.queue = 0;
@@ -21405,8 +23362,15 @@ bool SnapCommandBuffer::execute_deferred_submit() {
         }
         flush_tracked_for_gpu();
         reset_ckpt_bo_for_submit();
-        std::memcpy(ib_bo_->cpu_ptr, ib_dwords_.data() + final_seg.gpu_dword_offset, ib_bytes);
-        flush_bo_range(ib_bo_, ib_bo_->cpu_ptr, ib_bytes);
+        {
+            auto* dst_dw = reinterpret_cast<volatile uint32_t*>(ib_bo_->cpu_ptr);
+            const uint32_t* src_dw = ib_dwords_.data() + final_seg.gpu_dword_offset;
+            for (size_t k = 0u; k < final_seg.gpu_dword_count; ++k) dst_dw[k] = src_dw[k];
+        }
+        ib_bo_->cpu_accessed_since_alloc.store(true, std::memory_order_release);
+        ib_bo_->cpu_dirtied.store(true, std::memory_order_release);
+        ib_bo_->note_cpu_write(ib_bytes);
+        clean_bo_range_for_gpu(ib_bo_, ib_bo_->cpu_ptr, ib_bytes);
 
         const uint64_t prior_commits = device_->stat_commits.fetch_add(1u, std::memory_order_relaxed);
         if (prior_commits < 32u || cb_has_new_pipe_ || cb_dispatches_ > 0u) {
@@ -21511,7 +23475,10 @@ bool SnapCommandBuffer::execute_deferred_submit() {
                 }
             }
             exec_steps_.clear();
-            if (fence_id_ != 0u && q) {
+            const bool unsynced_app_iosurf_rt =
+                cb_writes_iosurface_rt_ && SnapDevice::is_non_backboard_client() &&
+                signal_events_.empty() && completed_handlers_.empty();
+            if (fence_id_ != 0u && q && !device_->probe_sync_cb() && !unsynced_app_iosurf_rt) {
                 const bool has_cpu_tail = !trailing_cpu_ops_.empty();
                 reserved_async = q->reserve_async_slot(shared_from_this(), has_cpu_tail);
             }
@@ -21872,6 +23839,11 @@ void SnapCommandBuffer::report_gpu_hang_and_abort(const char* where,
             }
         }
         device_->flush_diag_rows(true);
+        if (device_->xray_role() != SnapDevice::XrayRole::None) {
+            device_->xray_log("HANG %.12s f=%llu kr=%x dw=%zu p=%zu",
+                              where ? where : "?", static_cast<unsigned long long>(fence),
+                              static_cast<unsigned>(kr), ib_dwords, cb_pass_briefs_.size());
+        }
     }
 
 #if defined(__APPLE__)
@@ -21993,7 +23965,115 @@ bool SnapCommandBuffer::finish_completion(uint64_t prev_gpu_end_ns) {
                                         cb_dispatches_, cb_xr10_ops_,
                                         cb_xr10_skipped_unpacks_, top_sh,
                                         slowp_buf[0] ? slowp_buf : nullptr);
+                const auto xr = device_->xray_role();
+                if (xr == SnapDevice::XrayRole::WebKit &&
+                    (gpu_us > 100000ull ||
+                     device_->xray_wk_cb_cnt_.fetch_add(1u, std::memory_order_relaxed) < 20u)) {
+                    device_->xray_log("WKCB #%llu p=%u dr=%u dp=%u us=%llu %.14s",
+                                      static_cast<unsigned long long>(done_n), cb_passes_,
+                                      cb_draws_, cb_dispatches_,
+                                      static_cast<unsigned long long>(gpu_us), top_sh);
+                } else if (xr == SnapDevice::XrayRole::Backboard && gpu_us > 200000ull &&
+                           device_->xray_bb_fail_cnt_.fetch_add(1u, std::memory_order_relaxed) < 20u) {
+                    device_->xray_log("BBSLOW #%llu us=%llu p=%u dr=%u %.14s",
+                                      static_cast<unsigned long long>(done_n),
+                                      static_cast<unsigned long long>(gpu_us), cb_passes_,
+                                      cb_draws_, top_sh);
+                } else if (xr == SnapDevice::XrayRole::Compass && !xray_color_targets_.empty()) {
+                    for (const auto& ct : xray_color_targets_) {
+                        if (device_->xray_cmem_cnt_.fetch_add(1u, std::memory_order_relaxed) < 24u) {
+                            device_->xray_inspect_texture_memory("CMEM", ct);
+                        }
+                    }
+                }
+                if ((xr == SnapDevice::XrayRole::VoiceMemos ||
+                     xr == SnapDevice::XrayRole::Backboard ||
+                     xr == SnapDevice::XrayRole::WebKit) &&
+                    !xray_passes_.empty()) {
+                    const uint32_t cur_seq = device_->poll_diag_capture_seq();
+                    uint32_t seen_seq = device_->diag_cap_seq_seen_.load(std::memory_order_relaxed);
+                    bool manual_trig = false;
+                    if (cur_seq > 1u && cur_seq != seen_seq) {
+                        manual_trig = device_->diag_cap_seq_seen_.compare_exchange_strong(
+                            seen_seq, cur_seq, std::memory_order_acq_rel);
+                    }
+                    // WebKit metadata-only early tile trace (ZERO pixel reads / ZERO dc civac!)
+                    if (xr == SnapDevice::XrayRole::WebKit && !manual_trig) {
+                        const auto& lp = xray_passes_.back();
+                        if (lp.dst_is != 0u &&
+                            device_->xray_wk_trace_cnt_.fetch_add(1u, std::memory_order_relaxed) < 16u) {
+                            device_->xray_log(
+                                "WK-T #%llu is%u(s%u) %ux%u f%u %x p1=%u bo%u:%x rc%u %c d%u %.10s",
+                                static_cast<unsigned long long>(done_n), lp.dst_is, lp.dst_seed,
+                                lp.w, lp.h, lp.f0, lp.dst_4cc, lp.dst_p1_off, lp.dst_bo_h,
+                                lp.dst_bo_va_lo, lp.dst_recycled, lp.path_ch, lp.draws, lp.shader);
+                        }
+                    }
+                    // Pure manual Volume-Down forensic snapshot: ZERO per-frame pixel scan, ZERO
+                    // per-frame dcache flush, ZERO usleep during normal rendering!
+                    if (manual_trig) {
+                        const char* rtag = (xr == SnapDevice::XrayRole::VoiceMemos)
+                                               ? "VM"
+                                               : ((xr == SnapDevice::XrayRole::WebKit) ? "WK" : "BB");
+                        std::vector<SnapDevice::XrayBlackScan> scans(xray_passes_.size());
+                        for (size_t pi = 0u; pi < xray_passes_.size(); ++pi) {
+                            scans[pi] = device_->xray_scan_texture(xray_passes_[pi].dst0);
+                        }
+                        device_->xray_log("CAP %s VOLDN cb=#%llu f=%u p=%zu seq=%u",
+                                          rtag, static_cast<unsigned long long>(done_n), fence_id_,
+                                          xray_passes_.size(), cur_seq);
+                        const size_t start_pi =
+                            (xray_passes_.size() > 6u) ? (xray_passes_.size() - 6u) : 0u;
+                        for (size_t pi = 0u; pi < xray_passes_.size(); ++pi) {
+                            const auto& xp = xray_passes_[pi];
+                            const auto& sc = scans[pi];
+                            const bool hit = (sc.valid && sc.sharp_rows >= 1u && sc.max_run >= 64u);
+                            if (!hit && pi < start_pi) continue;
+                            device_->xray_log(
+                                "P%u %c %ux%u f%u u%u rc%u is%u(s%u) bo%u:%x l%us%u d%u fb%x %.10s",
+                                xp.pass_idx, xp.path_ch, xp.w, xp.h, xp.f0, xp.dst_ubwc,
+                                xp.dst_recycled, xp.dst_is, xp.dst_seed, xp.dst_bo_h,
+                                xp.dst_bo_va_lo, xp.load, xp.store, xp.draws, xp.fb_mask,
+                                xp.shader);
+                            if (sc.valid) {
+                                device_->xray_log(
+                                    "SC %s P%u u%u sh=%u run=%u x=%u..%u y=%u..%u a0=%u crc=%x/%x/%x",
+                                    rtag, xp.pass_idx, sc.is_ubwc ? 1u : 0u, sc.sharp_rows,
+                                    sc.max_run, sc.x0, sc.x1, sc.y0, sc.y1, sc.a0_pct,
+                                    sc.crc_t, sc.crc_m, sc.crc_b);
+                            }
+                            if (xr == SnapDevice::XrayRole::Backboard ||
+                                xr == SnapDevice::XrayRole::WebKit) {
+                                for (uint8_t ii = 0u; ii < xp.in_count; ++ii) {
+                                    const auto& ins = xp.ins[ii];
+                                    if (!ins.tex || !ins.tex->bo) continue;
+                                    const auto isc = device_->xray_scan_texture(ins.tex);
+                                    const uint32_t now_sd =
+                                        (ins.tex->bo->host_pin &&
+                                         ins.tex->bo->host_pin_is_iosurface_ref)
+                                            ? SnapDevice::query_iosurface_seed(
+                                                  ins.tex->bo->host_pin.get())
+                                            : 0u;
+                                    device_->xray_log(
+                                        "IN%u is%u(%u>%u) %ux%u f%u u%u sh=%u run=%u x=%u..%u y=%u..%u a0=%u",
+                                        ins.slot, ins.tex->iosurface_id, ins.enc_seed, now_sd,
+                                        ins.tex->desc.width, ins.tex->desc.height,
+                                        ins.tex->desc.pixel_format, ins.tex->ubwc ? 1u : 0u,
+                                        isc.sharp_rows, isc.max_run, isc.x0, isc.x1, isc.y0, isc.y1,
+                                        isc.a0_pct);
+                                }
+                            }
+#if defined(__APPLE__)
+                            if (xr == SnapDevice::XrayRole::Backboard) {
+                                usleep(2000u);
+                            }
+#endif
+                        }
+                    }
+                }
             }
+            xray_color_targets_.clear();
+            xray_passes_.clear();
             if (done_n == 1u) {
                 device_->emit_marker(0x6714u);
                 device_->emit_client_diag_row("DONE");
@@ -22022,28 +24102,39 @@ bool SnapCommandBuffer::finish_completion(uint64_t prev_gpu_end_ns) {
             const bool is_non_bb = SnapDevice::is_non_backboard_client();
             for (const auto& bo : tracked_bos_) {
                 if (!bo || bo->immutable_flushed || !bo->cpu_ptr || bo->bytes == 0u ||
-                    bo == device_->safe_zero_bo() || bo == ib_bo_ || bo == stage_bo_) {
+                    bo == device_->safe_zero_bo() || bo == device_->safe_sink_bo() ||
+                    bo == ib_bo_ || bo == stage_bo_) {
                     continue;
                 }
                 // NEVER run EL0 dc civac on unowned external VAs (new_buffer_no_copy: imported &&
                 // !anon_mmap && !host_pin) in async completion — CoreAnimation may vm_deallocate
                 // Shmem before finish_completion() runs (fixes V32 backboardd 3x SIGSEGV!).
+                // Instead, record the range for synchronous invalidation inside wait_until_completed()
+                // while the caller still owns the mapping!
                 if (!bo->va_guaranteed_live_async()) {
+                    if (gpu_write_bo_handles_.count(bo->handle) && bo->needs_cpu_cache_maint()) {
+                        std::lock_guard<std::mutex> lock(mu_);
+                        sync_inval_no_copy_ranges_.emplace_back(bo->cpu_ptr,
+                                                                static_cast<size_t>(bo->bytes));
+                    }
                     continue;
                 }
                 if (!gpu_write_bo_handles_.count(bo->handle)) {
                     continue;
                 }
-                // Only invalidate BOs visible to CPU/IOSurface clients (shared/storage-mode-0
-                // buffers & textures or pinned IOSurfaces). Private GPU-only anon_mmap textures
-                // (!imported && !cpu_writable_noncoherent) are invalidated on demand by
-                // get_bytes()/CPU blit readback if ever read by CPU.
+                // Only eagerly invalidate BOs that CPU has already accessed (`cpu_writable_noncoherent`
+                // or `imported`). Owned BOs not yet accessed on CPU are marked `gpu_wrote_uninvalidated`
+                // so a subsequent SnapBuffer::contents() call lazily invalidates on demand (zero waste
+                // on Private GPU-only buffers & textures!).
                 if (!bo->cpu_writable_noncoherent && !bo->imported) {
+                    if (bo->needs_cpu_cache_maint()) {
+                        bo->gpu_wrote_uninvalidated.store(true, std::memory_order_release);
+                    }
                     continue;
                 }
                 // Skip redundant post-GPU dc civac on backboardd's own DPU direct-scanout swapchain
-                // RT AND on >= 4 MiB GPU-only client IOSurfaces that have never been accessed on CPU
-                // (e.g. fullscreen SpringBoard/app swapchain surfaces composited directly on GPU!).
+                // RT AND on fullscreen (>= 8 MiB) GPU-only client swapchain IOSurfaces never touched
+                // on CPU, while always invalidating smaller (< 8 MiB) client IOSurface tiles/layers.
                 if (bo->imported && bo->is_display_scanout && !is_non_bb &&
                     bo->bytes >= 8ull * 1024ull * 1024ull) {
                     continue;
@@ -22157,15 +24248,35 @@ bool SnapCommandBuffer::finish_completion(uint64_t prev_gpu_end_ns) {
 bool SnapCommandBuffer::wait_until_completed() {
     SlowOpSentinel slow_guard(device_, 7u, "waitcb", nullptr,
                               static_cast<uint64_t>(cb_draws_ + cb_dispatches_));
+    auto drain_sync_no_copy_invals = [this]() noexcept {
+        std::vector<std::pair<void*, size_t>> ranges;
+        {
+            std::lock_guard<std::mutex> lock(mu_);
+            ranges.swap(sync_inval_no_copy_ranges_);
+        }
+        for (const auto& r : ranges) {
+            if (r.first && r.second > 0u) {
+                SnapDevice::dcache_clean_invalidate_poc(r.first, r.second);
+            }
+        }
+    };
     if (status_.load(std::memory_order_acquire) < 2u) {
-        return finish_completion();
+        const bool ok = finish_completion();
+        drain_sync_no_copy_invals();
+        return ok;
     }
     std::unique_lock<std::mutex> lock(mu_);
     if (completion_done_ || completion_tid_ == std::this_thread::get_id()) {
-        return status_.load(std::memory_order_acquire) == 4u;
+        const bool ok = (status_.load(std::memory_order_acquire) == 4u);
+        lock.unlock();
+        drain_sync_no_copy_invals();
+        return ok;
     }
     cv_.wait(lock, [this]() { return completion_done_; });
-    return status_.load(std::memory_order_acquire) == 4u;
+    const bool ok = (status_.load(std::memory_order_acquire) == 4u);
+    lock.unlock();
+    drain_sync_no_copy_invals();
+    return ok;
 }
 
 } // namespace snapmetal::runtime

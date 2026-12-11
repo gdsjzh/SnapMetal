@@ -224,10 +224,48 @@ def main() -> None:
         '-Wno-deprecated-declarations',
         '-DSNAPMETAL_WITH_IOKIT=1',
         '-I' + str(SNAPMETAL_ROOT / 'include'),
+        '-I' + str(SNAPMETAL_ROOT / 'src/ios'),
         '-fobjc-arc',
         '-x', 'objective-c++',
         '-c', str(SNAPMETAL_ROOT / 'src/ios/snapmetal_metal_bundle.mm'),
         '-o', str(mm_obj),
+    ], check=True, env=env)
+
+    display_bundle_obj = obj_dir / 'houji_display_hooks_bundle.o'
+    subprocess.run([
+        clangxx,
+        '-target', 'arm64e-apple-ios27.0',
+        '-isysroot', sdk,
+        '-O3',
+        '-DNDEBUG',
+        '-std=c++20',
+        '-Wall', '-Wextra', '-Werror',
+        '-Wno-deprecated-declarations',
+        '-I' + str(SNAPMETAL_ROOT / 'src/ios'),
+        '-fno-objc-arc',
+        '-fPIC',
+        '-x', 'objective-c++',
+        '-c', str(SNAPMETAL_ROOT / 'src/ios/houji_display_hooks.mm'),
+        '-o', str(display_bundle_obj),
+    ], check=True, env=env)
+
+    display_dylib_obj = obj_dir / 'houji_display_hooks_dylib.o'
+    subprocess.run([
+        clangxx,
+        '-target', 'arm64e-apple-ios27.0',
+        '-isysroot', sdk,
+        '-O3',
+        '-DNDEBUG',
+        '-std=c++20',
+        '-Wall', '-Wextra', '-Werror',
+        '-Wno-deprecated-declarations',
+        '-DHOUJI_DISPLAY_DYLIB=1',
+        '-I' + str(SNAPMETAL_ROOT / 'src/ios'),
+        '-fno-objc-arc',
+        '-fPIC',
+        '-x', 'objective-c++',
+        '-c', str(SNAPMETAL_ROOT / 'src/ios/houji_display_hooks.mm'),
+        '-o', str(display_dylib_obj),
     ], check=True, env=env)
 
     dylib_path = bundle_dir / 'libsnapmetal.dylib'
@@ -241,6 +279,19 @@ def main() -> None:
         *core_objs,
     ], check=True, env=env)
 
+    display_dylib_path = bundle_dir / 'libhouji_display.dylib'
+    subprocess.run([
+        clangxx,
+        '-target', 'arm64e-apple-ios27.0',
+        '-isysroot', sdk,
+        '-dynamiclib',
+        '-install_name', '/System/Library/Extensions/NativeAdrenoMetal.bundle/libhouji_display.dylib',
+        '-o', str(display_dylib_path),
+        str(display_dylib_obj),
+        '-framework', 'Foundation',
+        '-framework', 'CoreFoundation',
+    ], check=True, env=env)
+
     bundle_exe = bundle_dir / 'NativeAdrenoMetal'
     subprocess.run([
         clangxx,
@@ -251,6 +302,7 @@ def main() -> None:
         '-Wl,-U,_OBJC_METACLASS_$__MTLDevice',
         '-o', str(bundle_exe),
         str(mm_obj),
+        str(display_bundle_obj),
         str(dylib_path),
         '-framework', 'Foundation',
         '-framework', 'Metal',
@@ -258,7 +310,7 @@ def main() -> None:
         '-framework', 'CoreFoundation',
     ], check=True, env=env)
 
-    for bin_path in (dylib_path, bundle_exe):
+    for bin_path in (dylib_path, display_dylib_path, bundle_exe):
         otool_out = subprocess.check_output(['otool', '-L', str(bin_path)], text=True)
         for bad in ('Versions/A/IOKit', 'vulkan', 'freedreno', 'turnip', 'moltenvk', 'metal2vulkan'):
             if bad.lower() in otool_out.lower():
@@ -280,21 +332,28 @@ def main() -> None:
 
     subprocess.run([
         'codesign', '--force', '--sign', '-', '--pagesize', '4096',
+        '--identifier', 'org.houji.display-hooks', str(display_dylib_path),
+    ], check=True)
+    subprocess.run(['codesign', '--verify', '--strict', str(display_dylib_path)], check=True)
+
+    subprocess.run([
+        'codesign', '--force', '--sign', '-', '--pagesize', '4096',
         '--identifier', 'org.blu-sharky.NativeAdrenoMetal', str(bundle_dir),
     ], check=True)
     subprocess.run(['codesign', '--verify', '--strict', str(bundle_exe)], check=True)
 
     cdhash_dylib = extract_cdhash(dylib_path)
+    cdhash_display = extract_cdhash(display_dylib_path)
     cdhash_bundle = extract_cdhash(bundle_exe)
-    cdhashes = sorted([cdhash_dylib, cdhash_bundle])
-    if len(set(cdhashes)) != 2:
-        raise RuntimeError('Expected two distinct CDHashes for dylib and bundle')
+    cdhashes = sorted([cdhash_dylib, cdhash_display, cdhash_bundle])
+    if len(set(cdhashes)) != 3:
+        raise RuntimeError('Expected three distinct CDHashes for dylib, display dylib, and bundle')
 
     pack_paths = sorted(p for p in addons_root.rglob('*') if p.is_file())
     entries = []
     for p in pack_paths:
         rel = 'addons/' + p.relative_to(addons_root).as_posix()
-        mode = 0o755 if p in (dylib_path, bundle_exe) else 0o644
+        mode = 0o755 if p in (dylib_path, display_dylib_path, bundle_exe) else 0o644
         entries.append((rel, mode, p.read_bytes()))
     if vpu33_bytes is not None:
         entries.append((VPU33_ARCHIVE_PATH, 0o644, vpu33_bytes))
@@ -346,6 +405,10 @@ def main() -> None:
             'addons/NativeAdrenoMetal.bundle/libsnapmetal.dylib': {
                 'sha256': sha256_file(dylib_path),
                 'cdhash': cdhash_dylib,
+            },
+            'addons/NativeAdrenoMetal.bundle/libhouji_display.dylib': {
+                'sha256': sha256_file(display_dylib_path),
+                'cdhash': cdhash_display,
             },
         },
         'exact_added_cdhashes': cdhashes,

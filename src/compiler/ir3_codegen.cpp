@@ -1921,8 +1921,8 @@ SyncInsnMeta decode_sync_meta(ir3::Insn w) noexcept {
             const bool is_bindless = ((w >> 51u) & 1ull) != 0ull;
             const bool has_offset = ((w >> 52u) & 1ull) != 0ull;
             uint32_t coord_regs = is_3d_tex ? 3u : 2u;
-            if (opc == 0x00u && !is_3d_tex && !is_array_tex && ((w >> 18u) & 1ull) == 0ull) {
-                coord_regs = 1u; // plain non-array 1D isam.1d
+            if (opc == 0x00u && !is_3d_tex && !is_array_tex && ((w >> 18u) & 1ull) != 0ull) {
+                coord_regs = 1u; // bit 18 = 1: plain non-array 1D isam.1d (normal 2D isam has bit 18 = 0)
             }
             if (is_array_tex) ++coord_regs;
             if (is_shadow_tex && opc != 0x00u) ++coord_regs;
@@ -11435,15 +11435,65 @@ bool compile_ir3_impl(SnapFunction fn,
                 const ir3::Reg r49x = ir3::make_shared_reg(1u, 0u);
                 const ir3::Reg r49y = ir3::make_shared_reg(1u, 1u);
 
+                auto prepare_shfl_reads = [&](const std::vector<ir3::Reg>& srcs,
+                                              bool has_dyn_src2,
+                                              ir3::Reg dyn_src2) -> ir3::SyncFlags {
+                    bool src2_recent = false;
+                    if (has_dyn_src2) {
+                        for_each_sched_slot(dyn_src2, [&](size_t s) {
+                            if (pending_hazard[s] == HazardKind::Ss ||
+                                (last_write_cycle[s] != 0u && (cycle - last_write_cycle[s]) < 6u)) {
+                                src2_recent = true;
+                            }
+                        });
+                    }
+                    bool had_ss_hazard = false;
+                    for (const ir3::Reg r : srcs) {
+                        for_each_sched_slot(r, [&](size_t s) {
+                            if (pending_hazard[s] == HazardKind::Ss) had_ss_hazard = true;
+                        });
+                    }
+                    const ir3::SyncFlags s_sh = prepare_cat56_reads(srcs);
+                    if (src2_recent && !had_ss_hazard) {
+                        out_shader->code.push_back(ir3::emit_nop(ir3::SyncFlags{.ss = true}));
+                        ++cycle;
+                    }
+                    return s_sh;
+                };
+
                 auto emit_shfl_safe = [&](uint8_t mode, ir3::Reg out_r, ir3::Reg src1,
                                           uint8_t src2_imm_or_reg, bool is_imm, ir3::Reg src2_gpr) {
+                    if (shfl_dt == ir3::DataType::U16 && !is_imm) {
+                        // Adreno A750 Cat6 `shfl` has a single DataType field covering dst, src1,
+                        // and register src2: `shfl.*.u16` interprets register src2 in the half
+                        // register file (`hr*`) instead of full `r*`! Widen dynamic-delta U16
+                        // shuffles cleanly to 32-bit `shfl.*.u32` via cov.u16u32 / cov.u32u16.
+                        const ir3::Reg s1_u32 = alloc_temp_scalar(false);
+                        const ir3::Reg d_u32 = alloc_temp_scalar(false);
+                        const ir3::SyncFlags s_w = prepare_reads({src1}, 3u);
+                        out_shader->code.push_back(ir3::emit_mov_gpr(
+                            s1_u32, ir3::DataType::U32, src1, ir3::DataType::U16, s_w));
+                        record_alu_write(s1_u32);
+                        const ir3::SyncFlags s_sh =
+                            prepare_shfl_reads({s1_u32, src2_gpr}, true, src2_gpr);
+                        out_shader->code.push_back(ir3::emit_shfl(
+                            mode, d_u32, s1_u32, src2_gpr.encoded_id(), false,
+                            ir3::DataType::U32, s_sh));
+                        record_alu_write(d_u32, HazardKind::Ss);
+                        ++out_shader->stats.int_ops;
+                        const ir3::SyncFlags s_n = prepare_reads({d_u32}, 3u);
+                        out_shader->code.push_back(ir3::emit_mov_gpr(
+                            out_r, ir3::DataType::U16, d_u32, ir3::DataType::U32, s_n));
+                        record_alu_write(out_r);
+                        return;
+                    }
                     RegMask avoid = mask_for_reg(src1);
                     if (!is_imm) avoid.or_with(mask_for_reg(src2_gpr));
                     const bool need_tmp = mask_for_reg(out_r).intersects(avoid);
                     const ir3::Reg sd = need_tmp ? alloc_temp_scalar(out_r.is_half()) : out_r;
                     std::vector<ir3::Reg> srcs = {src1};
                     if (!is_imm) srcs.push_back(src2_gpr);
-                    const ir3::SyncFlags s_sh = prepare_cat56_reads(srcs);
+                    const ir3::SyncFlags s_sh = prepare_shfl_reads(srcs, !is_imm, src2_gpr);
                     out_shader->code.push_back(ir3::emit_shfl(
                         mode, sd, src1, is_imm ? src2_imm_or_reg : src2_gpr.encoded_id(),
                         is_imm, shfl_dt, s_sh));
@@ -11618,6 +11668,8 @@ bool compile_ir3_impl(SnapFunction fn,
                         const RegMask base_busy =
                             inst_live_mask[cur_idx].combined(cur_inst_const_mask).combined(cur_inst_temp_mask);
                         const uint32_t free_w = count_free_scalars(base_busy.combined(batch_dst_mask), dst_h);
+                        const uint32_t free_full =
+                            (!is_k && dst_h) ? count_free_scalars(base_busy.combined(batch_dst_mask), false) : 192u;
                         const uint32_t per_ch_temps = has_fill_op ? 2u : 1u;
                         for (uint32_t b = 1u; b < 4u && (idx + b) < fn.insts.size(); ++b) {
                             if (inst_to_bb[idx + b] != cur_bb_idx) break;
@@ -11649,6 +11701,7 @@ bool compile_ir3_impl(SnapFunction fn,
                             const RegMask cdm = mask_for_reg(cdp->reg);
                             if (batch_dst_mask.intersects(cdm)) break;
                             if (free_w < (batch_n + 1u) * per_ch_temps + 8u) break;
+                            if (!is_k && dst_h && free_full < (batch_n + 1u) * 2u + 8u) break;
                             b_ins[batch_n] = &cand;
                             b_dst[batch_n] = cdp->reg;
                             b_ids[batch_n] = cand.id;
@@ -11746,17 +11799,63 @@ bool compile_ir3_impl(SnapFunction fn,
                                 record_alu_write(ok32);
                             }
                             const ir3::Reg cond_w = dst_h ? coerce_reg_width(ok32, ValueType::U16) : ok32;
-                            for (uint32_t b = 0u; b < batch_n; ++b) {
-                                sh_res[b] = alloc_temp_scalar(dst_h);
-                                emit_shfl_safe(is_up ? 2u : 3u, sh_res[b], vals[b], 0u, false, d31);
-                            }
-                            if (has_fill_op) {
+                            if (dst_h && batch_n > 1u) {
+                                // Batched dynamic-delta U16 -> U32 shuffle: widen all batch_n
+                                // channels upfront, issue shfl.*.u32 back-to-back, and narrow with
+                                // a single (ss) barrier, reusing the same 2*batch_n full temps for
+                                // both main and fill phases to stay well inside FD750 occupancy.
+                                std::array<ir3::Reg, 4> w_in{};
+                                std::array<ir3::Reg, 4> w_out{};
                                 for (uint32_t b = 0u; b < batch_n; ++b) {
-                                    fallback_v[b] = alloc_temp_scalar(dst_h);
-                                    emit_shfl_safe(is_up ? 3u : 2u, fallback_v[b], fills[b], 0u, false, comp_r);
+                                    w_in[b] = alloc_temp_scalar(false);
+                                    w_out[b] = alloc_temp_scalar(false);
+                                }
+                                auto run_u16_dyn_batch = [&](uint8_t mode,
+                                                             const std::array<ir3::Reg, 4>& src_h,
+                                                             ir3::Reg delta_r,
+                                                             std::array<ir3::Reg, 4>& dst_h_arr) {
+                                    for (uint32_t b = 0u; b < batch_n; ++b) {
+                                        const ir3::SyncFlags s_w = prepare_reads({src_h[b]}, 3u);
+                                        out_shader->code.push_back(ir3::emit_mov_gpr(
+                                            w_in[b], ir3::DataType::U32, src_h[b], ir3::DataType::U16, s_w));
+                                        record_alu_write(w_in[b]);
+                                    }
+                                    for (uint32_t b = 0u; b < batch_n; ++b) {
+                                        const ir3::SyncFlags s_sh =
+                                            prepare_shfl_reads({w_in[b], delta_r}, (b == 0u), delta_r);
+                                        out_shader->code.push_back(ir3::emit_shfl(
+                                            mode, w_out[b], w_in[b], delta_r.encoded_id(), false,
+                                            ir3::DataType::U32, s_sh));
+                                        record_alu_write(w_out[b], HazardKind::Ss);
+                                        ++out_shader->stats.int_ops;
+                                    }
+                                    for (uint32_t b = 0u; b < batch_n; ++b) {
+                                        dst_h_arr[b] = alloc_temp_scalar(true);
+                                        const ir3::SyncFlags s_n = prepare_reads({w_out[b]}, 3u);
+                                        out_shader->code.push_back(ir3::emit_mov_gpr(
+                                            dst_h_arr[b], ir3::DataType::U16, w_out[b], ir3::DataType::U32, s_n));
+                                        record_alu_write(dst_h_arr[b]);
+                                    }
+                                };
+                                run_u16_dyn_batch(is_up ? 2u : 3u, vals, d31, sh_res);
+                                if (has_fill_op) {
+                                    run_u16_dyn_batch(is_up ? 3u : 2u, fills, comp_r, fallback_v);
+                                } else {
+                                    for (uint32_t b = 0u; b < batch_n; ++b) fallback_v[b] = vals[b];
                                 }
                             } else {
-                                for (uint32_t b = 0u; b < batch_n; ++b) fallback_v[b] = vals[b];
+                                for (uint32_t b = 0u; b < batch_n; ++b) {
+                                    sh_res[b] = alloc_temp_scalar(dst_h);
+                                    emit_shfl_safe(is_up ? 2u : 3u, sh_res[b], vals[b], 0u, false, d31);
+                                }
+                                if (has_fill_op) {
+                                    for (uint32_t b = 0u; b < batch_n; ++b) {
+                                        fallback_v[b] = alloc_temp_scalar(dst_h);
+                                        emit_shfl_safe(is_up ? 3u : 2u, fallback_v[b], fills[b], 0u, false, comp_r);
+                                    }
+                                } else {
+                                    for (uint32_t b = 0u; b < batch_n; ++b) fallback_v[b] = vals[b];
+                                }
                             }
                             for (uint32_t b = 0u; b < batch_n; ++b) {
                                 const ir3::SyncFlags s_sel = prepare_reads({sh_res[b], cond_w, fallback_v[b]}, 3u);
@@ -14226,15 +14325,15 @@ bool compile_ir3_impl(SnapFunction fn,
                     }
                 } else if (ins.op == Op::TexFetchEx) {
                     const bool is_msaa = ins.flag;
-                    const bool is_plain_1d_isam = (dim == 1u && !is_array && !is_msaa && !has_lod);
                     size_t pos = 0u;
                     std::vector<ir3::Reg> s1;
                     for (uint8_t k = 0u; k < dim && pos < op_limit; ++k) {
                         s1.push_back(load_as_u32(ins.operands[pos++]));
                     }
-                    // A750 hardware requires y = 0 immediately after x and BEFORE array_slice for 1D isaml
-                    // and 1DArray isam/isaml (only plain non-array LOD-0 `isam.1d` omits y).
-                    if (dim == 1u && !is_plain_1d_isam) {
+                    // A750 hardware requires y = 0 immediately after x and BEFORE array_slice for all 1D
+                    // isam/isaml (always emit normal bit 18 = 0 `isam` with padded y = 0, matching Mesa
+                    // `ir3_compiler_nir.c:3894`).
+                    if (dim == 1u) {
                         if (!is_bindless && !is_array && !is_msaa && has_lod && op_limit == 3u) {
                             ++pos; // Skip pre-padded zero operand emitted by legacy 1D reader path.
                         }
@@ -14256,7 +14355,7 @@ bool compile_ir3_impl(SnapFunction fn,
                         desc.src2 = pack_full_vec({lod_r}, ir3::DataType::U32);
                     } else {
                         desc.opc = 0x00u; // isam
-                        desc.is_1d_isam = is_plain_1d_isam;
+                        desc.is_1d_isam = false;
                     }
                     desc.has_src1 = !s1.empty();
                     if (!s1.empty()) desc.src1 = pack_full_vec(s1, ir3::DataType::U32);

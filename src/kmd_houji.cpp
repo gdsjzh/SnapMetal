@@ -633,6 +633,9 @@ using FnIOConnectUnmapMemory64 = kern_return_t (*)(uint32_t connect, uint32_t me
 using FnIOServiceGetMatchingService = uint32_t (*)(uint32_t mainPort, const void* matching);
 using FnIOServiceMatching = const void* (*)(const char* name);
 using FnIOObjectRelease = kern_return_t (*)(uint32_t object);
+using FnIORegistryEntryGetProperty = kern_return_t (*)(uint32_t entry, const char* propertyName,
+                                                       char* buffer, uint32_t* size);
+using FnIORegistryEntryFromPath = uint32_t (*)(uint32_t mainPort, const char* path);
 
 struct IoKitApi {
     void* lib = nullptr;
@@ -644,6 +647,8 @@ struct IoKitApi {
     FnIOServiceGetMatchingService get_matching = nullptr;
     FnIOServiceMatching matching = nullptr;
     FnIOObjectRelease release_obj = nullptr;
+    FnIORegistryEntryGetProperty reg_get_prop = nullptr;
+    FnIORegistryEntryFromPath reg_from_path = nullptr;
     bool ok = false;
 };
 
@@ -670,6 +675,10 @@ const IoKitApi& iokit_api() {
             dlsym(a.lib, "IOServiceGetMatchingService"));
         a.matching = reinterpret_cast<FnIOServiceMatching>(dlsym(a.lib, "IOServiceMatching"));
         a.release_obj = reinterpret_cast<FnIOObjectRelease>(dlsym(a.lib, "IOObjectRelease"));
+        a.reg_get_prop = reinterpret_cast<FnIORegistryEntryGetProperty>(
+            dlsym(a.lib, "IORegistryEntryGetProperty"));
+        a.reg_from_path = reinterpret_cast<FnIORegistryEntryFromPath>(
+            dlsym(a.lib, "IORegistryEntryFromPath"));
         a.ok = (a.service_open && a.service_close && a.call_struct && a.map_mem64 && a.unmap_mem64);
         return a;
     }();
@@ -677,9 +686,11 @@ const IoKitApi& iokit_api() {
 }
 
 inline constexpr uint32_t kSnapIoMapAnywhere = 0x00000001u;
-// XNU IOKit cache modes: 0x100=Inhibit, 0x200=WriteThru, 0x400=WriteCombine, 0x500=Copyback.
-inline constexpr uint32_t kSnapIoMapInhibitCache = 0x00000100u;
-inline constexpr uint32_t kSnapIoMapWriteCombineCache = 0x00000400u;
+// XNU IOKit cache modes (IOMapTypes.h): 0x100=Inhibit (Device-nGnRnE), 0x200=WriteThru,
+// 0x300=Copyback (Normal WB), 0x400=WriteCombine (Device-GRE — faults on ARM64 DC ZVA!),
+// 0x500=CopybackInner.
+inline constexpr uint32_t kSnapIoMapCopybackCache = 0x00000300u;
+inline thread_local bool g_last_iokit_cpu_map_was_wb = true;
 inline constexpr kern_return_t kSnapIoReturnNotOpen = static_cast<kern_return_t>(0xe00002cdu);
 inline constexpr kern_return_t kSnapIoReturnNotPermitted = static_cast<kern_return_t>(0xe00002e2u);
 inline constexpr kern_return_t kSnapIoReturnUnsupported = static_cast<kern_return_t>(0xe00002c7u);
@@ -707,6 +718,12 @@ public:
                     uint64_t* out_bytes,
                     uint32_t* out_token) override;
     bool bo_cpu_unmap(uint64_t handle, uint32_t token, void* ptr) override;
+    [[nodiscard]] bool bo_cpu_map_is_cacheable() const noexcept override {
+        // IOKitKmdTransport::bo_cpu_map() ALWAYS maps ARM64 Normal Write-Back Copyback DRAM
+        // (0x301 kIOMapCopybackCache or 0x001 default managed RAM). Return true unconditionally
+        // instead of reading a non-atomic shared global that starts false before first map.
+        return true;
+    }
     bool bo_free(uint64_t handle) override;
     bool submit(const AbiSubmit& req, AbiSubmitReply* out) override;
     bool wait_fence(const AbiWaitFence& req) override;
@@ -911,12 +928,14 @@ bool IOKitKmdTransport::bo_cpu_map(uint64_t handle,
 
     mach_vm_address_t address = 0;
     mach_vm_size_t length = 0;
-    // Try Write-Combined first (pool BOs), then kIOMapAnywhere (system BOs where the kernel sets
-    // the descriptor's own Write-Combined attribute), then kIOMapInhibitCache (physical spans).
-    static constexpr uint32_t kMapOptions[3] = {
-        kSnapIoMapAnywhere | kSnapIoMapWriteCombineCache,
+    // Always map CPU-visible Metal BOs as Normal Write-Back Copyback (0x301) first, then default
+    // (0x001 for managed XNU RAM BOs). Never pass kIOMapWriteCombineCache (0x401, Device-GRE) or
+    // kIOMapInhibitCache (0x101, Device-nGnRnE), because IOUserClient::mapClientMemory64 overwrites
+    // the kernel's low-12-bit cache mode with userspace options and ARM64 Device memory raises
+    // EXC_ARM_DA_ALIGN (SIGBUS) on standard memset/bzero (DC ZVA) or unaligned accesses.
+    static constexpr uint32_t kMapOptions[2] = {
+        kSnapIoMapAnywhere | kSnapIoMapCopybackCache,
         kSnapIoMapAnywhere,
-        kSnapIoMapAnywhere | kSnapIoMapInhibitCache,
     };
     kern_return_t map_kr = kSnapIoReturnNotOpen;
     for (uint32_t options : kMapOptions) {
@@ -934,6 +953,10 @@ bool IOKitKmdTransport::bo_cpu_map(uint64_t handle,
         last_status_.store(static_cast<int32_t>(map_kr), std::memory_order_relaxed);
         return false;
     }
+    // Both kIOMapAnywhere|kIOMapCopybackCache (0x301) and fallback kIOMapAnywhere (0x001, XNU
+    // default cache mode 0 on managed DRAM) map ARM64 Normal Write-Back Copyback memory, so CPU
+    // dcache maintenance (dc cvac / dc civac) is ALWAYS required on non-coherent GPU mappings!
+    g_last_iokit_cpu_map_was_wb = true;
     last_status_.store(static_cast<int32_t>(map_kr), std::memory_order_relaxed);
     *out_ptr = reinterpret_cast<void*>(static_cast<uintptr_t>(address));
     *out_bytes = static_cast<uint64_t>(length);
@@ -1046,12 +1069,47 @@ void emit_iokit_metal_row(uint32_t service_port, uint8_t row, const char* text) 
     emit_iokit_marker(service_port, 0x8000u);
 }
 
+uint32_t read_iokit_probe_mode(uint32_t service_port) noexcept {
+    const IoKitApi& api = iokit_api();
+    if (!api.reg_get_prop) {
+        return 0u;
+    }
+    auto try_entry = [&](uint32_t entry, uint32_t* out_mode) -> bool {
+        if (!entry) return false;
+        uint32_t val = 0u;
+        uint32_t sz = sizeof(val);
+        const kern_return_t kr =
+            api.reg_get_prop(entry, "HoujiProbeMode", reinterpret_cast<char*>(&val), &sz);
+        if (kr == KERN_SUCCESS && sz >= sizeof(val)) {
+            *out_mode = val;
+            return true;
+        }
+        return false;
+    };
+    uint32_t mode = 0u;
+    if (service_port != 0u && try_entry(service_port, &mode)) {
+        return mode;
+    }
+    if (api.reg_from_path) {
+        static uint32_t res_port = api.reg_from_path(0u, "IOService:/IOResources");
+        if (res_port != 0u && try_entry(res_port, &mode)) {
+            return mode;
+        }
+    }
+    return 0u;
+}
+
 #else
 
 void emit_iokit_metal_row(uint32_t service_port, uint8_t row, const char* text) noexcept {
     (void)service_port;
     (void)row;
     (void)text;
+}
+
+uint32_t read_iokit_probe_mode(uint32_t service_port) noexcept {
+    (void)service_port;
+    return 0u;
 }
 
 #endif

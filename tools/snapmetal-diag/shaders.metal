@@ -317,3 +317,253 @@ kernel void cs_long_jump_test(texture2d<half, access::write> dst [[texture(0)]],
     dst.write(half4(half(acc), half(0.4), half(0.2), half(1.0)), gid);
 }
 
+// ============================================================================
+// D01..D07: Full-Buffer CPU-Reference Regression & Diagnostics Suite
+// ============================================================================
+
+struct D01Pixel {
+    half4 color;
+};
+
+struct D01BlurUniforms {
+    ushort2 slice_size;
+    short2  axis;
+    uint2   tex_size;
+    float   weights[11];
+};
+
+// D01: Separable X/Y blur using explicit imageblock + dynamic UBO slice_size where
+// LocalSize < slice_size (reproduces Opt 4B-2 column-drop vertical-stripe bug!).
+kernel void cs_d01_sep_blur_ib(imageblock<D01Pixel, imageblock_layout_explicit> ib,
+                               texture2d<half, access::read> src [[texture(0)]],
+                               texture2d<half, access::write> dst [[texture(1)]],
+                               constant D01BlurUniforms &u [[buffer(0)]],
+                               ushort2 tid [[thread_position_in_threadgroup]],
+                               ushort2 tgSize [[threads_per_threadgroup]],
+                               ushort2 tgPos [[threadgroup_position_in_grid]]) {
+    ushort2 origin = tgPos * u.slice_size;
+    for (ushort ly = tid.y; ly < u.slice_size.y; ly += tgSize.y) {
+        for (ushort lx = tid.x; lx < u.slice_size.x; lx += tgSize.x) {
+            int2 p = int2(origin) + int2(lx, ly);
+            float4 acc = float4(0.0);
+            for (int k = -5; k <= 5; ++k) {
+                int2 sp = clamp(p + int2(u.axis) * k, int2(0), int2(u.tex_size) - int2(1));
+                acc += u.weights[k + 5] * float4(src.read(uint2(sp)));
+            }
+            threadgroup_imageblock D01Pixel *slot = ib.data(ushort2(lx, ly));
+            slot->color = half4(acc);
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if ((tid.x | tid.y) == 0u) {
+        dst.write(ib.slice(ib.data(ushort2(0, 0))->color, u.slice_size), origin);
+    }
+}
+
+struct D02SimdUniforms {
+    short2  src_offset;
+    short2  fill_offset;
+    ushort  horiz;
+    half    gain;
+    ushort2 tex_size;
+};
+
+// D02 (Compute): Dynamic-delta half4 simd_shuffle_and_fill_down + transposed imageblock write
+// (exact shape of QuartzCore compute_simd_blur_23!).
+kernel void cs_d02_simd_blur_half4(imageblock<D01Pixel, imageblock_layout_explicit> ib,
+                                   texture2d<half, access::read> src [[texture(0)]],
+                                   texture2d<half, access::write> dst [[texture(1)]],
+                                   constant D02SimdUniforms &u [[buffer(0)]],
+                                   constant half *weights [[buffer(1)]],
+                                   ushort2 tgPos [[threadgroup_position_in_grid]],
+                                   ushort2 tid [[thread_position_in_threadgroup]],
+                                   ushort simd_lane [[thread_index_in_simdgroup]],
+                                   ushort simd_group [[simdgroup_index_in_threadgroup]]) {
+    ushort2 local_xy = (u.horiz != 0u) ? ushort2(simd_lane, simd_group) : ushort2(simd_group, simd_lane);
+    ushort2 tile_origin = tgPos * ushort2(32u, 32u);
+    short2 p0 = u.src_offset + short2(tile_origin) + short2(local_xy);
+    half4 v0 = src.read(ushort2(p0));
+    half4 v1 = src.read(ushort2(p0 + u.fill_offset));
+    half4 acc = half4(0.0h);
+    for (ushort i = 0u; i < 23u; ++i) {
+        half4 s = simd_shuffle_and_fill_down(v0, v1, i, 32u);
+        acc = fma(half4(weights[i]), s, acc);
+    }
+    half4 out_c = half4(acc.rgb * u.gain, acc.a);
+    threadgroup_imageblock D01Pixel *slot = ib.data(local_xy);
+    slot->color = out_c;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if ((tid.x | tid.y) == 0u) {
+        dst.write(ib.slice(ib.data(ushort2(0, 0))->color, ushort2(32u, 32u)), tile_origin);
+    }
+}
+
+// D02 (Tile): Dynamic-delta half4 simd_shuffle_and_fill_down writing implicit GMEM imageblock
+// (exact shape of QuartzCore tile_simd_blur_23!).
+kernel void ts_d02_simd_blur_half4(imageblock<TileImg, imageblock_layout_implicit> img,
+                                   texture2d<half, access::read> src [[texture(0)]],
+                                   constant D02SimdUniforms &u [[buffer(0)]],
+                                   constant half *weights [[buffer(1)]],
+                                   ushort2 tgPos [[threadgroup_position_in_grid]],
+                                   ushort2 tgSize [[threads_per_threadgroup]],
+                                   ushort simd_lane [[thread_index_in_simdgroup]],
+                                   ushort simd_group [[simdgroup_index_in_threadgroup]]) {
+    ushort2 local_xy = (u.horiz != 0u) ? ushort2(simd_lane, simd_group) : ushort2(simd_group, simd_lane);
+    short2 p0 = u.src_offset + short2(tgPos * tgSize) + short2(local_xy);
+    half4 v0 = src.read(ushort2(p0));
+    half4 v1 = src.read(ushort2(p0 + u.fill_offset));
+    half4 acc = half4(0.0h);
+    for (ushort i = 0u; i < 23u; ++i) {
+        half4 s = simd_shuffle_and_fill_down(v0, v1, i, 32u);
+        acc = fma(half4(weights[i]), s, acc);
+    }
+    TileImg px;
+    px.color = half4(acc.rgb * u.gain, acc.a);
+    img.write(px, local_xy);
+}
+
+// D03: Spatially varying non-uniform pattern FS + tile_average_luma_quad tile shader.
+fragment float4 fs_d03_pattern(VsOut in [[stage_in]],
+                               constant uint2 &dims [[buffer(0)]]) {
+    uint x = uint(in.pos.x);
+    uint y = uint(in.pos.y);
+    float fx = float(x) / float(max(dims.x, 1u));
+    float fy = float(y) / float(max(dims.y, 1u));
+    float chk = (((x >> 2u) ^ (y >> 2u)) & 1u) ? 0.25f : 0.0f;
+    float r = clamp(0.15f + 0.60f * fx + chk, 0.0f, 1.0f);
+    float g = clamp(0.10f + 0.65f * fy + 0.15f * float((x + y) & 3u) / 3.0f, 0.0f, 1.0f);
+    float b = clamp(0.20f + 0.55f * (1.0f - fx) * (0.5f + 0.5f * fy), 0.0f, 1.0f);
+    float a = (((x >> 3u) + (y >> 3u)) & 1u) ? 1.0f : 0.0f;
+    return float4(r, g, b, a);
+}
+
+kernel void ts_d03_avg_luma_quad(imageblock<TileImg, imageblock_layout_implicit> img,
+                                 constant uint2 &dims [[buffer(0)]],
+                                 device float2 *outQuads [[buffer(1)]],
+                                 ushort qlane [[thread_index_in_quadgroup]],
+                                 ushort2 tid [[thread_position_in_threadgroup]],
+                                 ushort2 tgid [[threadgroup_position_in_grid]],
+                                 ushort2 tgSize [[threads_per_threadgroup]]) {
+    uint2 gid = uint2(tgid) * uint2(tgSize) + uint2(tid);
+    TileImg px = img.read(tid);
+    half4 c = px.color;
+    float luma = dot(float3(c.rgb), float3(0.2126f, 0.7152f, 0.0722f));
+    float alpha = float(c.a);
+    float l1 = luma + quad_shuffle_xor(luma, 1u);
+    float lsum = l1 + quad_shuffle_xor(l1, 2u);
+    float a1 = alpha + quad_shuffle_xor(alpha, 1u);
+    float asum = a1 + quad_shuffle_xor(a1, 2u);
+    if (qlane == 0u && gid.x < dims.x && gid.y < dims.y) {
+        uint qx = gid.x >> 1u;
+        uint qy = gid.y >> 1u;
+        outQuads[qy * (dims.x >> 1u) + qx] = float2(lsum * 0.25f, asum * 0.25f);
+    }
+}
+
+// D04: Liquid Glass "More Tinted" (explicit level(lod) mip sampling + blur_fill darken/lighten/normal
+//      + 4x4 face_cm color matrix + MTLFunctionConstantValues specialization isolation).
+constant bool fc_d04_more_tinted [[function_constant(0)]];
+constant bool fc_d04_apply_cm    [[function_constant(1)]];
+
+struct D04GlassUniforms {
+    uint2  dims;
+    float  base_lod_scale;
+    float  blur_fill_lod;
+    float  darken_opacity;
+    float  lighten_opacity;
+    float  normal_opacity;
+    float  pad0;
+    float4 cm_r;
+    float4 cm_g;
+    float4 cm_b;
+    float4 cm_bias;
+};
+
+fragment float4 fs_d04_liquid_glass(VsOut in [[stage_in]],
+                                    texture2d<half, access::sample> backdrop [[texture(0)]],
+                                    sampler smp [[sampler(0)]],
+                                    constant D04GlassUniforms &u [[buffer(0)]]) {
+    float2 uv = (floor(in.pos.xy) + 0.5f) / float2(u.dims);
+    float base_lod = clamp(uv.x * u.base_lod_scale, 0.0f, 4.0f);
+    float4 base_c = float4(backdrop.sample(smp, uv, level(base_lod)));
+    float3 rgb = base_c.rgb;
+    if (fc_d04_more_tinted) {
+        float3 fill = float4(backdrop.sample(smp, uv, level(u.blur_fill_lod))).rgb;
+        rgb = mix(rgb, min(rgb, fill), u.darken_opacity);
+        rgb = mix(rgb, max(rgb, fill), u.lighten_opacity);
+        rgb = mix(rgb, fill, u.normal_opacity);
+    }
+    if (fc_d04_apply_cm) {
+        float4 c4 = float4(rgb, 1.0f);
+        rgb = float3(dot(u.cm_r, c4), dot(u.cm_g, c4), dot(u.cm_b, c4)) + u.cm_bias.rgb;
+    }
+    return float4(clamp(rgb, 0.0f, 1.0f), 1.0f);
+}
+
+// D05: Multi-bin GMEM Tile Writeback Seam Test (global pixel-index transform + ColorStore).
+fragment float4 fs_d05_seed(VsOut in [[stage_in]],
+                            constant uint2 &dims [[buffer(0)]]) {
+    uint x = uint(in.pos.x);
+    uint y = uint(in.pos.y);
+    float r = float(x) / float(dims.x);
+    float g = float(y) / float(dims.y);
+    float b = float((x ^ y) & 255u) / 255.0f;
+    return float4(r, g, b, 1.0f);
+}
+
+kernel void ts_d05_multi_bin_wb(imageblock<TileImg, imageblock_layout_implicit> img,
+                                constant uint2 &dims [[buffer(0)]],
+                                ushort2 tid [[thread_position_in_threadgroup]],
+                                ushort2 tgid [[threadgroup_position_in_grid]],
+                                ushort2 tgSize [[threads_per_threadgroup]]) {
+    uint2 gid = uint2(tgid) * uint2(tgSize) + uint2(tid);
+    TileImg px = img.read(tid);
+    float3 c = float3(px.color.rgb);
+    float tag = float(((gid.x >> 5u) * 7u + (gid.y >> 5u) * 13u) & 31u) / 64.0f;
+    px.color = half4(half(c.r * 0.5f + tag),
+                     half(c.g * 0.5f + 0.25f),
+                     half(1.0f - c.b * 0.5f),
+                     half(1.0h));
+    img.write(px, tid);
+}
+
+// D06: Compute 2x2 mipmap downsample + explicit-LOD variable blur fragment pass.
+kernel void cs_d06_mip_downsample(texture2d<half, access::read> src [[texture(0)]],
+                                  texture2d<half, access::write> dst [[texture(1)]],
+                                  uint2 gid [[thread_position_in_grid]]) {
+    if (gid.x >= dst.get_width() || gid.y >= dst.get_height()) return;
+    uint2 p = gid * 2u;
+    float4 c00 = float4(src.read(p + uint2(0u, 0u)));
+    float4 c10 = float4(src.read(p + uint2(1u, 0u)));
+    float4 c01 = float4(src.read(p + uint2(0u, 1u)));
+    float4 c11 = float4(src.read(p + uint2(1u, 1u)));
+    dst.write(half4((c00 + c10 + c01 + c11) * 0.25f), gid);
+}
+
+fragment float4 fs_d06_var_blur_lod(VsOut in [[stage_in]],
+                                    texture2d<half, access::sample> mipTex [[texture(0)]],
+                                    sampler smp [[sampler(0)]],
+                                    constant uint2 &dims [[buffer(0)]]) {
+    float2 uv = (floor(in.pos.xy) + 0.5f) / float2(dims);
+    float lod = clamp(4.0f * uv.x, 0.0f, 4.0f);
+    return float4(mipTex.sample(smp, uv, level(lod)));
+}
+
+// D07: ISA BO Slab Stress — 64+ distinct specialized pipelines via function_constant salt.
+constant uint fc_d07_salt  [[function_constant(10)]];
+constant bool fc_d07_heavy [[function_constant(11)]];
+
+kernel void cs_d07_slab_stress(device uint *outBuf [[buffer(0)]],
+                               uint tid [[thread_position_in_grid]]) {
+    uint h = (fc_d07_salt * 0x9e3779b1u) ^ (tid * 0x85ebca6bu);
+    if (fc_d07_heavy) {
+        uint x = h;
+        for (uint i = 0u; i < 64u; ++i) {
+            x = (x * 1664525u + 1013904223u) ^ (x >> 13u);
+        }
+        h ^= (x & 0xffu);
+    }
+    outBuf[fc_d07_salt * 64u + tid] = h;
+}
+
+

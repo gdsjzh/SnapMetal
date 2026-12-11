@@ -4054,12 +4054,16 @@ bool DynamicLibraryStore::serialize_to_file(const std::string& path,
     w.write_u32(static_cast<uint32_t>(names.size()));
     for (const auto& name : names) {
         const auto& e = exports_.at(name);
+        const uint8_t* bc_ptr = entry_bitcode_data(e);
+        const size_t bc_sz = entry_bitcode_size(e);
         w.write_string(e.name);
         w.write_u8(static_cast<uint8_t>(e.stage));
         w.write_u8(e.raw_type);
         w.write_bytes(e.hash.data(), e.hash.size());
-        w.write_u64(static_cast<uint64_t>(e.bitcode.size()));
-        w.write_bytes(e.bitcode.data(), e.bitcode.size());
+        w.write_u64(static_cast<uint64_t>(bc_sz));
+        if (bc_ptr && bc_sz > 0u) {
+            w.write_bytes(bc_ptr, bc_sz);
+        }
     }
     w.write_u64(static_cast<uint64_t>(archive_bytes.size()));
     w.write_bytes(archive_bytes.data(), archive_bytes.size());
@@ -4097,14 +4101,54 @@ bool DynamicLibraryStore::load_from_file(const std::string& path, std::string* o
     }
 
     ByteReader r(buf.data(), buf.size());
-    uint32_t magic = 0u, version = 0u, fn_count = 0u;
+    uint32_t magic = 0u;
+    if (!r.read_u32(&magic)) {
+        if (out_error) *out_error = "Truncated dynamic library header";
+        return false;
+    }
+
+    // Support native Apple MTLB dynamic libraries (e.g. CoreImage.metallib, MTLB type=2,
+    // raw_type=3) and universal fat 0xCAFEBABE / 0xCAFEBABF containers in addition to SMDL.
+    if (magic != kMagic) {
+        const bool is_mtlb = (buf[0] == 'M' && buf[1] == 'T' && buf[2] == 'L' && buf[3] == 'B');
+        const bool is_fat = (buf[0] == 0xcau && buf[1] == 0xfeu && buf[2] == 0xbau &&
+                             (buf[3] == 0xbeu || buf[3] == 0xbfu));
+        const bool is_macho = (magic == 0xfeedfacfu);
+        if (!is_mtlb && !is_fat && !is_macho) {
+            if (out_error) *out_error = "Invalid SMDL or MTLB dynamic library magic";
+            return false;
+        }
+        compiler::MetallibArchive arch{};
+        std::string parse_err;
+        if (!compiler::MetallibReader::parse_zero_copy(buf.data(), buf.size(), &arch, &parse_err)) {
+            if (out_error) {
+                *out_error = parse_err.empty() ? "Failed parsing MTLB dynamic library" : parse_err;
+            }
+            return false;
+        }
+        std::unordered_map<std::string, compiler::MetallibEntry> loaded;
+        loaded.reserve(arch.entries.size());
+        for (auto& e : arch.entries) {
+            if (e.name.empty()) continue;
+            std::string key = e.name;
+            loaded[std::move(key)] = std::move(e);
+        }
+        install_name_ = !arch.install_name.empty() ? std::move(arch.install_name) : path;
+        label_.clear();
+        exports_ = std::move(loaded);
+        backing_blob_ = std::move(arch.backing_blob);
+        archive_.clear();
+        return true;
+    }
+
+    uint32_t version = 0u, fn_count = 0u;
     std::string inst_name, lbl;
-    if (!r.read_u32(&magic) || !r.read_u32(&version) || !r.read_string(&inst_name) ||
+    if (!r.read_u32(&version) || !r.read_string(&inst_name) ||
         !r.read_string(&lbl) || !r.read_u32(&fn_count)) {
         if (out_error) *out_error = "Truncated SMDL header";
         return false;
     }
-    if (magic != kMagic || version != kVersion) {
+    if (version != kVersion) {
         if (out_error) *out_error = "Invalid SMDL magic or version";
         return false;
     }
@@ -4144,6 +4188,7 @@ bool DynamicLibraryStore::load_from_file(const std::string& path, std::string* o
     install_name_ = std::move(inst_name);
     label_ = std::move(lbl);
     exports_ = std::move(loaded);
+    backing_blob_.reset();
     archive_.clear();
     (void)archive_.load_from_bytes(arch_bytes.data(), arch_bytes.size(), nullptr);
     return true;

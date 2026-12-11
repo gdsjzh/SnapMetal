@@ -1,4 +1,25 @@
-# 05. SnapMetal Milestone Status (`v0.1-alpha` — `adreno750`)
+# 05. SnapMetal Milestone Status (`v0.2-alpha` — `adreno750`)
+
+## Completed in `v0.2-alpha` (`adreno750` Primary Branch)
+
+- [x] **Source ↔ device parity**: `scripts/build-and-package-snapmetal.py --bundle-only` on this tree reproduces the exact code-signing CDHashes of the SnapMetal bundle running on the reference Xiaomi 14 build:
+  - `libsnapmetal.dylib` = `4ac2fecb3148db7f04227222d0c568a67854bf1a`
+  - `NativeAdrenoMetal` (bundle executable) = `6e5df5059808d7404029f75aacf9f1d2f5a678f7`
+  - `libhouji_display.dylib` = `1e973fa8f44ebc7ec8fd43724a80857fd631c85a`
+- [x] **Verified on device** (user-confirmed or confirmed by device logs):
+  - Per-render-pass PM4 buffer grows dynamically (512 KiB → 8 MiB) with a multi-bin IB2 guard — fixes Compass corruption and `Pm4Overflow`.
+  - Separate writable `safe_sink_bo_` (the zero page `safe_zero_bo_` stays read-only) — fixes Safari black pages and SMMU write faults.
+  - `b3a8` two-plane (color + alpha) surfaces: 64-byte-aligned plane 1, per-command-buffer re-unpack for `seed == 0` surfaces, alpha plane carried through texture views — fixes Safari black buttons, scroll misplacement and bottom color bars.
+  - XR10 `xr10_bgr32_a8_unpack/pack` no longer emit Cat6 `type=7` loads (now `ldg.u32` + shifts).
+  - BO CPU mappings prefer `0x301` (copy-back) with `0x001` fallback (`0x401`/`0x101` removed), with `dc cvac` for non-coherent CPU writes — ends a `backboardd` `SIGBUS` boot loop.
+  - Device-specific (`src/ios/houji_display_hooks.mm` → `libhouji_display.dylib`, Xiaomi 14 only): display corner radius (41.333 pt) and Dynamic Island geometry.
+- [x] **Included, not yet individually verified on device**: Cat5 `isam` bit 18 fix; U16 `shfl.up/down` widening; `fixed_frag_lph_cph` parse cache and `apply_color_opcode` constant folding; BO reclamation with high-water-mark `dc civac`; bindless slot refresh on `replace_region` orphaning; background BO reaper; `SnapCommandQueue` worker self-destruct use-after-free fix; private intermediate textures default to non-UBWC; CoreImage dynamic-library (`MTLLibraryTypeDynamic`) support; per-pipeline `GRAS_SC_CNTL.SINGLE_PRIM_MODE`.
+
+## Known Issues in `v0.2-alpha`
+
+- [ ] **Liquid Glass black blocks / jagged black stripes** during glass morphing and app launch. Persists with every runtime safety switch tested on device (sysmem-only, no VSC/SDS, full barriers, no UBWC, synchronous command buffers, forced D-cache flush). Under investigation.
+- [ ] Odd-width private texture readback (`blit_copy_texture_to_buffer`) can fault on an unaligned copy (`SIGBUS`).
+- [ ] Sysmem `fb_fetch` pipelines use `GRAS_SC_CNTL.SINGLE_PRIM_MODE = FLUSH_PER_OVERLAP`; sysmem feedback loops likely need `FLUSH_PER_OVERLAP_AND_OVERWRITE`. Under investigation.
 
 ## Completed in `v0.1-alpha` (`adreno750` Primary Branch)
 

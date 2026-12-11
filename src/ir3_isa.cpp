@@ -465,7 +465,7 @@ std::string disassemble(Insn word) {
         const bool is_shadow = (word & (1ull << 50)) != 0;
         const bool is_bindless = (word & (1ull << 51)) != 0;
         const bool has_off = (word & (1ull << 52)) != 0;
-        const bool is_1d_isam = (opc == 0x00u) && ((word & (1ull << 18)) == 0);
+        const bool is_1d_isam = (opc == 0x00u) && ((word & (1ull << 18)) != 0);
         const char* base_mnem = nullptr;
         switch (opc) {
             case 0x00u: base_mnem = "isam"; break;

@@ -1,6 +1,6 @@
 # 06. Complete Build, Packaging, Deployment & Usage Guide
 
-This guide walks through every step required to build, test, cross-compile, package, deploy, and benchmark **SnapMetal (`v0.1-alpha`, branch `adreno750`)** from a fresh clone.
+This guide walks through every step required to build, test, cross-compile, package, deploy, and benchmark **SnapMetal (`v0.2-alpha`, branch `adreno750`)** from a fresh clone.
 
 > **Recommended**: Because GPU driver bring-up involves cross-compilation, kernel ABI verification, shader disassembly, and hardware telemetry analysis, we strongly recommend working with a **capable reasoning/thinking model paired with an AI coding harness** (see [`AGENTS.md`](../AGENTS.md)).
 

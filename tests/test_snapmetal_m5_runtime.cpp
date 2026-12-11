@@ -397,9 +397,11 @@ void test_zero_va_guards_and_tpl1_init() {
         }
     }
 
+    const uint64_t sink_va = dev->safe_sink_gpu_va();
+    CHECK(sink_va != 0ull && sink_va != zva);
     CHECK(border_base == zva);
-    CHECK(pvt_vs_base == zva);
-    CHECK(pvt_fs_base == zva);
+    CHECK(pvt_vs_base == sink_va);
+    CHECK(pvt_fs_base == sink_va);
     CHECK(vfd_vb2_va == zva);
     CHECK(vpc_attr_size == 0x20000u);
     CHECK(vpc_attr_base == 0x1e0000u);
@@ -2702,7 +2704,11 @@ void test_v19_6_noncoherent_writable_and_coherent_ro_mappings() {
         CHECK(buf && buf->bo && buf->bo->anon_mmap && buf->bo->cpu_ptr != nullptr);
         // v30 (Bug 3C): writable anon_mmap buffers use NonCoherentRw (perm=3, wb=0, sh=2) to honor
         // Houji Mode 1 ReadOnly IO-coherence policy and ensure KMD cache maintenance on GPU writes.
+        // v38: Shared buffers start non-dirty until contents() is accessed (avoiding whole-BO flushes
+        // on static/private buffers), then arm cpu_writable_noncoherent persistently on contents().
         CHECK(buf->bo->gpu_writable && !buf->bo->gpu_coherent);
+        CHECK(!buf->bo->cpu_writable_noncoherent && buf->bo->needs_cpu_cache_maint());
+        CHECK(buf->external_contents() != nullptr);
         CHECK(buf->bo->cpu_writable_noncoherent && buf->bo->needs_cpu_cache_maint());
         CHECK(raw_spy->cpu_map_calls == 1u);
         CHECK(raw_spy->maps.size() == before_buf + 1u);
@@ -3571,14 +3577,14 @@ void test_v22_calendar_ir3_linked_fn_gpu_mipmaps_and_lazy_barriers() {
     using namespace snapmetal::compiler;
     using namespace snapmetal::a750;
 
-    // 1. ISA encodings: emit_isam_2d bit 18 = 1 (2D isam, NOT isam.1d) and emit_samb_2d (OPC=0x04).
+    // 1. ISA encodings: emit_isam_2d bit 18 = 0 (2D isam, NOT isam.1d) and emit_samb_2d (OPC=0x04).
     {
         const auto r0 = snapmetal::ir3::make_full_reg(0u, 0u);
         const auto r1 = snapmetal::ir3::make_full_reg(1u, 0u);
         const auto r2 = snapmetal::ir3::make_full_reg(2u, 0u);
         const uint64_t isam2d =
             snapmetal::ir3::emit_isam_2d(r0, r1, 0u, 0u, snapmetal::ir3::DataType::F32, 0xfu);
-        CHECK(((isam2d >> 18u) & 1ull) == 1ull);
+        CHECK(((isam2d >> 18u) & 1ull) == 0ull);
         const uint64_t samb2d =
             snapmetal::ir3::emit_samb_2d(r0, r1, r2, 0u, 0u, snapmetal::ir3::DataType::F32, 0xfu);
         CHECK(((samb2d >> 54u) & 0x1full) == 0x04ull);
@@ -5749,6 +5755,7 @@ void test_v27_perf_sds_ubwc_3dclear_fb_smart_and_pass_pool() {
         CHECK(cb->end_render_pass());
 
         bool saw_mrt_ubwc = false, saw_mrt_flag_base = false, saw_res_flag_base = false;
+        bool saw_gmem_clear = false;
         uint32_t draws = 0u;
         const auto& ib = cb->ib_dwords();
         for (size_t i = 0u; i < cb->ib_size_dwords();) {
@@ -5765,6 +5772,7 @@ void test_v27_perf_sds_ubwc_3dclear_fb_smart_and_pass_pool() {
                     }
                     if (r == regs::kRbColorFlagBufferBase && v != 0u) saw_mrt_flag_base = true;
                     if (r == regs::kRbResolveSystemFlagBufferBaseLo && v != 0u) saw_res_flag_base = true;
+                    if (r == regs::kRbResolveOperation && (v & 0x7u) == 2u) saw_gmem_clear = true;
                 }
                 i += 1u + cnt;
             } else if ((hdr >> 28u) == 7u) {
@@ -5777,7 +5785,7 @@ void test_v27_perf_sds_ubwc_3dclear_fb_smart_and_pass_pool() {
             }
         }
         CHECK(saw_mrt_ubwc && saw_mrt_flag_base && saw_res_flag_base);
-        CHECK(draws >= 5u); // clear + pass draw + 2 GPU UBWC blits + MSAA pass draw
+        CHECK((saw_gmem_clear && draws >= 4u) || draws >= 5u); // GMEM hw clear or 3D clear + pass draw + 2 GPU UBWC blits + MSAA pass draw
         CHECK(cb->commit());
         unsetenv("SNAPMETAL_ENABLE_UBWC");
     }
@@ -6154,7 +6162,9 @@ void test_v30_clear_fs_ubwc_blit_uav_and_stopwatch_sync() {
         CHECK(!mk_priv(550u, 128u, 128u)->ubwc);             // BGR10_XR
         CHECK(!mk_priv(552u, 128u, 128u)->ubwc);             // BGRA10_XR
         CHECK(!mk_priv(554u, 128u, 128u)->ubwc);             // BGR10_XR_sRGB
-        CHECK(!mk_priv(80u, 128u, 128u, 0x15u)->ubwc);       // MTLTextureUsagePixelFormatView (0x10)
+        CHECK(mk_priv(80u, 128u, 128u, 0x15u)->ubwc);        // v37e: Private PixelFormatView (0x10) gets UBWC!
+        CHECK(!mk_priv(80u, 128u, 128u, 0x7u)->ubwc);        // ShaderWrite (0x2) excluded from UBWC
+        CHECK(!mk_priv(80u, 128u, 128u, 0x17u)->ubwc);       // ShaderWrite | PixelFormatView excluded from UBWC
 
         // Included R16Float (87x87 -> logh=5) & RG8Unorm (64x65 -> 128B pitch, 32-row height):
         auto r16f = mk_priv(25u, 87u, 87u); // R16Float
@@ -6641,7 +6651,7 @@ void test_v31_coherency_pooling_zero_stall_and_latent_fixes() {
             std::vector<uint8_t> z(16384u, 0x5au);
             auto b = dev->new_buffer(16384u, 0u, z.data());
             CHECK(b && b->bo && b->bo->anon_mmap && !b->bo->gpu_coherent &&
-                  b->bo->cpu_writable_noncoherent && b->bo->cpu_dirtied);
+                  !b->bo->cpu_writable_noncoherent && b->bo->cpu_dirtied);
             buf_bo_handle = b->bo->handle;
             el0_before_recycle = dev->stat_el0_dcache_maint_calls.load();
         }
@@ -6884,12 +6894,17 @@ void test_v31_coherency_pooling_zero_stall_and_latent_fixes() {
             CHECK(cb->commit() && cb->wait_until_completed());
         }
 
-        // 4c. emit_sysmem_3d_clear_colors binds clear pipeline BEFORE VS/FS UBO loads!
+        // 4c. emit_sysmem_3d_clear_colors binds clear pipeline BEFORE VS/FS UBO loads (on Sysmem pass)!
         {
+            TextureDescriptor lin_desc{};
+            lin_desc.width = 128u; lin_desc.height = 128u; lin_desc.pixel_format = 80u;
+            lin_desc.usage = 0x5u; // Shared linear -> Sysmem 3D clear
+            auto lin_dst = dev->new_texture(lin_desc);
+            CHECK(lin_dst && !lin_dst->ubwc);
             auto cb = q->create_command_buffer();
             RenderPassBeginDesc rp{};
             rp.width = 128u; rp.height = 128u;
-            rp.colors[0].texture = ubwc_dst;
+            rp.colors[0].texture = lin_dst;
             rp.colors[0].load = snapmetal::gmem::LoadAction::Clear;
             rp.colors[0].store = snapmetal::gmem::StoreAction::Store;
             rp.colors[0].clear_rgba[0] = 0.25f;
@@ -7457,6 +7472,9 @@ void test_v33_runtime_coherency_shadow_sds_compute_fixes() {
         auto cs_ro = dev->new_buffer(4096u, 0u, nullptr);
         auto uav_tex = dev->new_texture(base_td);
         CHECK(cs_dst && cs_ro && uav_tex);
+        // Simulate caller mapping shared output buffer via -[MTLBuffer contents] before GPU write:
+        // arms persistent cpu_writable_noncoherent so finish_completion() eagerly invalidates (+1).
+        CHECK(cs_dst->external_contents() != nullptr);
         cs_ro->bo->cpu_dirtied = false;
         uav_tex->needs_initial_clear = true;
         uav_tex->bo->needs_initial_clear = true;
@@ -7882,15 +7900,28 @@ void test_v33_runtime_coherency_shadow_sds_compute_fixes() {
         const size_t p1_end = cb->ib_size_dwords();
         CHECK(count_ccu_inval(*cb, p0_end, p1_end) >= 1u);
 
-        // Pass 2 -> recycled BO rtRec (V34: preamble already invalidates CCU at CB start, so
-        // recycled_from_pool alone no longer forces redundant mid-CB CCU/UCHE invalidates when
-        // CCU is already dirty from Pass 1!).
+        // Pass 2a -> recycled BO rtRec (v37e: recycled_from_pool MUST force fresh CCU invalidate
+        // so stale CCU cache lines for the recycled VA cannot corrupt Sysmem reads/writes, and
+        // clears recycled_from_pool so subsequent clean passes skip redundant CCU invalidate!).
         rp.colors[0].texture = rtRec;
         rp.colors[0].load = snapmetal::gmem::LoadAction::DontCare;
         CHECK(cb->begin_render_pass(rp));
         CHECK(cb->end_render_pass());
         const size_t p2_end = cb->ib_size_dwords();
-        CHECK(count_ccu_inval(*cb, p1_end, p2_end) == 0u);
+        CHECK(count_ccu_inval(*cb, p1_end, p2_end) >= 1u);
+        CHECK(!rtRec->bo->recycled_from_pool);
+
+        // Pass 2b -> Clear rtRec (populates ccu_dirty_color_bos_), then Pass 2c DontCare on clean
+        // rtRec skips redundant CCU invalidate (count == 0)!
+        rp.colors[0].load = snapmetal::gmem::LoadAction::Clear;
+        CHECK(cb->begin_render_pass(rp));
+        CHECK(cb->end_render_pass());
+        const size_t p2b_end = cb->ib_size_dwords();
+        rp.colors[0].load = snapmetal::gmem::LoadAction::DontCare;
+        CHECK(cb->begin_render_pass(rp));
+        CHECK(cb->end_render_pass());
+        const size_t p2c_end = cb->ib_size_dwords();
+        CHECK(count_ccu_inval(*cb, p2b_end, p2c_end) == 0u);
 
         // Compute dispatch -> Pass 3 MUST emit CcuInvalidateColor!
         auto cpipe = make_store_compute_pipe();
@@ -8061,12 +8092,20 @@ void test_v33_runtime_coherency_shadow_sds_compute_fixes() {
             rp.colors[5].store = snapmetal::gmem::StoreAction::Store;
             CHECK(cb->begin_render_pass(rp));
             CHECK(cb->end_render_pass());
-            uint32_t blits = 0u, draws = 0u;
+            uint32_t blits = 0u, draws = 0u, gmem_clears = 0u;
             const auto& ib = cb->ib_dwords();
             for (size_t i = 0u; i < cb->ib_size_dwords();) {
                 const uint32_t hdr = ib[i];
                 if ((hdr >> 28u) == 4u) {
-                    i += 1u + (hdr & 0x7fu);
+                    const uint16_t reg = static_cast<uint16_t>((hdr >> 8u) & 0x3ffffu);
+                    const uint32_t cnt = hdr & 0x7fu;
+                    for (uint32_t k = 0u; k < cnt && i + 1u + k < cb->ib_size_dwords(); ++k) {
+                        if (static_cast<uint16_t>(reg + k) == regs::kRbResolveOperation &&
+                            (ib[i + 1u + k] & 0x7u) == 2u) {
+                            ++gmem_clears;
+                        }
+                    }
+                    i += 1u + cnt;
                 } else if ((hdr >> 28u) == 7u) {
                     const uint8_t opc = static_cast<uint8_t>((hdr >> 16u) & 0x7fu);
                     if (opc == static_cast<uint8_t>(Pm4Opcode::CP_BLIT)) ++blits;
@@ -8077,7 +8116,7 @@ void test_v33_runtime_coherency_shadow_sds_compute_fixes() {
                 }
             }
             CHECK(blits == 0u);  // NEVER A2D CP_BLIT on UBWC!
-            CHECK(draws == 2u);  // 2 fullscreen 3D clears (slot 0 + slot 5)!
+            CHECK(gmem_clears == 2u || draws == 2u); // 2 hardware GMEM clears (preferred) or 2 3D clears (slot 0 + slot 5)!
             CHECK(cb->commit() && cb->wait_until_completed());
         }
         unsetenv("SNAPMETAL_ENABLE_UBWC");
@@ -8516,6 +8555,214 @@ void test_v35_11_visual_and_perf_fixes() {
     std::puts("M5 V35.11 SF pre-CCU flush, TextureView single-source clear, IB state, TILED quad ops, WFI, slab RO BO, and large-linear GMEM verified.");
 }
 
+void test_v39_queue_self_destroy_uaf() {
+    // Regression test for MercuryPosterExtension SIGABRT crash loop:
+    // A command buffer's completed_handler captures the last std::shared_ptr<SnapCommandQueue>.
+    // Dropping the caller's queue ref before completion causes ~SnapCommandQueue() to execute on
+    // worker_loop()'s own thread; worker_loop() must hold self_keep across all member accesses
+    // and exit immediately if self_keep.reset() destroyed the queue, without touching freed mu_.
+    using namespace snapmetal::runtime;
+    auto dev = SnapDevice::open_mock();
+    CHECK(dev != nullptr);
+    for (int iter = 0; iter < 32; ++iter) {
+        auto q = dev->new_command_queue();
+        CHECK(q != nullptr);
+        auto cb = q->create_command_buffer();
+        CHECK(cb != nullptr);
+        std::atomic<bool> done{false};
+        std::shared_ptr<SnapCommandQueue> captured_q = q;
+        cb->add_completed_handler([captured_q, &done]() mutable {
+            captured_q.reset();
+            done.store(true, std::memory_order_release);
+        });
+        // Drop caller's strong queue reference while CB is in-flight.
+        q.reset();
+        CHECK(cb->commit());
+        cb.reset();
+        // Spin briefly until detached worker finishes and invokes completed handler cleanly.
+        for (int spin = 0; spin < 2000 && !done.load(std::memory_order_acquire); ++spin) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        }
+        CHECK(done.load(std::memory_order_acquire));
+    }
+    // Give detached threads a moment to return cleanly before SnapDevice teardown.
+    std::this_thread::sleep_for(std::chrono::milliseconds(20));
+    dev->wait_idle();
+    std::puts("M5 V39 SnapCommandQueue self-destruction UAF regression verified.");
+}
+
+void test_v44c_pass_pm4_grow_and_writable_safe_sink() {
+    using namespace snapmetal;
+    using namespace snapmetal::runtime;
+    auto dev = SnapDevice::open_mock();
+    CHECK(dev != nullptr);
+
+    // 1. Verify safe_zero_bo_ and safe_sink_bo_ are distinct valid BOs, and VSC unk_strm_iova
+    // targets writable safe_sink_gpu_va() instead of RO safe_zero_gpu_va() (Safari SMMU fix).
+    CHECK(dev->safe_zero_bo() != nullptr && dev->safe_zero_gpu_va() != 0ull);
+    CHECK(dev->safe_sink_bo() != nullptr && dev->safe_sink_gpu_va() != 0ull);
+    CHECK(dev->safe_sink_gpu_va() != dev->safe_zero_gpu_va());
+    a750::VscBinningBuffers vsc{};
+    std::shared_ptr<GpuBo> vd, vp, vs, vv;
+    CHECK(dev->get_or_alloc_vsc_buffers(&vsc, &vd, &vp, &vs, &vv));
+    CHECK(vsc.unk_strm_iova == dev->safe_sink_gpu_va());
+
+    // 2. Verify a single render pass emitting >140,000 dwords (>512 KiB, simulating Compass's
+    // 180+ tick sublayers) dynamically grows pass_ib2_dwords_ and ib_dwords_ with ZERO Pm4Overflow!
+    const std::filesystem::path fixture =
+        (std::getenv("SNAPMETAL_TEST_AIR") ? std::getenv("SNAPMETAL_TEST_AIR") : "");
+    if (!std::filesystem::exists(fixture)) {
+        std::puts("Skipping AIR-backed v44c PM4 grow check (fixture missing).");
+        return;
+    }
+    std::ifstream in(fixture, std::ios::binary);
+    std::vector<uint8_t> air_bytes((std::istreambuf_iterator<char>(in)),
+                                   std::istreambuf_iterator<char>());
+    std::string err;
+    auto lib = dev->new_library(air_bytes.data(), air_bytes.size(), &err);
+    CHECK(lib != nullptr);
+    auto make_fn = [&](const char* name, compiler::ShaderStage stage) {
+        auto fn = std::make_shared<SnapFunction>();
+        fn->library = lib;
+        fn->name = name;
+        fn->stage = stage;
+        fn->bitcode = lib->archive.entries[0].bitcode;
+        fn->bitcode_offset = lib->archive.entries[0].backing_offset;
+        fn->bitcode_len = lib->archive.entries[0].backing_size;
+        return fn;
+    };
+    SnapRenderPipelineDesc rp_desc{};
+    rp_desc.vertex_fn = make_fn("colored_vertex", compiler::ShaderStage::Vertex);
+    rp_desc.fragment_fn = make_fn("sampled_fragment", compiler::ShaderStage::Fragment);
+    rp_desc.color_formats[0] = 80;
+    rp_desc.color_target_count = 1u;
+    auto rpipe1 = dev->new_render_pipeline(rp_desc, &err);
+    CHECK(rpipe1 != nullptr);
+    SnapRenderPipelineDesc rp_desc2 = rp_desc;
+    a750::VertexAttributeDesc attr0{};
+    attr0.location = 0u;
+    attr0.buffer_index = 2u;
+    attr0.offset = 0u;
+    attr0.format = a750::VertexFormat::Float2;
+    rp_desc2.vertex_attrs.push_back(attr0);
+    auto rpipe2 = dev->new_render_pipeline(rp_desc2, &err);
+    CHECK(rpipe2 != nullptr);
+
+    TextureDescriptor rt_desc{};
+    rt_desc.width = 512u;
+    rt_desc.height = 512u;
+    rt_desc.pixel_format = 80;
+    auto rt = dev->new_texture(rt_desc);
+    CHECK(rt != nullptr);
+
+    auto q = dev->new_command_queue();
+    auto cb = q->create_command_buffer();
+    RenderPassBeginDesc rp{};
+    rp.width = 512u;
+    rp.height = 512u;
+    rp.colors[0].texture = rt;
+    rp.colors[0].load = gmem::LoadAction::Clear;
+    rp.colors[0].store = gmem::StoreAction::Store;
+    CHECK(cb->begin_render_pass(rp));
+
+    // Alternate pipelines + viewports + scissors across 1,600 draws to push pass_pm4_ well past
+    // the old 65,536-dword hard cap AND past the new 131,072-dword initial scratch size!
+    for (uint32_t i = 0u; i < 1600u; ++i) {
+        cb->render_set_pipeline((i & 1u) ? rpipe2 : rpipe1);
+        cb->render_set_viewport(a750::ViewportDesc{
+            static_cast<float>(i & 63u), 0.0f, 256.0f, 256.0f, 0.0f, 1.0f});
+        cb->render_set_scissor(a750::ScissorRect{i & 63u, 0u, 256u, 256u});
+        cb->render_draw(a750::PrimitiveTopology::TriangleStrip, 0u, 4u, 1u, 0u);
+    }
+    CHECK(cb->end_render_pass());
+    CHECK(cb->ib_dwords().size() > 65536u);
+    CHECK(cb->commit());
+    CHECK(cb->wait_until_completed());
+    CHECK(cb->status() == 4u);
+    const auto stats = dev->snapshot_telemetry();
+    CHECK(stats.problems == 0u);
+    CHECK(stats.last_error.find("PM4 overflow") == std::string::npos);
+    std::printf("M5 V44c pass PM4 dynamic growth (ib=%zu dwords) & writable safe_sink_bo verified.\n",
+                cb->ib_dwords().size());
+}
+
+void test_v44e_b3a8_two_plane_alpha_and_ubwc_ccu() {
+    using namespace snapmetal;
+    using namespace snapmetal::runtime;
+    auto dev = SnapDevice::open_mock();
+    CHECK(dev != nullptr);
+
+    // 1. Two-plane BGR10A8_2P_XR10 ('b3a8', pixel_format=550) IOSurface with explicit Plane 1 alpha.
+    TextureDescriptor td{};
+    td.width = 64u;
+    td.height = 64u;
+    td.pixel_format = 550u;
+    td.usage = 0x05u; // ShaderRead | RenderTarget
+    const uint32_t p0_bpr = 256u;
+    const uint32_t p1_off = p0_bpr * 64u;
+    const uint32_t p1_bpr = 64u;
+    std::vector<uint8_t> backing(p1_off + p1_bpr * 64u, 0x00u);
+    // Mark Plane 1 alpha non-zero (0x80) so unpack/pack path exercises both planes cleanly.
+    std::memset(backing.data() + p1_off, 0x80, p1_bpr * 64u);
+
+    auto xr = dev->new_texture_on_iosurface(
+        td, backing.data(), backing.size(), 0u, p0_bpr,
+        0u, 2u, 0x62336138u /* 'b3a8' */, 0x44e0u, {}, p1_off, p1_bpr);
+    CHECK(xr != nullptr);
+    CHECK(xr->alpha_plane_offset == p1_off);
+    CHECK(xr->alpha_plane_pitch == p1_bpr);
+    CHECK(xr->bo != nullptr);
+
+    auto q = dev->new_command_queue();
+    auto cb = q->create_command_buffer();
+    RenderPassBeginDesc rp{};
+    rp.width = 64u;
+    rp.height = 64u;
+    rp.colors[0].texture = xr;
+    rp.colors[0].load = gmem::LoadAction::Load;
+    rp.colors[0].store = gmem::StoreAction::Store;
+    CHECK(cb->begin_render_pass(rp));
+    CHECK(cb->end_render_pass());
+    CHECK(cb->commit());
+    CHECK(cb->wait_until_completed());
+    CHECK(cb->status() == 4u);
+    const auto stats = dev->snapshot_telemetry();
+    CHECK(stats.problems == 0u);
+
+    // 2. V46 regression checks:
+    //    (a) xr10_bgr32_a8_unpack uses aligned ldg.u32 (zero Cat6 u8_32 type=7 insns) and
+    //        xr10_bgr32_a8_pack uses stg.u8 (type=6, zero Cat6 u8_32 type=7 insns).
+    //    (b) new_texture_view preserves 2-plane alpha_plane_offset/alpha_plane_pitch at level 0/slice 0.
+    //    (c) GpuBo::note_cpu_write tracks exact high-water byte count (clamped to bo->bytes).
+    auto pipes = dev->get_or_create_unaligned_copy_pipelines();
+    CHECK(pipes && pipes->xr10_bgr32_a8_unpack && pipes->xr10_bgr32_a8_pack);
+    auto count_cat6_type7 = [](const std::vector<uint64_t>& code) -> uint32_t {
+        uint32_t n = 0u;
+        for (uint64_t w : code) {
+            const uint32_t cat = static_cast<uint32_t>((w >> 61u) & 7u);
+            const uint32_t opc = static_cast<uint32_t>((w >> 54u) & 0x1fu);
+            const uint32_t ty = static_cast<uint32_t>((w >> 49u) & 7u);
+            if (cat == 6u && (opc == 0u || opc == 3u) && ty == 7u) ++n;
+        }
+        return n;
+    };
+    CHECK(count_cat6_type7(pipes->xr10_bgr32_a8_unpack->cs.code) == 0u);
+    CHECK(count_cat6_type7(pipes->xr10_bgr32_a8_pack->cs.code) == 0u);
+    auto view550 = dev->new_texture_view(xr, 550u, 2u, 0u, 0u, 1u, 1u, 0u);
+    CHECK(view550 != nullptr);
+    CHECK(view550->alpha_plane_offset == p1_off);
+    CHECK(view550->alpha_plane_pitch == p1_bpr);
+    xr->bo->cpu_written_hi.store(0u, std::memory_order_relaxed);
+    xr->bo->note_cpu_write(4096u);
+    xr->bo->note_cpu_write(1024u);
+    CHECK(xr->bo->cpu_written_hi.load(std::memory_order_acquire) == 4096u);
+    xr->bo->note_cpu_write(xr->bo->bytes + 8192u);
+    CHECK(xr->bo->cpu_written_hi.load(std::memory_order_acquire) == xr->bo->bytes);
+
+    std::printf("M5 V46 b3a8 aligned ldg.u32 / stg.u8, view alpha propagation & BO hi-water verified (p1_off=%u p1_bpr=%u).\n",
+                xr->alpha_plane_offset, xr->alpha_plane_pitch);
+}
+
 } // namespace
 
 int main() {
@@ -8555,6 +8802,9 @@ int main() {
     test_v33_runtime_coherency_shadow_sds_compute_fixes();
     test_v34_visual_and_perf_fixes();
     test_v35_11_visual_and_perf_fixes();
+    test_v39_queue_self_destroy_uaf();
+    test_v44c_pass_pm4_grow_and_writable_safe_sink();
+    test_v44e_b3a8_two_plane_alpha_and_ubwc_ccu();
     std::puts("ALL SNAPMETAL M5 RUNTIME TESTS PASSED.");
     return 0;
 }

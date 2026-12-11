@@ -9,6 +9,13 @@
 #import <objc/runtime.h>
 
 #include "snapmetal/runtime.hpp"
+#include "houji_display_hooks.h"
+
+namespace {
+__attribute__((constructor)) void snapmetal_install_houji_display_hooks_fallback(void) {
+    houji_install_display_hooks();
+}
+} // namespace
 
 #include <algorithm>
 #include <array>
@@ -252,7 +259,10 @@ bool is_listed_client() noexcept {
     uint32_t exe_size = static_cast<uint32_t>(sizeof(exe_path));
     if (_NSGetExecutablePath(exe_path, &exe_size) == 0) {
         if (std::strncmp(exe_path, "/private/var/containers/Bundle/Application/", 43) == 0 ||
-            std::strncmp(exe_path, "/var/containers/Bundle/Application/", 35) == 0) {
+            std::strncmp(exe_path, "/var/containers/Bundle/Application/", 35) == 0 ||
+            std::strstr(exe_path, "/GPUExtension.appex/") != nullptr ||
+            std::strstr(exe_path, "/WebContentExtension.appex/") != nullptr ||
+            std::strstr(exe_path, "/MobileSafari.app/") != nullptr) {
             return true;
         }
     }
@@ -1609,7 +1619,7 @@ bool resolve_accel_struct_by_rid(uint64_t rid,
 
 @implementation SnapMTLBuffer
 - (NSUInteger)length { return _buf ? static_cast<NSUInteger>(_buf->length) : 0; }
-- (void*)contents { return _buf ? _buf->contents() : nullptr; }
+- (void*)contents { return _buf ? _buf->external_contents() : nullptr; }
 - (uint64_t)gpuAddress { return _buf ? _buf->gpu_address() : 0; }
 - (MTLResourceID)gpuResourceID {
     return make_mtl_resource_id(_buf ? _buf->gpu_resource_id() : 0ull);
@@ -1647,7 +1657,7 @@ bool resolve_accel_struct_by_rid(uint64_t rid,
         void* ptr = static_cast<uint8_t*>(_buf->bo->cpu_ptr) + _buf->offset + range.location;
         if (_buf->device && _buf->bo->needs_cpu_cache_maint()) {
             if (_buf->device->flush_noncoherent_range(_buf->bo.get(), ptr, range.length,
-                                                      /*invalidate=*/true)) {
+                                                      /*invalidate=*/false)) {
                 if (range.location == 0 && range.length == _buf->length && _buf->offset == 0) {
                     _buf->bo->cpu_dirtied = false;
                 }
@@ -1655,7 +1665,7 @@ bool resolve_accel_struct_by_rid(uint64_t rid,
                 _buf->bo->cpu_dirtied = true;
             }
         } else if (_buf->bo->needs_cpu_cache_maint()) {
-            snapmetal::runtime::SnapDevice::force_dcache_flush(ptr, range.length);
+            snapmetal::runtime::SnapDevice::dcache_clean_poc(ptr, range.length);
             if (range.location == 0 && range.length == _buf->length && _buf->offset == 0) {
                 _buf->bo->cpu_dirtied = false;
             }
@@ -2571,11 +2581,34 @@ bool resolve_accel_struct_by_rid(uint64_t rid,
 @end
 
 @implementation SnapMTLLibrary
-- (MTLLibraryType)type { return MTLLibraryTypeExecutable; }
-- (NSString*)installName { return nil; }
+- (MTLLibraryType)type {
+    if (_lib && _lib->archive.library_type == 2u) {
+        return MTLLibraryTypeDynamic;
+    }
+    return MTLLibraryTypeExecutable;
+}
+- (NSString*)installName {
+    if (_lib && !_lib->archive.install_name.empty()) {
+        return [NSString stringWithUTF8String:_lib->archive.install_name.c_str()];
+    }
+    return nil;
+}
 - (nullable MTLFunctionReflection*)reflectionForFunctionWithName:(NSString*)functionName {
     (void)functionName;
     return nil;
+}
+- (NSArray<NSString*>*)externFunctionNames {
+    NSMutableArray<NSString*>* arr = [NSMutableArray array];
+    if (_lib) {
+        for (const auto& e : _lib->archive.entries) {
+            if (e.name != "__raw_air_module__" &&
+                (e.raw_type == 3u || e.raw_type == 4u || e.raw_type == 5u)) {
+                NSString* s = [NSString stringWithUTF8String:e.name.c_str()];
+                if (s) [arr addObject:s];
+            }
+        }
+    }
+    return arr;
 }
 - (NSArray<NSString*>*)functionNames {
     NSMutableArray* arr = [NSMutableArray array];
@@ -9140,7 +9173,7 @@ controlPointIndexBufferOffset:controlPointIndexBufferOffset
 - (BOOL)supportsFragmentBufferWrites { return YES; }
 - (BOOL)supportsBaseVertexInstanceDrawing { return YES; }
 - (BOOL)supportsBGR10A2 { return YES; }
-- (BOOL)supportsLossyCompression { return YES; }
+- (BOOL)supportsLossyCompression { return NO; }
 - (BOOL)supportsASTCTextureCompression { return YES; }
 - (BOOL)supportsVertexAmplificationCount:(NSUInteger)count {
     return count >= 1 && count <= 2;
@@ -9395,6 +9428,17 @@ controlPointIndexBufferOffset:controlPointIndexBufferOffset
         note_recent_scanout_surface(surf_id, surface);
         td.is_display_scanout = ((td.usage & 0x4u) != 0u);
     }
+    size_t p1_off = 0u;
+    size_t p1_row = 0u;
+    if (plane == 0u && planes >= 2u &&
+        (td.pixel_format == 550u || td.pixel_format == 551u || fourcc == 0x62336138u)) {
+        const uintptr_t p1_ptr = reinterpret_cast<uintptr_t>(IOSurfaceGetBaseAddressOfPlane(surface, 1));
+        const size_t p1_bpr = IOSurfaceGetBytesPerRowOfPlane(surface, 1);
+        if (p1_ptr > reinterpret_cast<uintptr_t>(base) && p1_bpr > 0u) {
+            p1_off = static_cast<size_t>(p1_ptr - reinterpret_cast<uintptr_t>(base));
+            p1_row = p1_bpr;
+        }
+    }
     IOSurfaceRef pinned_surface = (IOSurfaceRef)CFRetain(surface);
     std::shared_ptr<void> bo_pin(const_cast<void*>(static_cast<const void*>(pinned_surface)),
                                  [](void* p) {
@@ -9402,7 +9446,8 @@ controlPointIndexBufferOffset:controlPointIndexBufferOffset
                                  });
     auto t = gDevice->new_texture_on_iosurface(
         td, base, alloc_sz, static_cast<size_t>(plane_ptr - reinterpret_cast<uintptr_t>(base)), row,
-        static_cast<uint32_t>(plane), static_cast<uint32_t>(planes), fourcc, surf_id, bo_pin);
+        static_cast<uint32_t>(plane), static_cast<uint32_t>(planes), fourcc, surf_id, bo_pin,
+        p1_off, p1_row);
     if (!t) {
         return nil;
     }
@@ -9544,17 +9589,43 @@ controlPointIndexBufferOffset:controlPointIndexBufferOffset
     return (id<MTLLibrary>)out;
 }
 - (id<MTLLibrary>)newLibraryWithFile:(NSString*)path error:(NSError**)error {
-    NSData* d = path ? [NSData dataWithContentsOfFile:path options:NSDataReadingMappedIfSafe error:error] : nil;
+    NSError* readErr = nil;
+    NSData* d = path ? [NSData dataWithContentsOfFile:path options:NSDataReadingMappedIfSafe error:&readErr] : nil;
     if (!d) {
+        if (error) *error = readErr;
         if (gDevice) {
+            const char* base = (path && path.lastPathComponent.UTF8String)
+                                   ? path.lastPathComponent.UTF8String
+                                   : "null";
+            const char* edesc = (readErr && readErr.localizedDescription.UTF8String)
+                                    ? readErr.localizedDescription.UTF8String
+                                    : "open-fail";
+            char extra[160]{};
+            std::snprintf(extra, sizeof(extra), "open %s err=%ld %s",
+                          base, readErr ? static_cast<long>(readErr.code) : static_cast<long>(errno),
+                          edesc);
             gDevice->record_error(snapmetal::runtime::SnapErrorCode::LibLoad, 0,
-                                  path ? std::string("open ") + path.lastPathComponent.UTF8String : "null path");
+                                  path ? std::string("open ") + base : "null path");
+            gDevice->emit_client_diag_row("LIB", extra);
         }
         return nil;
     }
     std::string err;
     auto lib = gDevice->new_library(static_cast<const uint8_t*>(d.bytes), d.length, &err);
     if (!lib) {
+        if (gDevice) {
+            const char* base = (path && path.lastPathComponent.UTF8String)
+                                   ? path.lastPathComponent.UTF8String
+                                   : "null";
+            uint32_t magic = 0u;
+            if (d.bytes && d.length >= 4u) {
+                std::memcpy(&magic, d.bytes, sizeof(magic));
+            }
+            char extra[160]{};
+            std::snprintf(extra, sizeof(extra), "parse %s m=%08x %s",
+                          base, magic, err.empty() ? "parse-fail" : err.c_str());
+            gDevice->emit_client_diag_row("LIB", extra);
+        }
         if (error) *error = make_mtl_error([NSString stringWithUTF8String:err.c_str()]);
         return nil;
     }
@@ -10381,6 +10452,10 @@ controlPointIndexBufferOffset:controlPointIndexBufferOffset
     std::string err;
     auto dl = gDevice->new_dynamic_library_from_file(url.path.UTF8String, &err);
     if (!dl) {
+        const char* base = url.lastPathComponent.UTF8String ? url.lastPathComponent.UTF8String : "dynlib";
+        char extra[160]{};
+        std::snprintf(extra, sizeof(extra), "dyn %s %s", base, err.empty() ? "load-fail" : err.c_str());
+        gDevice->emit_client_diag_row("LIB", extra);
         if (error) {
             *error = [NSError errorWithDomain:MTLDynamicLibraryDomain
                                          code:MTLDynamicLibraryErrorInvalidFile
@@ -11659,6 +11734,8 @@ void* snapmetal_gop_scanout_thread(void* arg) {
                                  kCFPreferencesCurrentApplication);
         CFPreferencesSetAppValue(CFSTR("CAEnableIOSurfaceCompression"), kCFBooleanFalse,
                                  kCFPreferencesCurrentApplication);
+        CFPreferencesSetAppValue(CFSTR("disable-buffer-compression"), kCFBooleanTrue,
+                                 CFSTR("com.apple.corevideo"));
 
         int (*io_release_fn)(unsigned) = nullptr;
         bool port_retained = false;

@@ -672,8 +672,8 @@ enum class Cat4Op : uint8_t {
 }
 
 /// Cat5 `isam (type)(wrmask) dst, coord, s#samp, t#tex` (`ir3-cat5.xml`, OPC=00000).
-/// Bit 18 is `IR3_INSTR_INV_1D` (`bool_inv` display `.1d`): MUST be 1 for normal 2D `isam`
-/// (clearing bit 18 encodes `isam.1d`, which ignores the Y coordinate!).
+/// Bit 18 is `.1d` (`IR3_INSTR_1D`, used for 1D `isam.v` SSBO loads): MUST be 0 for normal 2D `isam`
+/// (setting bit 18 encodes `isam.1d`, which ignores the Y coordinate on Adreno 750 silicon!).
 [[nodiscard]] constexpr Insn emit_isam_2d(Reg dst,
                                           Reg coord_reg,
                                           uint8_t tex_idx,
@@ -685,8 +685,7 @@ enum class Cat4Op : uint8_t {
     Insn word = (5ull << 61); // cat5
     if (flags.sy) word |= (1ull << 60);
     if (flags.jp) word |= (1ull << 59);
-    // OPC=00000 (isam), [18]=1 (INV_1D -> 2D integer fetch).
-    word |= (1ull << 18);
+    // OPC=00000 (isam), [18]=0 (2D+ integer fetch; bit 18=1 is `.1d`).
     word |= static_cast<Insn>(static_cast<uint8_t>(dst_type) & 0x7u) << 44;
     word |= static_cast<Insn>(wrmask & 0xfu) << 40;
     word |= static_cast<Insn>(dst.encoded_id()) << 32;
@@ -927,7 +926,7 @@ struct Cat5TexDesc {
     bool is_array = false;    // bit 49 (.a)
     bool is_shadow = false;   // bit 50 (.s)
     bool has_offset = false;  // bit 52 (.o)
-    bool is_1d_isam = false;  // bit 18=0 for 1D isam vs bit 18=1 for 2D+ isam (opc==0x00 ONLY)
+    bool is_1d_isam = false;  // bit 18=1 for .1d (isam.v SSBO loads) vs bit 18=0 for normal 1D/2D/3D/Array isam (opc==0x00 ONLY)
     bool bindless = false;    // bit 51 (S2EN_BINDLESS)
     uint8_t base = 0u;        // 0..7 -> BASE_LO bit 47, BASE_HI [20:19]
     uint8_t desc_mode = 5u;   // [31:29]: 5=uniform, 2=nonuniform, 6=imm
@@ -958,8 +957,8 @@ struct Cat5TexDesc {
         word |= static_cast<Insn>(d.tex_idx & 0x7fu) << 25;
         word |= static_cast<Insn>(d.samp_idx & 0xfu) << 21;
     }
-    if (d.opc == 0x00u && !d.is_1d_isam) {
-        word |= (1ull << 18); // INV_1D = 1 for 2D+ isam
+    if (d.opc == 0x00u && d.is_1d_isam) {
+        word |= (1ull << 18); // bit 18 = 1 is .1d flag (normal 1D/2D/3D/Array isam leaves bit 18 = 0)
     }
     if (d.has_src2 || d.has_offset) {
         word |= static_cast<Insn>(d.src2.encoded_id()) << 9;

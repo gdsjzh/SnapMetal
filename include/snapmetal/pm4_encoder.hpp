@@ -54,6 +54,11 @@ public:
         overflowed_ = false;
     }
 
+    void rebind_grown(uint32_t* new_buffer, size_t new_capacity_dwords) noexcept {
+        buffer_ = new_buffer;
+        capacity_ = new_capacity_dwords;
+    }
+
     bool emit_raw(uint32_t word) noexcept;
     bool emit_raw_block(const uint32_t* words, size_t count) noexcept {
         if (count == 0u) return true;

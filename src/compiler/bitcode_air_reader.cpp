@@ -1822,11 +1822,30 @@ std::unordered_map<uint32_t, std::vector<uint8_t>> build_initial_global_mem(cons
     return global_mem;
 }
 
+struct ParsedFunctionBlock {
+    explicit ParsedFunctionBlock(const BcModule& base) : fn_mod(base) {}
+    BcModule fn_mod;
+    std::vector<BcModule::ValSlot> values;
+    std::vector<BcBasicBlock> bbs;
+    uint32_t ret_type_id = 0u;
+    size_t num_args = 0u;
+    uint32_t arg_base_val = 0u;
+    uint64_t param_branch_mask = 0ull; ///< Bit `ai` set if argument `ai` drives a Switch or CondBranch.
+};
+
+struct ParsedAirModule;
+std::shared_ptr<const ParsedFunctionBlock> get_or_parse_fn_block(
+    const ParsedAirModule& pm,
+    const BcFuncDecl& fn_decl,
+    const std::vector<BitstreamParser::Entry>& body,
+    std::string* out_error);
+
 StaticGlobalState evaluate_static_initializers(
     const BcModule& mod,
     const std::vector<std::vector<BitstreamParser::Entry>>& function_bodies,
     const BitcodeAirOptions& opts,
-    const std::unordered_map<uint32_t, std::vector<uint8_t>>* prebuilt_global_mem = nullptr) {
+    const std::unordered_map<uint32_t, std::vector<uint8_t>>* prebuilt_global_mem = nullptr,
+    const ParsedAirModule* parsed_mod = nullptr) {
     StaticGlobalState state{};
 
     // 1. Reuse pre-decoded initial global bytes when available, else populate fresh.
@@ -1924,16 +1943,25 @@ StaticGlobalState evaluate_static_initializers(
         const auto& body = function_bodies[body_idx++];
         if (fn_decl.name.rfind("_GLOBAL__sub_I_", 0) != 0) continue;
 
-        BcModule local_mod = mod;
-        std::vector<BcModule::ValSlot> values = local_mod.module_values;
-        std::vector<BcBasicBlock> bbs;
-        uint32_t ret_ty = 0, arg_base = 0;
-        size_t num_args = 0;
-        if (!parse_function_block(local_mod, fn_decl, body, values, bbs, &ret_ty, &num_args,
-                                  &arg_base, nullptr) ||
-            bbs.empty()) {
-            continue;
+        std::shared_ptr<const ParsedFunctionBlock> cached_pfb;
+        if (parsed_mod) {
+            cached_pfb = get_or_parse_fn_block(*parsed_mod, fn_decl, body, nullptr);
         }
+        std::unique_ptr<ParsedFunctionBlock> local_pfb;
+        if (!cached_pfb) {
+            local_pfb = std::make_unique<ParsedFunctionBlock>(mod);
+            local_pfb->values = local_pfb->fn_mod.module_values;
+            if (!parse_function_block(local_pfb->fn_mod, fn_decl, body, local_pfb->values,
+                                      local_pfb->bbs, &local_pfb->ret_type_id,
+                                      &local_pfb->num_args, &local_pfb->arg_base_val, nullptr)) {
+                continue;
+            }
+        }
+        const ParsedFunctionBlock& pfb = cached_pfb ? *cached_pfb : *local_pfb;
+        if (pfb.bbs.empty()) continue;
+        const BcModule& local_mod = pfb.fn_mod;
+        const std::vector<BcModule::ValSlot>& values = pfb.values;
+        const std::vector<BcBasicBlock>& bbs = pfb.bbs;
 
         std::unordered_map<uint32_t, EvalVal> eval_env;
         std::function<bool(uint32_t, EvalVal*)> resolve_val = [&](uint32_t vid, EvalVal* out) -> bool {
@@ -2271,6 +2299,8 @@ struct ParsedAirModule {
     std::vector<std::vector<BitstreamParser::Entry>> function_bodies;
     DefinedFuncMap defined_funcs;
     std::unordered_map<uint32_t, std::vector<uint8_t>> base_global_mem;
+    mutable std::mutex parsed_fn_mu;
+    mutable std::vector<std::shared_ptr<const ParsedFunctionBlock>> parsed_fn_blocks;
     mutable std::once_flag default_globals_once;
     mutable StaticGlobalState default_static_globals;
 
@@ -2278,11 +2308,94 @@ struct ParsedAirModule {
         std::call_once(default_globals_once, [&]() {
             BitcodeAirOptions empty_opts{};
             default_static_globals = evaluate_static_initializers(
-                mod, function_bodies, empty_opts, &base_global_mem);
+                mod, function_bodies, empty_opts, &base_global_mem, this);
         });
         return default_static_globals;
     }
 };
+
+std::shared_ptr<const ParsedFunctionBlock> get_or_parse_fn_block(
+    const ParsedAirModule& pm,
+    const BcFuncDecl& fn_decl,
+    const std::vector<BitstreamParser::Entry>& body,
+    std::string* out_error) {
+    size_t body_idx = SIZE_MAX;
+    if (!pm.function_bodies.empty()) {
+        const auto* base = pm.function_bodies.data();
+        const auto* end = base + pm.function_bodies.size();
+        if (&body >= base && &body < end) {
+            body_idx = static_cast<size_t>(&body - base);
+        }
+    }
+    if (body_idx != SIZE_MAX) {
+        std::lock_guard<std::mutex> lock(pm.parsed_fn_mu);
+        if (body_idx < pm.parsed_fn_blocks.size() && pm.parsed_fn_blocks[body_idx]) {
+            return pm.parsed_fn_blocks[body_idx];
+        }
+    }
+    auto pfb = std::make_shared<ParsedFunctionBlock>(pm.mod);
+    pfb->values = pfb->fn_mod.module_values;
+    if (!parse_function_block(pfb->fn_mod, fn_decl, body, pfb->values, pfb->bbs,
+                              &pfb->ret_type_id, &pfb->num_args, &pfb->arg_base_val, out_error)) {
+        return nullptr;
+    }
+    // Precompute which scalar arguments (ai < 64) flow into a Switch or conditional Branch so
+    // non-`noinline` helpers with compile-time constant discriminants inline & fold switches!
+    const size_t nvals = pfb->values.size();
+    std::vector<uint64_t> arg_dep(nvals, 0ull);
+    for (size_t ai = 0u; ai < pfb->num_args && ai < 64u; ++ai) {
+        const size_t vid = static_cast<size_t>(pfb->arg_base_val) + ai;
+        if (vid < nvals) arg_dep[vid] = (1ull << ai);
+    }
+    uint64_t br_mask = 0ull;
+    for (const BcBasicBlock& bb : pfb->bbs) {
+        for (const BcInst& bi : bb.insts) {
+            if (bi.op == BcInst::Opcode::Switch) {
+                if (!bi.ops.empty() && bi.ops[0] < nvals) {
+                    br_mask |= arg_dep[static_cast<size_t>(bi.ops[0])];
+                }
+            } else if (bi.op == BcInst::Opcode::Branch) {
+                if (bi.ops.size() >= 3u && bi.ops[2] < nvals) {
+                    br_mask |= arg_dep[static_cast<size_t>(bi.ops[2])];
+                }
+            } else if (bi.val_id < nvals) {
+                if (bi.op == BcInst::Opcode::Cast) {
+                    if (!bi.ops.empty() && bi.ops[0] < nvals) {
+                        arg_dep[bi.val_id] = arg_dep[static_cast<size_t>(bi.ops[0])];
+                    }
+                } else if (bi.op == BcInst::Opcode::BinOp || bi.op == BcInst::Opcode::Cmp) {
+                    uint64_t m = 0ull;
+                    if (bi.ops.size() >= 1u && bi.ops[0] < nvals) {
+                        m |= arg_dep[static_cast<size_t>(bi.ops[0])];
+                    }
+                    if (bi.ops.size() >= 2u && bi.ops[1] < nvals) {
+                        m |= arg_dep[static_cast<size_t>(bi.ops[1])];
+                    }
+                    arg_dep[bi.val_id] = m;
+                } else if (bi.op == BcInst::Opcode::Select && bi.ops.size() >= 3u) {
+                    uint64_t m = 0ull;
+                    for (size_t k = 0u; k < 3u; ++k) {
+                        if (bi.ops[k] < nvals) m |= arg_dep[static_cast<size_t>(bi.ops[k])];
+                    }
+                    arg_dep[bi.val_id] = m;
+                }
+            }
+        }
+    }
+    pfb->param_branch_mask = br_mask;
+
+    if (body_idx != SIZE_MAX) {
+        std::lock_guard<std::mutex> lock(pm.parsed_fn_mu);
+        if (pm.parsed_fn_blocks.size() < pm.function_bodies.size()) {
+            pm.parsed_fn_blocks.resize(pm.function_bodies.size());
+        }
+        if (!pm.parsed_fn_blocks[body_idx]) {
+            pm.parsed_fn_blocks[body_idx] = pfb;
+        }
+        return pm.parsed_fn_blocks[body_idx];
+    }
+    return pfb;
+}
 
 struct ParsedCacheKey {
     uint64_t h1 = 0;
@@ -2662,6 +2775,9 @@ struct SliceWriteLoopMeta {
     uint32_t sz_y = 0u;
     uint32_t dst_x_add_id = 0u;
     uint32_t dst_y_add_id = 0u;
+    bool has_explicit_size = false;
+    uint32_t req_sz_x = 0u;
+    uint32_t req_sz_y = 0u;
 };
 
 struct InlineCallContext {
@@ -2701,7 +2817,7 @@ struct InlineCallContext {
 };
 
 // Lower one parsed function body to SnapFunction using BitcodeAirOptions.
-bool lower_function_body(BcModule& local_mod,
+bool lower_function_body(const ParsedAirModule& parsed_mod,
                          const BcFuncDecl& fn_decl,
                          const std::vector<BitstreamParser::Entry>& fn_entries,
                          const BitcodeAirOptions& opts,
@@ -2711,15 +2827,17 @@ bool lower_function_body(BcModule& local_mod,
                          SnapFunction* out_fn,
                          std::string* out_error,
                          InlineCallContext* inline_ctx = nullptr) {
-    struct ScopedModRestore {
-        BcModule& m;
-        size_t saved_consts;
-        size_t saved_types;
-        ~ScopedModRestore() {
-            m.constants.resize(saved_consts);
-            m.types.resize(saved_types);
-        }
-    } mod_restore{local_mod, local_mod.constants.size(), local_mod.types.size()};
+    std::shared_ptr<const ParsedFunctionBlock> pfb =
+        get_or_parse_fn_block(parsed_mod, fn_decl, fn_entries, out_error);
+    if (!pfb) {
+        return false;
+    }
+    const BcModule& local_mod = pfb->fn_mod;
+    const std::vector<BcModule::ValSlot>& values = pfb->values;
+    const std::vector<BcBasicBlock>& bbs = pfb->bbs;
+    const uint32_t ret_type_id = pfb->ret_type_id;
+    const size_t num_args = pfb->num_args;
+    const uint32_t arg_base_val = pfb->arg_base_val;
 
     std::unordered_set<std::string> owned_inline_stack;
     std::unordered_set<std::string>& active_inline_stack =
@@ -2746,15 +2864,6 @@ bool lower_function_body(BcModule& local_mod,
         (inline_ctx && !inline_ctx->is_cross_module && inline_ctx->next_local_mem_offset)
             ? *inline_ctx->next_local_mem_offset
             : owned_next_local_mem_offset;
-    std::vector<BcModule::ValSlot> values = local_mod.module_values;
-    std::vector<BcBasicBlock> bbs;
-    uint32_t ret_type_id = 0u;
-    size_t num_args = 0u;
-    uint32_t arg_base_val = 0u;
-    if (!parse_function_block(local_mod, fn_decl, fn_entries, values, bbs, &ret_type_id, &num_args,
-                              &arg_base_val, out_error)) {
-        return false;
-    }
 
     // Parse stage & signature metadata (!air.vertex, !air.fragment, !air.kernel)
     if (!inline_ctx) {
@@ -7065,8 +7174,8 @@ bool lower_function_body(BcModule& local_mod,
                                 ? callee_parsed->get_default_static_globals()
                                 : (custom_cg = evaluate_static_initializers(
                                        callee_parsed->mod, callee_parsed->function_bodies,
-                                       callee_opts, &callee_parsed->base_global_mem));
-                        BcModule callee_work_mod = callee_parsed->mod;
+                                       callee_opts, &callee_parsed->base_global_mem,
+                                       callee_parsed.get()));
                         InlineCallContext sub_ctx{};
                         sub_ctx.next_id = &next_id;
                         sub_ctx.next_label = &next_tramp_label;
@@ -7089,7 +7198,7 @@ bool lower_function_body(BcModule& local_mod,
                         sub_ctx.arg_alloca_ptrs = call_alloca_ptrs;
                         sub_ctx.arg_imageblock_ptrs = call_ib_ptrs;
                         sub_ctx.arg_interp_slots = call_interp_slots;
-                        (void)lower_function_body(callee_work_mod, *callee_decl, *callee_body,
+                        (void)lower_function_body(*callee_parsed, *callee_decl, *callee_body,
                                                   callee_opts, callee_globals,
                                                   callee_parsed->defined_funcs, nullptr, out_fn,
                                                   out_error, &sub_ctx);
@@ -7200,8 +7309,9 @@ bool lower_function_body(BcModule& local_mod,
                                 ? callee_parsed->get_default_static_globals()
                                 : (custom_callee_globals = evaluate_static_initializers(
                                        callee_parsed->mod, callee_parsed->function_bodies,
-                                       callee_opts, &callee_parsed->base_global_mem));
-                        BcModule callee_work_mod = callee_parsed->mod;
+                                       callee_opts, &callee_parsed->base_global_mem,
+                                       callee_parsed.get()));
+                        const BcModule& callee_work_mod = callee_parsed->mod;
 
                         const TypeDesc* fty = callee_work_mod.get_type(callee_decl->func_type_id);
                         std::vector<ValueType> rtypes = expected_rtypes;
@@ -7342,7 +7452,7 @@ bool lower_function_body(BcModule& local_mod,
                             sub_ctx.arg_func_names = call_fn_names;
                         }
 
-                        if (!lower_function_body(callee_work_mod, *callee_decl, *callee_body, callee_opts,
+                        if (!lower_function_body(*callee_parsed, *callee_decl, *callee_body, callee_opts,
                                                  callee_globals, callee_parsed->defined_funcs, nullptr,
                                                  out_fn, out_error, &sub_ctx)) {
                             return false;
@@ -7517,6 +7627,28 @@ bool lower_function_body(BcModule& local_mod,
                     bool can_outline =
                         (o_fty && o_fty->kind == TypeDesc::Kind::Function &&
                          o_fty->members.size() == n_call_args + 1u);
+                    // Non-`noinline` helpers called with a compile-time constant integer argument
+                    // that drives a Switch/CondBranch inside the callee (e.g. QuartzCore
+                    // `apply_color_opcode(fc_color_opcodes[i], ...)` where opcode is 0/no-op!)
+                    // should inline with constant propagation instead of outlining all 25 branches!
+                    const bool is_explicit_noinline = (cname.find("noinline") != std::string::npos);
+                    if (can_outline && !is_explicit_noinline) {
+                        if (auto callee_pfb = get_or_parse_fn_block(
+                                parsed_mod, *o_decl, *df_it->second.second, nullptr)) {
+                            if (callee_pfb->param_branch_mask != 0ull) {
+                                for (size_t a = 1u; a < bi.ops.size() && (a - 1u) < 64u; ++a) {
+                                    const uint32_t ai = static_cast<uint32_t>(a - 1u);
+                                    if (((callee_pfb->param_branch_mask >> ai) & 1ull) == 0ull) continue;
+                                    const uint32_t av = static_cast<uint32_t>(bi.ops[a]);
+                                    std::vector<uint64_t> ci;
+                                    if (resolve_const_ints(av, &ci) && ci.size() == 1u) {
+                                        can_outline = false;
+                                        break;
+                                    }
+                                }
+                            }
+                        }
+                    }
                     std::unordered_map<uint32_t, uint32_t> o_tex, o_samp, o_isamp;
                     AggSlotMap o_agg_tex, o_agg_samp, o_agg_isamp;
                     std::unordered_map<uint32_t, AllocaPtr> o_alloca;
@@ -7859,7 +7991,7 @@ bool lower_function_body(BcModule& local_mod,
                                 sub_ctx.arg_func_names[ai] = fnit->second;
                             }
                         }
-                        if (!lower_function_body(local_mod, *df_it->second.first, *df_it->second.second,
+                        if (!lower_function_body(parsed_mod, *df_it->second.first, *df_it->second.second,
                                                  opts, static_globals, defined_funcs, nullptr, out_fn,
                                                  out_error, &sub_ctx)) {
                             return false;
@@ -7950,7 +8082,7 @@ bool lower_function_body(BcModule& local_mod,
                             sub_ctx.arg_func_names[ai] = fnit->second;
                         }
                     }
-                    if (!lower_function_body(local_mod, *df_it->second.first, *df_it->second.second, opts,
+                    if (!lower_function_body(parsed_mod, *df_it->second.first, *df_it->second.second, opts,
                                              static_globals, defined_funcs, nullptr, out_fn,
                                              out_error, &sub_ctx)) {
                         return false;
@@ -10094,10 +10226,13 @@ bool lower_function_body(BcModule& local_mod,
                         }
                     }
                     uint32_t sz_x = rem_x, sz_y = rem_y;
+                    uint32_t req_sz_x = 0u, req_sz_y = 0u;
                     if (has_explicit_size) {
                         const auto sz_xy = get_lanes(sz_vid);
                         const uint32_t req_x = sz_xy.size() >= 1u ? ensure_u32_lane(sz_vid, sz_xy[0]) : zero_u32;
                         const uint32_t req_y = sz_xy.size() >= 2u ? ensure_u32_lane(sz_vid, sz_xy[1]) : zero_u32;
+                        req_sz_x = req_x;
+                        req_sz_y = req_y;
                         uint32_t cx_id = 0u, cy_id = 0u;
                         {
                             Inst& cx = emit_inst(Op::ICmp, ValueType::U32);
@@ -10317,7 +10452,7 @@ bool lower_function_body(BcModule& local_mod,
                         sw_y_init_id, sw_x_init_id, sw_x_step_id, sw_y_step_id, y_done,
                         tex_slot, is_arr, vst, nch, elem_b, base_off, ib_sample_id,
                         ib_base_x, ib_base_y, tex_x, tex_y, slice_id, mip_id, sz_x, sz_y,
-                        dst_x, dst_y});
+                        dst_x, dst_y, has_explicit_size, req_sz_x, req_sz_y});
                 } else if (cname.rfind("air.get_imageblock_width", 0) == 0 ||
                            cname.rfind("air.get_imageblock_height", 0) == 0) {
                     out_fn->uses_imageblock = true;
@@ -16356,7 +16491,7 @@ bool lower_function_body(BcModule& local_mod,
             sub_ctx.arg_alloca_ptrs = oh.arg_alloca_ptrs;
             sub_ctx.arg_const_ptrs = oh.arg_const_ptrs;
             sub_ctx.arg_func_names = oh.arg_func_names;
-            if (!lower_function_body(local_mod, *oh.callee_decl, *oh.callee_body, opts,
+            if (!lower_function_body(parsed_mod, *oh.callee_decl, *oh.callee_body, opts,
                                      static_globals, defined_funcs, nullptr, out_fn, out_error,
                                      &sub_ctx)) {
                 return false;
@@ -16877,15 +17012,22 @@ bool lower_function_body(BcModule& local_mod,
                 if (end_br_idx == SIZE_MAX) continue;
             }
 
-            // 5b. Direct-Write LM & Barrier Elimination (V35.7):
-            // When this is the sole slice-write loop in the compute kernel, has zero cross-thread
-            // imageblock/LM reads, zero reads of `sw.tex_slot` (write-only output texture, so
-            // direct stores cannot race with neighbor reads in in-place blurs!), and every
-            // ImageblockWrite is a complete contiguous `sw.nch`-channel store preceding the guard
-            // with no intervening barrier, rewrite each ImageblockWrite group directly into a
-            // bounds-guarded `ImageStoreEx(tex_slot, tex_x + wx, tex_y + wy, vals)`, remove the
-            // slice-write loop & redundant workgroup barrier, and clear `uses_imageblock`!
-            if (slice_write_loops.size() == 1u && sw.base_off == 0 && sw.ib_sample_id == 0u &&
+            // 5b. Direct-Write LM & Barrier Elimination (V35.7, strictly gated in V35.16):
+            // ONLY legal when:
+            //   (a) `write_imageblock_slice` has an explicit `slice_size` provably equal to
+            //       `(LocalSizeX, LocalSizeY)` (disqualifies dynamic UBO `slice_size` kernels
+            //       like `narrow_blur_*_compute`/`blur_copy_compute` and fixed `32x32` kernels
+            //       like `compute_simd_blur_*` where `LocalSize < ImageblockWidth/Height`!),
+            //   (b) every `ImageblockWrite` writes at direct 1:1 `(LocalIdX, LocalIdY)` coordinates
+            //       (disqualifies transposed/swizzled writes like `compute_simd_blur_*`),
+            //   (c) no user `ImageblockWidth`/`ImageblockHeight` query exists outside the slice
+            //       block, zero cross-thread imageblock/LM reads, and zero reads of `sw.tex_slot`.
+            const bool slice_size_matches_local =
+                sw.has_explicit_size &&
+                resolves_to_thread_pos(sw.req_sz_x, SysValueKind::LocalSizeX, 0) &&
+                resolves_to_thread_pos(sw.req_sz_y, SysValueKind::LocalSizeY, 0);
+            if (slice_size_matches_local &&
+                slice_write_loops.size() == 1u && sw.base_off == 0 && sw.ib_sample_id == 0u &&
                 sw.nch >= 1u && sw.nch <= 4u &&
                 is_zero_val(sw.ib_base_x, 0) && is_zero_val(sw.ib_base_y, 0)) {
                 bool direct_ok = true;
@@ -16910,6 +17052,12 @@ bool lower_function_body(BcModule& local_mod,
                         break;
                     }
                     if (!in_loop_body && ins.op == Op::ImageblockRead) {
+                        direct_ok = false;
+                        break;
+                    }
+                    if ((k < true_lbl_idx || k > end_br_idx) && ins.op == Op::SysValue &&
+                        (ins.sysval == SysValueKind::ImageblockWidth ||
+                         ins.sysval == SysValueKind::ImageblockHeight)) {
                         direct_ok = false;
                         break;
                     }
@@ -16954,6 +17102,11 @@ bool lower_function_body(BcModule& local_mod,
                         if (has_xy) {
                             grp.wx = ins.operands[1];
                             grp.wy = ins.operands[2];
+                            if (!resolves_to_thread_pos(grp.wx, SysValueKind::LocalIdX, 0) ||
+                                !resolves_to_thread_pos(grp.wy, SysValueKind::LocalIdY, 0)) {
+                                direct_ok = false;
+                                break;
+                            }
                         }
                         for (uint32_t c = 0u; c < sw.nch; ++c) {
                             const Inst& wc = insts[k + c];
@@ -17453,9 +17606,9 @@ bool BitcodeAirReader::load_from_memory(const uint8_t* data,
         opts.function_constants.empty()
             ? parsed->get_default_static_globals()
             : (custom_static_globals = evaluate_static_initializers(
-                   parsed->mod, parsed->function_bodies, opts, &parsed->base_global_mem));
+                   parsed->mod, parsed->function_bodies, opts, &parsed->base_global_mem,
+                   parsed.get()));
 
-    BcModule work_mod = parsed->mod;
     size_t body_idx = 0;
     for (const auto& fn_decl : parsed->mod.functions) {
         if (fn_decl.is_proto) continue;
@@ -17467,7 +17620,7 @@ bool BitcodeAirReader::load_from_memory(const uint8_t* data,
             continue;
         }
         SnapFunction sfn{};
-        if (!lower_function_body(work_mod, fn_decl, body, opts, static_globals,
+        if (!lower_function_body(*parsed, fn_decl, body, opts, static_globals,
                                  parsed->defined_funcs, out_reflection, &sfn, out_error)) {
             return false;
         }

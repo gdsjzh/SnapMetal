@@ -534,6 +534,7 @@ struct FlexRenderHint {
     bool any_load = false;
     bool any_dontcare_store = false;
     bool any_uncompressed_linear = false;
+    bool any_horiz_unpadded_linear = false;
     bool want_vsc = false;
     /// Optional cached env overrides (`-1` = read getenv dynamically for standalone/host tests).
     int8_t force_sysmem_override = -1;

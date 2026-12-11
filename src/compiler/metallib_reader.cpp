@@ -130,10 +130,16 @@ bool parse_mtlb_container(const uint8_t* data,
                           const uint8_t* backing_base,
                           bool zero_copy,
                           std::vector<MetallibEntry>* out_entries,
-                          std::string* out_error) {
+                          std::string* out_error,
+                          uint8_t* out_library_type = nullptr,
+                          std::string* out_install_name = nullptr) {
     if (size < 88 || !fourcc_eq(data, "MTLB")) {
         if (out_error) *out_error = "unsupported shader library header (expected MTLB or AIR bitcode)";
         return false;
+    }
+
+    if (out_library_type) {
+        *out_library_type = data[0x0Au];
     }
 
     const uint64_t func_off = read_u64(data + 0x18);
@@ -148,6 +154,40 @@ bool parse_mtlb_container(const uint8_t* data,
     if (bitcode_off >= size || bitcode_sz > size - bitcode_off) {
         if (out_error) *out_error = "MTLB bitcode section out of bounds";
         return false;
+    }
+
+    if (out_install_name && out_install_name->empty()) {
+        auto scan_install_name_tags = [&](size_t start_off, size_t end_off) {
+            size_t tpos = start_off;
+            while (tpos + 4u <= end_off) {
+                const uint8_t* tag = data + tpos;
+                tpos += 4u;
+                if (fourcc_eq(tag, "ENDT")) break;
+                if (tpos + 2u > end_off) break;
+                const uint16_t tlen = read_u16(data + tpos);
+                tpos += 2u;
+                if (tlen > end_off - tpos) break;
+                if ((fourcc_eq(tag, "NAME") || fourcc_eq(tag, "INSN")) && tlen > 0u) {
+                    size_t slen = tlen;
+                    while (slen > 0u && data[tpos + slen - 1u] == 0u) --slen;
+                    if (slen > 0u) {
+                        out_install_name->assign(reinterpret_cast<const char*>(data + tpos), slen);
+                        return;
+                    }
+                }
+                tpos += tlen;
+            }
+        };
+        // Apple dynamic MTLB (type == 2, e.g. CoreImage.metallib) appends a tagged tail
+        // `NAME <u16 len> <installName\0> ENDT` immediately after the bitcode section;
+        // also check any extended header tags between 0x58 and func_off.
+        const size_t tail_off = static_cast<size_t>(bitcode_off + bitcode_sz);
+        if (tail_off < size) {
+            scan_install_name_tags(tail_off, size);
+        }
+        if (out_install_name->empty() && func_off > 0x58u) {
+            scan_install_name_tags(0x58u, static_cast<size_t>(func_off));
+        }
     }
 
     size_t pos = static_cast<size_t>(func_off);
@@ -328,6 +368,8 @@ bool parse_impl(const uint8_t* data,
     out_archive->entries.clear();
     out_archive->backing_blob.reset();
     out_archive->name_index.clear();
+    out_archive->library_type = 0u;
+    out_archive->install_name.clear();
 
     const uint8_t* slice_data = nullptr;
     size_t slice_size = 0;
@@ -374,7 +416,8 @@ bool parse_impl(const uint8_t* data,
 
     // Case 3: Apple Metal Library (`MTLB`) container
     if (!parse_mtlb_container(data, size, zero_copy ? data : nullptr, zero_copy,
-                              &out_archive->entries, out_error)) {
+                              &out_archive->entries, out_error,
+                              &out_archive->library_type, &out_archive->install_name)) {
         if (out_archive->entries.empty() && out_error && out_error->empty()) {
             *out_error = "MTLB archive contains no decodable AIR functions";
         }

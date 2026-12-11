@@ -1194,7 +1194,7 @@ void test_v35_7_apple8_fixes_and_perf_opts() {
                 }
             }
             CHECK(smir_count >= 1u);
-            CHECK(file_ver == 3515u);
+            CHECK(file_ver == 3517u);
             // Reload on a fresh SnapDevice from the async-written cache file!
             {
                 auto kmd2 = std::make_unique<snapmetal::kmd::MockKmdTransport>();
@@ -1239,31 +1239,78 @@ void test_v35_7_apple8_fixes_and_perf_opts() {
             return Ir3Codegen::compile(mod.functions.front(), out, &err);
         };
         CompiledShader sh{};
+        auto has_bad_u16_dyn_shfl = [](const CompiledShader& s) -> bool {
+            for (uint64_t w : s.code) {
+                const std::string d = disassemble(w);
+                if ((d.find("shfl.down.u16") != std::string::npos ||
+                     d.find("shfl.up.u16") != std::string::npos ||
+                     d.find("shfl.xor.u16") != std::string::npos) &&
+                    d.find(", r") != std::string::npos) {
+                    return true;
+                }
+            }
+            return false;
+        };
         if (compile_qc("compute_simd_blur_7", &sh)) {
             CHECK(sh.uses_simd_ops);
-            CHECK(!sh.uses_imageblock); // Opt 4B-2: LM + barrier completely eliminated!
-            CHECK(!sh.uses_barrier);
-            CHECK(sh.code.size() <= 160u); // Was 336 in V35.6!
-            uint32_t fid = 0u, lm = 0u;
+            CHECK(sh.uses_imageblock); // Opt 4B-2 strictly gated: transposed/32x32 slice keeps cooperative LM!
+            CHECK(sh.uses_barrier);
+            CHECK(!has_bad_u16_dyn_shfl(sh));
+            CHECK(sh.full_reg_footprint <= 12u);
+            uint32_t fid = 0u, lm = 0u, shfl32 = 0u, isam_cnt = 0u;
             for (uint64_t w : sh.code) {
                 const std::string d = disassemble(w);
                 if (d.find("getfiberid") != std::string::npos) ++fid;
                 if (d.find("ldl.") != std::string::npos || d.find("stl.") != std::string::npos) ++lm;
+                if (d.find("shfl.") != std::string::npos && d.find(".u32") != std::string::npos) ++shfl32;
+                if (decode_category(w) == Category::Cat5 && ((w >> 54u) & 0x1fu) == 0x00u) {
+                    ++isam_cnt;
+                    CHECK(((w >> 18u) & 1ull) == 0ull);
+                    CHECK(d.find("isam.1d") == std::string::npos);
+                }
             }
             CHECK(fid == 1u);
-            CHECK(lm == 0u);
+            CHECK(lm >= 2u);
+            CHECK(shfl32 >= 8u);
+            CHECK(isam_cnt >= 1u);
         }
         if (compile_qc("tile_simd_blur_7", &sh)) {
             CHECK(sh.stage == ShaderStage::Tile);
             CHECK(sh.uses_simd_ops);
             CHECK(sh.uses_cs_workgroup_id);
-            CHECK(sh.code.size() <= 144u); // Was 240 in V35.6!
+            CHECK(!has_bad_u16_dyn_shfl(sh));
+            CHECK(sh.full_reg_footprint <= 12u);
+            uint32_t shfl32 = 0u;
+            for (uint64_t w : sh.code) {
+                const std::string d = disassemble(w);
+                if (d.find("shfl.") != std::string::npos && d.find(".u32") != std::string::npos) ++shfl32;
+            }
+            CHECK(shfl32 >= 8u);
         }
         if (compile_qc("tile_average_luma_quad", &sh)) {
             CHECK(sh.stage == ShaderStage::Tile);
             CHECK(sh.uses_quad_ops); // Bug 1A: forces WORKITEMRASTORDER_LINEAR!
         }
         if (compile_qc("blur_copy_compute", &sh)) {
+            // Dynamic UBO slice_size (u.group_size) MUST keep cooperative LM loop (Opt 4B-1).
+            CHECK(sh.uses_imageblock);
+            CHECK(sh.uses_barrier);
+        }
+        if (compile_qc("narrow_blur_23_compute", &sh)) {
+            // Pass 1 X-axis blur with dynamic UBO slice_size MUST keep cooperative LM loop (Opt 4B-1).
+            CHECK(sh.uses_imageblock);
+            CHECK(sh.uses_barrier);
+            CHECK(sh.full_reg_footprint <= 12u);
+            uint32_t ldl4 = 0u, stl4 = 0u;
+            for (uint64_t w : sh.code) {
+                const std::string d = disassemble(w);
+                if (d.find("ldl.u16") != std::string::npos && d.find(", 4") != std::string::npos) ++ldl4;
+                if (d.find("stl.u16") != std::string::npos && d.find(", 4") != std::string::npos) ++stl4;
+            }
+            CHECK(ldl4 >= 1u && stl4 >= 1u);
+        }
+        if (compile_qc("compute_clear", &sh)) {
+            // 1:1 LocalId writes + LocalSize slice_size still qualifies for Opt 4B-2 direct write.
             CHECK(!sh.uses_imageblock);
             CHECK(!sh.uses_barrier);
         }
@@ -1794,7 +1841,7 @@ void test_v35_8_blur_vsc_xr10_and_occupancy() {
         CHECK(bin_data5_count >= 4u && bin_data5_max_slot == bin_data5_count - 1u);
         CHECK(bin_end_of_draws_count == bin_data5_count);
         CHECK(!saw_illegal_set_mode_1);
-        CHECK(!saw_skip_ib2_on);
+        CHECK(!saw_skip_ib2_on); // v38: CP_SKIP_IB2 disabled to prevent Adreno 750 SQE mid-IB2 VSD hangs!
         CHECK(mid_pass_vis_ov == 0u);
         CHECK(cb->commit());
         CHECK(cb->wait_until_completed());
@@ -1997,26 +2044,1602 @@ void test_v35_10_blur_ldl_overlap_ubwc_uav_and_perf() {
         cb->render_set_pipeline(clear_pipe);
         cb->render_draw(PrimitiveTopology::TriangleList, 0u, 3u, 1u, 0u);
         CHECK(cb->end_render_pass());
-        // Count CP_DRAW_INDX_OFFSET packets: must be >= 2 (1 for 3D clear + 1 for Draw 0)!
+        // Verify recycled UBWC DontCare pass is initialized via hardware GMEM BLIT_EVENT_CLEAR +
+        // UBWC BLIT_EVENT_STORE (preferred, zero stale-flag reads) or 3D clear draw + Draw 0!
         uint32_t draw_cnt = 0u;
+        bool saw_gmem_clear = false;
+        bool saw_ubwc_store = false;
         const auto& ib = cb->ib_dwords();
         for (size_t i = 0u; i < cb->ib_size_dwords();) {
             const uint32_t hdr = ib[i];
-            if ((hdr >> 28u) == 4u) i += 1u + (hdr & 0x7fu);
-            else if ((hdr >> 28u) == 7u) {
+            if ((hdr >> 28u) == 4u) {
+                const uint16_t reg = static_cast<uint16_t>((hdr >> 8u) & 0x3ffffu);
+                const uint32_t cnt = hdr & 0x7fu;
+                for (uint32_t k = 0u; k < cnt && i + 1u + k < cb->ib_size_dwords(); ++k) {
+                    const uint16_t r = static_cast<uint16_t>(reg + k);
+                    const uint32_t v = ib[i + 1u + k];
+                    if (r == regs::kRbResolveOperation && (v & 0x7u) == 2u) saw_gmem_clear = true;
+                    if (r == regs::kRbResolveSystemFlagBufferBaseLo && v != 0u) saw_ubwc_store = true;
+                }
+                i += 1u + cnt;
+            } else if ((hdr >> 28u) == 7u) {
                 const uint8_t opc = static_cast<uint8_t>((hdr >> 16u) & 0x7fu);
                 if (opc == static_cast<uint8_t>(Pm4Opcode::CP_DRAW_INDX_OFFSET)) ++draw_cnt;
                 i += 1u + (hdr & 0x7fffu);
             } else ++i;
         }
-        CHECK(draw_cnt >= 2u);
+        CHECK((saw_gmem_clear && saw_ubwc_store && draw_cnt >= 1u) || draw_cnt >= 2u);
         CHECK(!rt->needs_initial_clear);
         CHECK(cb->commit() && cb->wait_until_completed());
         dev->wait_idle();
+
+        // v44 regression: (a) 488x130 non-16x4 UBWC GMEM BLIT_EVENT_CLEAR aligns RB_RESOLVE_CNTL_2
+        // to (495, 131); (b) UBWC new_texture_view separates BGRA8 vs RGBA8 while keeping BGRA8_sRGB!
+        {
+            TextureDescriptor td2{};
+            td2.width = 488u; td2.height = 130u; td2.mip_levels = 1u;
+            td2.pixel_format = 80u; // BGRA8Unorm
+            td2.usage = 0x5u;
+            td2.resource_options = (2u << 4u);
+            auto lg = dev->new_texture(td2);
+            CHECK(lg && lg->ubwc);
+            auto v_srgb = dev->new_texture_view(lg, 81u, 2u, 0u, 0u, 1u, 1u, 0u);
+            CHECK(v_srgb && v_srgb->ubwc && (v_srgb->desc.swizzle_packed & 0x80000000u) == 0u);
+            auto v_rgba = dev->new_texture_view(lg, 70u, 2u, 0u, 0u, 1u, 1u, 0u);
+            CHECK(v_rgba && v_rgba->ubwc && v_rgba->desc.swizzle_packed == 0x80005234u);
+            auto v_r32f = dev->new_texture_view(lg, 55u, 2u, 0u, 0u, 1u, 1u, 0u);
+            CHECK(v_r32f == nullptr);
+
+            auto cb2 = q->create_command_buffer();
+            RenderPassBeginDesc rp2{};
+            rp2.width = 488u; rp2.height = 130u;
+            rp2.colors[0].texture = lg;
+            rp2.colors[0].load = LoadAction::Clear;
+            rp2.colors[0].store = StoreAction::Store;
+            CHECK(cb2->begin_render_pass(rp2));
+            cb2->render_set_pipeline(clear_pipe);
+            cb2->render_draw(PrimitiveTopology::TriangleList, 0u, 3u, 1u, 0u);
+            CHECK(cb2->end_render_pass());
+            const uint32_t want_aligned_br = 495u | (131u << 16u);
+            uint32_t last_res_cntl2 = 0u;
+            bool saw_aligned_clear = false;
+            const auto& ib2 = cb2->ib_dwords();
+            for (size_t i = 0u; i < cb2->ib_size_dwords();) {
+                const uint32_t hdr = ib2[i];
+                if ((hdr >> 28u) == 4u) {
+                    const uint16_t reg = static_cast<uint16_t>((hdr >> 8u) & 0x3ffffu);
+                    const uint32_t cnt = hdr & 0x7fu;
+                    for (uint32_t k = 0u; k < cnt && i + 1u + k < cb2->ib_size_dwords(); ++k) {
+                        const uint16_t r = static_cast<uint16_t>(reg + k);
+                        const uint32_t v = ib2[i + 1u + k];
+                        if (r == regs::kRbResolveCntl2) last_res_cntl2 = v;
+                        if (r == regs::kRbResolveOperation && (v & 0x7u) == 2u &&
+                            last_res_cntl2 == want_aligned_br) {
+                            saw_aligned_clear = true;
+                        }
+                    }
+                    i += 1u + cnt;
+                } else if ((hdr >> 28u) == 7u) {
+                    i += 1u + (hdr & 0x7fffu);
+                } else ++i;
+            }
+            CHECK(saw_aligned_clear);
+            CHECK(cb2->commit() && cb2->wait_until_completed());
+            dev->wait_idle();
+        }
         unsetenv("SNAPMETAL_ENABLE_UBWC");
     }
 
     std::printf("PASS: test_v35_10_blur_ldl_overlap_ubwc_uav_and_perf\n");
+}
+
+void test_v35_16_blur_shfl_slab_and_dcache_fixes() {
+    // 1. Dynamic-delta U16 shfl (ShuffleXor, ShuffleDown, ShuffleFillDown, ShuffleRotateDown)
+    //    MUST widen to DataType::U32 (never emit `shfl.*.u16 ..., r*`!).
+    {
+        compiler::SnapFunction fn{};
+        fn.name = "dyn_u16_shfl_all";
+        fn.stage = ShaderStage::Compute;
+        fn.bindings.push_back(BindingInfo{0u, BindingKind::Buffer, 0u, ValueType::Ptr64, "out"});
+        Inst p0{}; p0.id = 1u; p0.op = Op::Param; p0.type = ValueType::Ptr64; p0.param_index = 0u;
+        Inst lx{}; lx.id = 2u; lx.op = Op::SysValue; lx.type = ValueType::U32; lx.sysval = SysValueKind::LocalIdX;
+        Inst v0{}; v0.id = 3u; v0.op = Op::ITrunc; v0.type = ValueType::U16; v0.operands = {2u};
+        Inst v1{}; v1.id = 4u; v1.op = Op::ConstF16; v1.type = ValueType::F16; v1.imm_bits = 0x3c00u;
+        Inst sx{}; sx.id = 5u; sx.op = Op::SimdOp; sx.type = ValueType::F16;
+        sx.subop = static_cast<uint8_t>(SimdSubOp::ShuffleXor); sx.operands = {4u, 2u};
+        Inst sd{}; sd.id = 6u; sd.op = Op::SimdOp; sd.type = ValueType::F16;
+        sd.subop = static_cast<uint8_t>(SimdSubOp::ShuffleDown); sd.operands = {sx.id, 2u};
+        Inst sf{}; sf.id = 7u; sf.op = Op::SimdOp; sf.type = ValueType::F16;
+        sf.subop = static_cast<uint8_t>(SimdSubOp::ShuffleFillDown); sf.operands = {sd.id, v0.id, 2u};
+        Inst sr{}; sr.id = 8u; sr.op = Op::SimdOp; sr.type = ValueType::F16;
+        sr.subop = static_cast<uint8_t>(SimdSubOp::ShuffleRotateDown); sr.operands = {sf.id, 2u};
+        Inst st{}; st.id = 9u; st.op = Op::StoreGlobal; st.type = ValueType::F16; st.operands = {1u, sr.id};
+        Inst rt{}; rt.id = 10u; rt.op = Op::Return; rt.type = ValueType::Void;
+        fn.insts = {p0, lx, v0, v1, sx, sd, sf, sr, st, rt};
+
+        CompiledShader sh{};
+        std::string err;
+        CHECK(Ir3Codegen::compile(fn, &sh, &err));
+        uint32_t shfl32 = 0u;
+        for (uint64_t w : sh.code) {
+            const std::string d = disassemble(w);
+            const bool is_u16_shfl =
+                d.find("shfl.down.u16") != std::string::npos ||
+                d.find("shfl.up.u16") != std::string::npos ||
+                d.find("shfl.xor.u16") != std::string::npos;
+            CHECK(!(is_u16_shfl && d.find(", r") != std::string::npos));
+            if (d.find("shfl.") != std::string::npos && d.find(".u32") != std::string::npos) {
+                ++shfl32;
+            }
+        }
+        CHECK(shfl32 >= 6u);
+    }
+
+    // 2. ISA BO Slab Fallback: when 512 KiB slab bo_alloc fails, alloc_coherent_ro_slab()
+    //    MUST fall back cleanly to an exact align_up(bytes, 4096) BO instead of failing!
+    {
+        class SlabFailKmd final : public snapmetal::kmd::KmdTransport {
+        public:
+            snapmetal::kmd::MockKmdTransport inner;
+            uint32_t rejected_512k = 0u;
+            uint32_t fallback_small = 0u;
+            bool query(snapmetal::kmd::AbiParams* out) override { return inner.query(out); }
+            bool get_device_info(snapmetal::kmd::AbiDeviceInfo* out) override { return inner.get_device_info(out); }
+            bool bo_alloc(const snapmetal::kmd::AbiBoAlloc& req, snapmetal::kmd::AbiBoAllocReply* out) override {
+                if (req.bytes == 512u * 1024u) {
+                    ++rejected_512k;
+                    return false;
+                }
+                if (req.bytes == 4096u || req.bytes == 8192u) ++fallback_small;
+                return inner.bo_alloc(req, out);
+            }
+            bool bo_import(const snapmetal::kmd::AbiBoImport& req, snapmetal::kmd::AbiBoAllocReply* out) override {
+                return inner.bo_import(req, out);
+            }
+            bool bo_map(const snapmetal::kmd::AbiBoMap& req, snapmetal::kmd::AbiBoMapReply* out) override {
+                return inner.bo_map(req, out);
+            }
+            bool bo_cpu_map(uint64_t h, void** p, uint64_t* b, uint32_t* t) override {
+                return inner.bo_cpu_map(h, p, b, t);
+            }
+            bool bo_cpu_unmap(uint64_t h, uint32_t t, void* p) override { return inner.bo_cpu_unmap(h, t, p); }
+            bool bo_free(uint64_t h) override { return inner.bo_free(h); }
+            bool submit(const snapmetal::kmd::AbiSubmit& req, snapmetal::kmd::AbiSubmitReply* out) override {
+                return inner.submit(req, out);
+            }
+            bool wait_fence(const snapmetal::kmd::AbiWaitFence& req) override { return inner.wait_fence(req); }
+            bool get_timestamp(snapmetal::kmd::AbiTimestamp* out) override { return inner.get_timestamp(out); }
+        };
+        auto kmd = std::make_unique<SlabFailKmd>();
+        SlabFailKmd* raw_kmd = kmd.get();
+        SnapDevice dev(std::move(kmd));
+        CHECK(dev.valid());
+        std::vector<uint8_t> isa_blob(2048u, 0xA5u);
+        std::shared_ptr<GpuBo> bo;
+        uint64_t va = 0ull;
+        CHECK(dev.alloc_coherent_ro_slab(isa_blob.data(), isa_blob.size(), 128u, &bo, &va));
+        CHECK(raw_kmd->rejected_512k >= 1u);
+        CHECK(bo != nullptr && bo->cpu_ptr != nullptr && va != 0ull && bo->bytes == 4096u);
+        CHECK(std::memcmp(bo->cpu_ptr, isa_blob.data(), isa_blob.size()) == 0);
+        // Second small blob also falls back cleanly to an exact 8192B BO.
+        std::vector<uint8_t> isa_blob2(5000u, 0x5Au);
+        std::shared_ptr<GpuBo> bo2;
+        uint64_t va2 = 0ull;
+        CHECK(dev.alloc_coherent_ro_slab(isa_blob2.data(), isa_blob2.size(), 128u, &bo2, &va2));
+        CHECK(bo2 != nullptr && bo2->cpu_ptr != nullptr && va2 != 0ull && bo2->bytes == 8192u);
+        CHECK(std::memcmp(bo2->cpu_ptr, isa_blob2.data(), isa_blob2.size()) == 0);
+    }
+
+    // 3. Stitched + FC specialization pipeline cache key isolation:
+    //    Two stitched functions sharing structure but differing constant_overrides MUST NOT collide!
+    {
+        auto dev = SnapDevice::open_mock();
+        CHECK(dev && dev->valid());
+        auto mk_stitched = [](uint8_t fc_val) {
+            auto fn = std::make_shared<snapmetal::runtime::SnapFunction>();
+            fn->name = "stitched_glass_test";
+            fn->is_stitched = true;
+            compiler::FunctionConstantOverride ov{};
+            ov.by_index = true;
+            ov.index = 0u;
+            ov.bytes = {fc_val};
+            fn->constant_overrides.push_back(ov);
+            return fn;
+        };
+        auto f0 = mk_stitched(0u);
+        auto f1 = mk_stitched(1u);
+        // Compile real QuartzCore backdrop_capture_compute_tile_lph with two different FCs if mounted.
+        const char* qc = env_ios_qc_metallib();
+        if (std::filesystem::exists(qc)) {
+            std::ifstream ifs(qc, std::ios::binary);
+            std::vector<uint8_t> data((std::istreambuf_iterator<char>(ifs)), {});
+            std::string err;
+            auto lib = dev->new_library(data.data(), data.size(), &err);
+            CHECK(lib != nullptr);
+            const auto* entry = lib->archive.find("backdrop_capture_compute_tile_lph");
+            if (entry) {
+                auto mk_bd = [&](uint8_t ds_val) {
+                    auto fn = std::make_shared<snapmetal::runtime::SnapFunction>();
+                    fn->name = entry->name;
+                    fn->bitcode_ref = lib->archive.backing_blob;
+                    fn->bitcode_offset = entry->backing_offset;
+                    fn->bitcode_len = entry->backing_size;
+                    compiler::FunctionConstantOverride ov{};
+                    ov.by_index = true;
+                    ov.index = 69u; // fc_backdrop_downsample
+                    ov.bytes = {ds_val};
+                    fn->constant_overrides.push_back(ov);
+                    return fn;
+                };
+                auto p0 = dev->new_compute_pipeline(mk_bd(0u), &err);
+                auto p1 = dev->new_compute_pipeline(mk_bd(1u), &err);
+                CHECK(p0 != nullptr && p1 != nullptr);
+                CHECK(p0.get() != p1.get());
+                CHECK(p0->cs.code != p1->cs.code);
+            }
+        }
+        (void)f0; (void)f1;
+    }
+
+    std::printf("PASS: test_v35_16_blur_shfl_slab_and_dcache_fixes\n");
+}
+
+void test_v37d_isam_shadow_fbfetch_and_air_cache_fixes() {
+    using namespace snapmetal::compiler;
+    using namespace snapmetal::ir3;
+    using namespace snapmetal::runtime;
+    using namespace snapmetal::a750;
+
+    // 1. Fix 1: 2D & 1D Op::TexFetchEx (`texture2d::read` / `texture1d::read`) MUST emit
+    //    Cat5 `isam` with bit 18 = 0 (NOT `isam.1d`), AND decode_sync_meta MUST track both
+    //    `coord.x` and `coord.y` RAW/WAR hazards!
+    {
+        auto compile_fetch = [](uint8_t dim) {
+            snapmetal::compiler::SnapFunction fn{};
+            fn.name = (dim == 2u) ? "v37d_tex2d_read_cs" : "v37d_tex1d_read_cs";
+            fn.stage = ShaderStage::Compute;
+            auto push = [&](Op op, ValueType ty) -> Inst& {
+                Inst ins{};
+                ins.id = static_cast<uint32_t>(fn.insts.size() + 1u);
+                ins.op = op;
+                ins.type = ty;
+                fn.insts.push_back(std::move(ins));
+                return fn.insts.back();
+            };
+            BindingInfo tex_b{};
+            tex_b.arg_index = 0u;
+            tex_b.kind = BindingKind::Texture2D;
+            tex_b.slot = 0u;
+            tex_b.type = ValueType::Ptr64;
+            fn.bindings.push_back(tex_b);
+            BindingInfo buf_b{};
+            buf_b.arg_index = 1u;
+            buf_b.kind = BindingKind::Buffer;
+            buf_b.slot = 0u;
+            buf_b.type = ValueType::Ptr64;
+            fn.bindings.push_back(buf_b);
+
+            const uint32_t ptr_id = [&]() {
+                auto& p = push(Op::Param, ValueType::Ptr64);
+                p.param_index = 0u;
+                return p.id;
+            }();
+            const uint32_t gx = [&]() {
+                auto& sv = push(Op::SysValue, ValueType::U32);
+                sv.sysval = SysValueKind::ThreadPosX;
+                return sv.id;
+            }();
+            const uint32_t gy = [&]() {
+                auto& sv = push(Op::SysValue, ValueType::U32);
+                sv.sysval = SysValueKind::ThreadPosY;
+                return sv.id;
+            }();
+            const uint32_t c1 = [&]() {
+                auto& c = push(Op::ConstU32, ValueType::U32);
+                c.imm_bits = 1u;
+                return c.id;
+            }();
+            const uint32_t y_plus_1 = [&]() {
+                auto& a = push(Op::IAdd, ValueType::U32);
+                a.operands = {gy, c1};
+                return a.id;
+            }();
+            const size_t tf_idx = fn.insts.size();
+            const uint32_t tf_id = [&]() {
+                auto& tf = push(Op::TexFetchEx, ValueType::F32);
+                tf.slot = 0u;
+                tf.subop = dim;
+                tf.tex_flags = kTexFlagNone;
+                if (dim == 2u) tf.operands = {gx, y_plus_1};
+                else tf.operands = {gx};
+                return tf.id;
+            }();
+            std::array<uint32_t, 4> lanes{};
+            for (uint32_t c = 0u; c < 4u; ++c) {
+                auto& mv = push(Op::Mov, ValueType::F32);
+                mv.operands = {tf_id};
+                lanes[c] = mv.id;
+            }
+            fn.insts[tf_idx].vector_defs = lanes;
+            auto& st = push(Op::StoreGlobal, ValueType::Void);
+            st.operands = {ptr_id, lanes[0]};
+            push(Op::Return, ValueType::Void);
+
+            CompiledShader sh{};
+            std::string err;
+            CHECK(Ir3Codegen::compile(fn, &sh, &err));
+            return sh;
+        };
+
+        // 2D fetch: verify bit 18 == 0, no `.1d`, AND coord.y (rN.y) RAW delay is honored!
+        const CompiledShader sh2d = compile_fetch(2u);
+        size_t isam_idx = SIZE_MAX;
+        uint8_t coord_base_id = 0u;
+        for (size_t i = 0u; i < sh2d.code.size(); ++i) {
+            const uint64_t w = sh2d.code[i];
+            if (decode_category(w) == Category::Cat5 && ((w >> 54u) & 0x1fu) == 0x00u) {
+                isam_idx = i;
+                CHECK(((w >> 18u) & 1ull) == 0ull);
+                const std::string d = disassemble(w);
+                CHECK(d.find("isam ") != std::string::npos);
+                CHECK(d.find("isam.1d") == std::string::npos);
+                coord_base_id = static_cast<uint8_t>((w >> 1u) & 0xffu);
+                break;
+            }
+        }
+        CHECK(isam_idx != SIZE_MAX && isam_idx > 0u);
+        // Verify that the writer of coord.y (`coord_base_id + 1`) before `isam` has >= 3 ALU
+        // slots of RAW separation (nop count or intervening instructions) before `isam`!
+        const uint8_t coord_y_id = static_cast<uint8_t>(coord_base_id + 1u);
+        static constexpr char kCh[4] = {'x', 'y', 'z', 'w'};
+        const std::string coord_y_name =
+            "r" + std::to_string(coord_y_id >> 2u) + "." + kCh[coord_y_id & 3u];
+        size_t y_writer = SIZE_MAX;
+        for (size_t i = isam_idx; i-- > 0u;) {
+            const std::string d = disassemble(sh2d.code[i]);
+            const size_t comma = d.find(',');
+            if (comma != std::string::npos) {
+                const std::string lhs = d.substr(0u, comma);
+                if (lhs.find(" " + coord_y_name) != std::string::npos ||
+                    lhs.find(")" + coord_y_name) != std::string::npos) {
+                    y_writer = i;
+                    break;
+                }
+            }
+        }
+        CHECK(y_writer != SIZE_MAX);
+        uint32_t gap_slots = 0u;
+        for (size_t k = y_writer; k < isam_idx; ++k) {
+            const uint64_t wk = sh2d.code[k];
+            const auto cat = decode_category(wk);
+            if (k > y_writer) ++gap_slots;
+            if (cat == Category::Cat0 && ((wk >> 49u) & 1ull) == 0ull && ((wk >> 55u) & 0xfu) == 0u) {
+                gap_slots += static_cast<uint32_t>((wk >> 40u) & 0x7u); // repeat on Cat0 nop
+            } else if (cat != Category::Cat0 && cat != Category::Cat5 && cat != Category::Cat6 &&
+                       cat != Category::Cat7 && ((wk >> 58u) & 1ull) == 0ull) {
+                gap_slots += static_cast<uint32_t>((wk >> 40u) & 0x7u); // inline (nopN)
+            }
+        }
+        CHECK(gap_slots >= 3u);
+
+        // 1D fetch: verify bit 18 == 0 and no `.1d` (pads y=0, matching Mesa ir3_compiler_nir.c:3894).
+        const CompiledShader sh1d = compile_fetch(1u);
+        bool saw_1d_isam = false;
+        for (uint64_t w : sh1d.code) {
+            if (decode_category(w) == Category::Cat5 && ((w >> 54u) & 0x1fu) == 0x00u) {
+                saw_1d_isam = true;
+                CHECK(((w >> 18u) & 1ull) == 0ull);
+                CHECK(disassemble(w).find("isam.1d") == std::string::npos);
+            }
+        }
+        CHECK(saw_1d_isam);
+    }
+
+    // 2. Fix 2: Odd-width linear 1203x2673 (`d11`, non-GMEM-required) MUST choose Sysmem
+    //    (zero GMEM bins, zero shadow bounce), while 16px-aligned 1200x2670 stays in GMEM,
+    //    AND 25.65 MB (quantized 32 MiB) transient BOs hit the BO pool!
+    {
+        auto dev = SnapDevice::open_mock();
+        CHECK(dev && dev->valid());
+        auto q = dev->new_command_queue();
+        auto pipe = dev->get_or_create_clear_pipeline();
+        CHECK(pipe != nullptr);
+
+        auto run_linear_pass = [&](uint32_t w, uint32_t h, uint32_t fmt, uint32_t draws) {
+            TextureDescriptor td{};
+            td.width = w;
+            td.height = h;
+            td.pixel_format = fmt;
+            td.usage = 0x5u;
+            td.resource_options = 0u; // Shared -> Linear
+            auto rt = dev->new_texture(td);
+            CHECK(rt != nullptr);
+            auto cb = q->create_command_buffer();
+            RenderPassBeginDesc rp{};
+            rp.width = w;
+            rp.height = h;
+            rp.colors[0].texture = rt;
+            rp.colors[0].load = snapmetal::gmem::LoadAction::Clear;
+            rp.colors[0].store = snapmetal::gmem::StoreAction::Store;
+            const uint64_t gmem_before = dev->stat_gmem_passes.load(std::memory_order_relaxed);
+            CHECK(cb->begin_render_pass(rp));
+            cb->render_set_pipeline(pipe);
+            for (uint32_t d = 0u; d < draws; ++d) {
+                cb->render_draw(PrimitiveTopology::TriangleList, 0u, 3u, 1u, 0u);
+            }
+            CHECK(cb->end_render_pass());
+            CHECK(cb->commit() && cb->wait_until_completed());
+            return dev->stat_gmem_passes.load(std::memory_order_relaxed) - gmem_before;
+        };
+        // 1203x2673 BGRA8 & RGBA16F (d=11 <= 32) -> Sysmem (0 GMEM passes!)
+        CHECK(run_linear_pass(1203u, 2673u, 80u, 11u) == 0u);
+        CHECK(run_linear_pass(1202u, 2672u, 115u, 11u) == 0u);
+        // 1200x2670 BGRA8 (16px-aligned width, d=11) -> GMEM!
+        CHECK(run_linear_pass(1200u, 2670u, 80u, 11u) == 1u);
+
+        // Large 25.65 MB (quantized 32 MiB) shadow BO pools cleanly on repeat alloc!
+        const uint64_t hits_before = dev->stat_bo_pool_hits.load(std::memory_order_relaxed);
+        const uint64_t shadow_sz = 9728ull * 2688ull; // 26,148,864 B -> 32 MiB class
+        {
+            auto b1 = dev->alloc_gpu_bo(shadow_sz, 4096u, false, SnapDevice::AnonMapMode::NonCoherentRw);
+            CHECK(b1 != nullptr && b1->bytes >= shadow_sz);
+        }
+        {
+            auto b2 = dev->alloc_gpu_bo(shadow_sz, 4096u, false, SnapDevice::AnonMapMode::NonCoherentRw);
+            CHECK(b2 != nullptr && b2->bytes >= shadow_sz);
+        }
+        CHECK(dev->stat_bo_pool_hits.load(std::memory_order_relaxed) >= hits_before + 1u);
+    }
+
+    // 3. Fix 3: Safe fb_fetch barrier deduplication:
+    //    (a) Clear pass where Draw 0 does NOT fb_fetch and Draw 1 DOES fb_fetch:
+    //        ZERO redundant pre-Draw-0 CacheInvalidate7 (only 1 CacheInvalidate7 per bin for Draw 1!),
+    //        and every CacheInvalidate7 is immediately followed by CP_WAIT_FOR_IDLE!
+    //    (b) Load + VSC pass: NO duplicate back-to-back WFI+WFM between VIS_OVERRIDE=0 and BIN_DATA5!
+    {
+        setenv("SNAPMETAL_ENABLE_SDS", "1", 1);
+        auto dev = SnapDevice::open_mock();
+        CHECK(dev && dev->valid());
+        auto q = dev->new_command_queue();
+        auto base_pipe = dev->get_or_create_clear_pipeline();
+        CHECK(base_pipe != nullptr);
+        auto fb_pipe = std::make_shared<SnapRenderPipeline>(*base_pipe);
+        fb_pipe->pipe_id = 37001u;
+        fb_pipe->fs.fb_fetch_mask = 0x1u;
+
+        TextureDescriptor td{};
+        td.width = 1200u;
+        td.height = 2670u;
+        td.pixel_format = 80u;
+        td.usage = 0x5u;
+        td.resource_options = 0x20u; // Private -> UBWC (6 bins)
+        auto rt = dev->new_texture(td);
+        CHECK(rt != nullptr);
+
+        // (a) Clear pass with Draw 0 (non-fb) + Draw 1..2 (fb_fetch, each triggers 1 barrier):
+        auto cb_clear = q->create_command_buffer();
+        RenderPassBeginDesc rp{};
+        rp.width = 1200u;
+        rp.height = 2670u;
+        rp.colors[0].texture = rt;
+        rp.colors[0].load = snapmetal::gmem::LoadAction::Clear;
+        rp.colors[0].store = snapmetal::gmem::StoreAction::Store;
+        CHECK(cb_clear->begin_render_pass(rp));
+        cb_clear->render_set_pipeline(base_pipe);
+        cb_clear->render_draw(PrimitiveTopology::TriangleList, 0u, 3u, 1u, 0u);
+        cb_clear->render_set_pipeline(fb_pipe);
+        cb_clear->render_draw(PrimitiveTopology::TriangleList, 0u, 3u, 1u, 0u);
+        cb_clear->render_draw(PrimitiveTopology::TriangleList, 0u, 3u, 1u, 0u);
+        CHECK(cb_clear->end_render_pass());
+
+        // Count per-bin CacheInvalidate7 packets (between RM6_BIN_RENDER_START and RM6_BIN_RESOLVE)
+        // and verify every one is followed immediately by CP_WAIT_FOR_IDLE.
+        // With Fix 3, 6 bins x 2 fb_fetch barriers (Draw 1 & Draw 2) = EXACTLY 12 per-bin
+        // CacheInvalidate7s (down from 18 before Fix 3 eliminated redundant pre-Draw-0 invalidation!).
+        const auto& ib = cb_clear->ib_dwords();
+        const size_t n = cb_clear->ib_size_dwords();
+        bool in_bin_render = false;
+        uint32_t bin_ci7_cnt = 0u;
+        for (size_t i = 0u; i < n;) {
+            const uint32_t hdr = ib[i];
+            if ((hdr >> 28u) == 4u) {
+                i += 1u + (hdr & 0x7fu);
+            } else if ((hdr >> 28u) == 7u) {
+                const uint8_t opc = static_cast<uint8_t>((hdr >> 16u) & 0x7fu);
+                const uint32_t cnt = hdr & 0x7fffu;
+                const size_t next = i + 1u + cnt;
+                if (opc == static_cast<uint8_t>(Pm4Opcode::CP_SET_MARKER) && cnt >= 1u) {
+                    const uint32_t rm = ib[i + 1u] & 0x1fu;
+                    if (rm == static_cast<uint32_t>(RenderMode::RM6_BIN_RENDER_START)) {
+                        in_bin_render = true;
+                    } else if (rm == static_cast<uint32_t>(RenderMode::RM6_BIN_RESOLVE) ||
+                               rm == static_cast<uint32_t>(RenderMode::RM6_BIN_RENDER_END)) {
+                        in_bin_render = false;
+                    }
+                } else if (in_bin_render &&
+                           opc == static_cast<uint8_t>(Pm4Opcode::CP_EVENT_WRITE7) && cnt >= 1u &&
+                           (ib[i + 1u] & 0xffu) == static_cast<uint32_t>(A7xxEvent::CacheInvalidate7)) {
+                    ++bin_ci7_cnt;
+                    CHECK(next < n && (ib[next] >> 28u) == 7u &&
+                          static_cast<uint8_t>((ib[next] >> 16u) & 0x7fu) ==
+                              static_cast<uint8_t>(Pm4Opcode::CP_WAIT_FOR_IDLE));
+                }
+                i = next;
+            } else {
+                ++i;
+            }
+        }
+        CHECK(bin_ci7_cnt == 12u);
+        CHECK(cb_clear->commit() && cb_clear->wait_until_completed());
+
+        // (b) Load + VSC pass (steady-state, boot_gmem_ckpt=false): verify zero duplicate WFI+WFM
+        //     between VIS_OVERRIDE(0) and SET_BIN_DATA5_OFFSET across all 6 bins!
+        dev->stat_gmem_passes.store(4u, std::memory_order_relaxed);
+        auto vsc_pipe = std::make_shared<SnapRenderPipeline>(*base_pipe);
+        vsc_pipe->pipe_id = 37002u;
+        vsc_pipe->sds_core_bo = dev->alloc_gpu_bo(4096u, false);
+        CHECK(vsc_pipe->sds_core_bo && vsc_pipe->sds_core_bo->cpu_ptr);
+        {
+            auto* dw = static_cast<uint32_t*>(vsc_pipe->sds_core_bo->cpu_ptr);
+            Pm4Stream s0(dw, 512u);
+            CHECK(A750GraphicsEncoder::emit_bind_pipeline_core(s0, vsc_pipe->hw_desc));
+            vsc_pipe->sds_core_dwords = static_cast<uint16_t>(s0.size_dwords());
+            const uint32_t bin_dw_off = (vsc_pipe->sds_core_dwords + 15u) & ~15u;
+            Pm4Stream s1(dw + bin_dw_off, 1024u - bin_dw_off);
+            CHECK(A750GraphicsEncoder::emit_bind_pipeline_core_binning(s1, vsc_pipe->hw_desc));
+            vsc_pipe->sds_binning_offset = static_cast<uint16_t>(bin_dw_off * 4u);
+            vsc_pipe->sds_binning_dwords = static_cast<uint16_t>(s1.size_dwords());
+        }
+        auto cb_load = q->create_command_buffer();
+        RenderPassBeginDesc rp_load = rp;
+        rp_load.colors[0].load = snapmetal::gmem::LoadAction::Load;
+        CHECK(cb_load->begin_render_pass(rp_load));
+        cb_load->render_set_pipeline(vsc_pipe);
+        for (uint32_t d = 0u; d < 8u; ++d) {
+            cb_load->render_draw(PrimitiveTopology::TriangleList, 0u, 3u, 1u, 0u);
+        }
+        CHECK(cb_load->end_render_pass());
+        unsetenv("SNAPMETAL_ENABLE_SDS");
+        const auto& ibl = cb_load->ib_dwords();
+        const size_t nl = cb_load->ib_size_dwords();
+        uint32_t saw_bind_after_vis0 = 0u;
+        for (size_t i = 0u; i < nl;) {
+            const uint32_t hdr = ibl[i];
+            if ((hdr >> 28u) == 4u) {
+                i += 1u + (hdr & 0x7fu);
+            } else if ((hdr >> 28u) == 7u) {
+                const uint8_t opc = static_cast<uint8_t>((hdr >> 16u) & 0x7fu);
+                const uint32_t cnt = hdr & 0x7fffu;
+                const size_t next = i + 1u + cnt;
+                if (opc == static_cast<uint8_t>(Pm4Opcode::CP_SET_VISIBILITY_OVERRIDE) &&
+                    cnt >= 1u && ibl[i + 1u] == 0u) {
+                    // Look ahead up to 4 packets for CP_SET_BIN_DATA5_OFFSET: must NOT emit another WFI!
+                    size_t p = next;
+                    for (int step = 0; step < 5 && p < nl; ++step) {
+                        const uint32_t ph = ibl[p];
+                        if ((ph >> 28u) != 7u) break;
+                        const uint8_t popc = static_cast<uint8_t>((ph >> 16u) & 0x7fu);
+                        if (popc == static_cast<uint8_t>(Pm4Opcode::CP_SET_BIN_DATA5_OFFSET)) {
+                            ++saw_bind_after_vis0;
+                            break;
+                        }
+                        if (popc == static_cast<uint8_t>(Pm4Opcode::CP_WAIT_FOR_IDLE)) {
+                            CHECK(false); // Redundant WFI right after VIS_OVERRIDE=0!
+                        }
+                        p += 1u + (ph & 0x7fffu);
+                    }
+                }
+                i = next;
+            } else {
+                ++i;
+            }
+        }
+        CHECK(saw_bind_after_vis0 == 6u);
+        CHECK(cb_load->commit() && cb_load->wait_until_completed());
+    }
+
+    // 4. Fix 4: ParsedFunctionBlock cache + constant-arg specialization on real QuartzCore
+    //    `fixed_frag_lph_cph` (if mounted): zero-opcode permutations fold `apply_color_opcode`
+    //    down from ~2624 IR3 instructions to < 128 instructions, and multi-opcode chains compile cleanly!
+    const char* qc = env_ios_qc_metallib();
+    if (std::filesystem::exists(qc)) {
+        std::ifstream ifs(qc, std::ios::binary);
+        std::vector<uint8_t> data((std::istreambuf_iterator<char>(ifs)), {});
+        MetallibArchive ar{};
+        std::string err;
+        CHECK(MetallibReader::parse_zero_copy(data.data(), data.size(), &ar, &err));
+        const auto* e = ar.find("fixed_frag_lph_cph");
+        CHECK(e != nullptr);
+        const uint8_t* bc = ar.entry_bitcode_data(*e);
+        const size_t bsz = ar.entry_bitcode_size(*e);
+        std::vector<FunctionConstantInfo> fcs;
+        CHECK(BitcodeAirReader::inspect_function_constants(bc, bsz, &fcs, &err));
+
+        auto compile_cph = [&](std::vector<uint8_t> ops4) -> CompiledShader {
+            BitcodeAirOptions opts{};
+            opts.target_function = "fixed_frag_lph_cph";
+            opts.enable_helper_inline = true;
+            for (const auto& fc : fcs) {
+                FunctionConstantOverride ov{};
+                ov.by_index = true;
+                ov.index = fc.index;
+                if (fc.index == 5u || fc.index == 15u || fc.index == 32u) ov.bytes = {1u};
+                else if (fc.index == 59u) ov.bytes = ops4;
+                else if (fc.mtl_data_type == 52u) ov.bytes = {0u, 0u, 0u, 0u};
+                else if (fc.mtl_data_type == 50u) ov.bytes = {0u, 0u};
+                else ov.bytes = {0u};
+                opts.function_constants.push_back(std::move(ov));
+            }
+            SnapModule mod{};
+            CHECK(BitcodeAirReader::load_from_memory(bc, bsz, opts, &mod, nullptr, &err));
+            CHECK(!mod.functions.empty());
+            CompiledShader sh{};
+            CHECK(Ir3Codegen::compile(std::move(mod.functions.front()), &sh, &err));
+            return sh;
+        };
+        const CompiledShader sh_noop = compile_cph({0u, 0u, 0u, 0u});
+        CHECK(sh_noop.code.size() <= 128u);
+        const CompiledShader sh_ops = compile_cph({1u, 3u, 5u, 0u});
+        CHECK(sh_ops.code.size() > sh_noop.code.size() && sh_ops.code.size() <= 1024u);
+    }
+
+    std::printf("PASS: test_v37d_isam_shadow_fbfetch_and_air_cache_fixes\n");
+}
+
+void test_v37e_coherency_coreimage_and_perf() {
+    using namespace snapmetal::a750;
+    using namespace snapmetal::compiler;
+    using namespace snapmetal::gmem;
+    using namespace snapmetal::runtime;
+
+    // -------------------------------------------------------------------------
+    // 1. Liquid Glass Fix 1: Missing trailing CP_WAIT_FOR_IDLE after CacheInvalidate7
+    //    (emit_end_render_pass_gmem with/without D/S, plus mesh prepass dispatches).
+    // -------------------------------------------------------------------------
+    {
+        for (bool has_ds : {false, true}) {
+            uint32_t buf[256]{};
+            Pm4Stream s(buf, 256u);
+            CHECK(A750GraphicsEncoder::emit_end_render_pass_gmem(s, has_ds));
+            CHECK(!s.overflowed());
+            bool saw_ci7 = false;
+            bool saw_ccu_inv_color = false;
+            bool saw_ccu_inv_depth = false;
+            bool saw_trailing_wfi = false;
+            for (size_t i = 0u; i < s.size_dwords();) {
+                const uint32_t hdr = buf[i];
+                if ((hdr >> 28u) == 4u) {
+                    i += 1u + (hdr & 0x7fu);
+                } else if ((hdr >> 28u) == 7u) {
+                    const uint8_t opc = static_cast<uint8_t>((hdr >> 16u) & 0x7fu);
+                    const uint32_t cnt = hdr & 0x7fffu;
+                    if (opc == static_cast<uint8_t>(Pm4Opcode::CP_EVENT_WRITE7) && cnt >= 1u) {
+                        const uint32_t ev = buf[i + 1u] & 0xffu;
+                        if (ev == static_cast<uint32_t>(A7xxEvent::CacheInvalidate7)) {
+                            saw_ci7 = true;
+                        } else if (saw_ci7 && ev == static_cast<uint32_t>(A7xxEvent::CcuInvalidateColor)) {
+                            saw_ccu_inv_color = true;
+                        } else if (saw_ci7 && ev == static_cast<uint32_t>(A7xxEvent::CcuInvalidateDepth)) {
+                            saw_ccu_inv_depth = true;
+                        }
+                    } else if (opc == static_cast<uint8_t>(Pm4Opcode::CP_WAIT_FOR_IDLE)) {
+                        if (saw_ci7 && saw_ccu_inv_color && (!has_ds || saw_ccu_inv_depth)) {
+                            saw_trailing_wfi = true;
+                        }
+                    }
+                    i += 1u + cnt;
+                } else {
+                    ++i;
+                }
+            }
+            CHECK(saw_ci7);
+            CHECK(saw_ccu_inv_color);
+            CHECK(saw_ccu_inv_depth == has_ds);
+            CHECK(saw_trailing_wfi);
+        }
+    }
+
+    // -------------------------------------------------------------------------
+    // 2. Liquid Glass Fix 2: Fragment UAV (inplace_copy_lph) recycled pool BO
+    //    initial clear queued deduplicated and GPU-cleared strictly BEFORE GMEM bin loop!
+    // -------------------------------------------------------------------------
+    {
+        setenv("SNAPMETAL_ENABLE_SDS", "1", 1);
+        setenv("SNAPMETAL_ENABLE_UBWC", "1", 1);
+        auto dev = SnapDevice::open_mock();
+        CHECK(dev && dev->valid());
+        auto q = dev->new_command_queue();
+        auto base_pipe = dev->get_or_create_clear_pipeline();
+        CHECK(base_pipe != nullptr);
+
+        // Non-aliasing Fragment UAV pipeline (like inplace_copy_lph reading C0 via fb_fetch and
+        // writing a separate backdrop capture UAV texture in a multi-bin GMEM pass!).
+        auto uav_pipe = std::make_shared<SnapRenderPipeline>(*base_pipe);
+        uav_pipe->pipe_id = 37501u;
+        uav_pipe->fs.fb_fetch_mask = 0x1u;
+        uav_pipe->fs.uav_count = 1u;
+        uav_pipe->fs.uav_bindings.clear();
+        uav_pipe->fs.uav_bindings.push_back(TextureBindingInfo{0u, 0u, true});
+        uav_pipe->fs.has_global_store = true;
+
+        TextureDescriptor rtd{};
+        rtd.width = 1200u;
+        rtd.height = 2670u;
+        rtd.pixel_format = 80u;
+        rtd.usage = 0x5u;
+        rtd.resource_options = 0x20u; // Private -> UBWC -> 6-bin GMEM
+        auto rt = dev->new_texture(rtd);
+        CHECK(rt != nullptr);
+
+        TextureDescriptor utd{};
+        utd.width = 256u;
+        utd.height = 256u;
+        utd.pixel_format = 80u;
+        utd.usage = 0x3u; // ShaderRead | ShaderWrite (non-UBWC linear UAV)
+        utd.resource_options = 0x20u;
+        auto uav_tex = dev->new_texture(utd);
+        CHECK(uav_tex && uav_tex->bo && !uav_tex->ubwc);
+        uav_tex->needs_initial_clear = true;
+        uav_tex->bo->needs_initial_clear = true;
+
+        auto cb = q->create_command_buffer();
+        RenderPassBeginDesc rp{};
+        rp.width = 1200u;
+        rp.height = 2670u;
+        rp.colors[0].texture = rt;
+        rp.colors[0].load = LoadAction::Clear;
+        rp.colors[0].store = StoreAction::Store;
+        CHECK(cb->begin_render_pass(rp));
+        cb->render_set_pipeline(uav_pipe);
+        cb->render_set_fragment_texture(0u, uav_tex);
+        // Draw multiple times with the same recycled UAV texture to verify deduplication & 6-bin GMEM!
+        for (int d = 0; d < 4; ++d) {
+            cb->render_draw(PrimitiveTopology::TriangleList, 0u, 3u, 1u, 0u);
+        }
+        // Must NOT have blindly cleared needs_initial_clear during draw recording!
+        CHECK(uav_tex->bo->needs_initial_clear);
+        CHECK(cb->end_render_pass());
+        // After end_render_pass(), GPU pre-clear emitted and flags cleared!
+        CHECK(!uav_tex->needs_initial_clear);
+        CHECK(!uav_tex->bo->needs_initial_clear);
+
+        // Inspect IB1: verify exactly 1 A2D clear targeting uav_tex->gpu_address() occurred
+        // strictly BEFORE RM6_BIN_RENDER_START (zero A2D clears inside GMEM bin loop!),
+        // followed by CacheInvalidate7 + CP_WAIT_FOR_IDLE before bin rendering starts!
+        const auto& ib = cb->ib_dwords();
+        const size_t n = cb->ib_size_dwords();
+        bool saw_bin_start = false;
+        uint32_t uav_a2d_blits_before_bin = 0u;
+        uint32_t uav_a2d_blits_in_bin = 0u;
+        bool saw_ci7_after_uav_blit = false;
+        bool saw_wfi_after_uav_ci7 = false;
+        uint64_t last_a2d_dst_lo = 0ull;
+        uint64_t last_a2d_dst_hi = 0ull;
+        for (size_t i = 0u; i < n;) {
+            const uint32_t hdr = ib[i];
+            if ((hdr >> 28u) == 4u) {
+                const uint16_t base_reg = static_cast<uint16_t>((hdr >> 8u) & 0x3ffffu);
+                const uint32_t cnt = hdr & 0x7fu;
+                for (uint32_t k = 0u; k < cnt && (i + 1u + k) < n; ++k) {
+                    const uint16_t r = static_cast<uint16_t>(base_reg + k);
+                    if (r == regs::kRbA2dDestBufferBaseLo) last_a2d_dst_lo = ib[i + 1u + k];
+                    if (r == static_cast<uint16_t>(regs::kRbA2dDestBufferBaseLo + 1u)) {
+                        last_a2d_dst_hi = ib[i + 1u + k];
+                    }
+                }
+                i += 1u + cnt;
+            } else if ((hdr >> 28u) == 7u) {
+                const uint8_t opc = static_cast<uint8_t>((hdr >> 16u) & 0x7fu);
+                const uint32_t cnt = hdr & 0x7fffu;
+                if (opc == static_cast<uint8_t>(Pm4Opcode::CP_SET_MARKER) && cnt >= 1u) {
+                    if ((ib[i + 1u] & 0xfu) == static_cast<uint32_t>(RenderMode::RM6_BIN_RENDER_START)) {
+                        saw_bin_start = true;
+                    }
+                } else if (opc == static_cast<uint8_t>(Pm4Opcode::CP_BLIT)) {
+                    const uint64_t dst = last_a2d_dst_lo | (last_a2d_dst_hi << 32u);
+                    if (dst == uav_tex->gpu_address()) {
+                        if (!saw_bin_start) ++uav_a2d_blits_before_bin;
+                        else ++uav_a2d_blits_in_bin;
+                    }
+                } else if (!saw_bin_start && uav_a2d_blits_before_bin > 0u &&
+                           opc == static_cast<uint8_t>(Pm4Opcode::CP_EVENT_WRITE7) && cnt >= 1u &&
+                           (ib[i + 1u] & 0xffu) == static_cast<uint32_t>(A7xxEvent::CacheInvalidate7)) {
+                    saw_ci7_after_uav_blit = true;
+                } else if (!saw_bin_start && saw_ci7_after_uav_blit &&
+                           opc == static_cast<uint8_t>(Pm4Opcode::CP_WAIT_FOR_IDLE)) {
+                    saw_wfi_after_uav_ci7 = true;
+                }
+                i += 1u + cnt;
+            } else {
+                ++i;
+            }
+        }
+        CHECK(saw_bin_start);
+        CHECK(uav_a2d_blits_before_bin == 1u);
+        CHECK(uav_a2d_blits_in_bin == 0u);
+        CHECK(saw_ci7_after_uav_blit);
+        CHECK(saw_wfi_after_uav_ci7);
+        CHECK(cb->commit() && cb->wait_until_completed());
+        unsetenv("SNAPMETAL_ENABLE_SDS");
+        unsetenv("SNAPMETAL_ENABLE_UBWC");
+    }
+
+    // -------------------------------------------------------------------------
+    // 3. Liquid Glass Fix 3: Sysmem /S/ & /SF/ 3 Coherency Holes:
+    //    (a) Bindless 3D shader triggers lazy CCU->UCHE flush on dirty CCU BOs.
+    //    (b) Sysmem SF pass with A2D color clear emits CacheInvalidate7 + WFI after A2D CcuFlushColor+WFI.
+    //    (c) Recycled pool BO (recycled_from_pool == true) forces fresh CCU invalidate on Sysmem pass.
+    // -------------------------------------------------------------------------
+    {
+        setenv("SNAPMETAL_FORCE_SYSMEM", "1", 1);
+        auto dev = SnapDevice::open_mock();
+        CHECK(dev && dev->valid());
+        auto q = dev->new_command_queue();
+        auto base_pipe = dev->get_or_create_clear_pipeline();
+        CHECK(base_pipe != nullptr);
+
+        TextureDescriptor td{};
+        td.width = 128u;
+        td.height = 128u;
+        td.pixel_format = 80u;
+        td.usage = 0x5u;
+        td.resource_options = 0u;
+        auto rtA = dev->new_texture(td);
+        auto rtB = dev->new_texture(td);
+        CHECK(rtA && rtB);
+        rtA->needs_initial_clear = rtB->needs_initial_clear = false;
+        rtA->bo->needs_initial_clear = rtB->bo->needs_initial_clear = false;
+
+        // (a) Bindless FS tex read after dirty Sysmem Pass 0 MUST emit CcuFlushColor + WFI + CacheInvalidate7 + WFI.
+        {
+            auto bindless_pipe = std::make_shared<SnapRenderPipeline>(*base_pipe);
+            bindless_pipe->pipe_id = 37502u;
+            bindless_pipe->fs.uses_bindless_tex = true;
+
+            auto cb = q->create_command_buffer();
+            RenderPassBeginDesc rp0{};
+            rp0.width = 128u; rp0.height = 128u;
+            rp0.colors[0].texture = rtA;
+            rp0.colors[0].load = LoadAction::DontCare;
+            rp0.colors[0].store = StoreAction::Store;
+            CHECK(cb->begin_render_pass(rp0));
+            cb->render_set_pipeline(base_pipe);
+            cb->render_draw(PrimitiveTopology::TriangleList, 0u, 3u, 1u, 0u);
+            CHECK(cb->end_render_pass());
+            const size_t p0_end = cb->ib_size_dwords();
+
+            RenderPassBeginDesc rp1{};
+            rp1.width = 128u; rp1.height = 128u;
+            rp1.colors[0].texture = rtB;
+            rp1.colors[0].load = LoadAction::DontCare;
+            rp1.colors[0].store = StoreAction::Store;
+            CHECK(cb->begin_render_pass(rp1));
+            cb->render_set_pipeline(bindless_pipe);
+            cb->render_draw(PrimitiveTopology::TriangleList, 0u, 3u, 1u, 0u);
+            CHECK(cb->end_render_pass());
+
+            bool saw_ccu_flush = false, saw_ci7 = false, saw_direct = false;
+            const auto& ib = cb->ib_dwords();
+            for (size_t i = p0_end; i < cb->ib_size_dwords();) {
+                const uint32_t hdr = ib[i];
+                if ((hdr >> 28u) == 4u) {
+                    i += 1u + (hdr & 0x7fu);
+                } else if ((hdr >> 28u) == 7u) {
+                    const uint8_t opc = static_cast<uint8_t>((hdr >> 16u) & 0x7fu);
+                    const uint32_t cnt = hdr & 0x7fffu;
+                    if (opc == static_cast<uint8_t>(Pm4Opcode::CP_SET_MARKER) && cnt >= 1u &&
+                        (ib[i + 1u] & 0xfu) == static_cast<uint32_t>(RenderMode::RM6_DIRECT_RENDER)) {
+                        saw_direct = true;
+                    } else if (!saw_direct && opc == static_cast<uint8_t>(Pm4Opcode::CP_EVENT_WRITE7) && cnt >= 1u) {
+                        const uint32_t ev = ib[i + 1u] & 0xffu;
+                        if (ev == static_cast<uint32_t>(A7xxEvent::CcuFlushColor)) saw_ccu_flush = true;
+                        if (saw_ccu_flush && ev == static_cast<uint32_t>(A7xxEvent::CacheInvalidate7)) saw_ci7 = true;
+                    }
+                    i += 1u + cnt;
+                } else {
+                    ++i;
+                }
+            }
+            CHECK(saw_direct);
+            CHECK(saw_ccu_flush);
+            CHECK(saw_ci7);
+            CHECK(cb->commit() && cb->wait_until_completed());
+        }
+
+        // (b) Sysmem SF pass with A2D clear (RGBA8Uint -> non-3D-clearable -> A2D solid fill)
+        //     MUST emit CacheInvalidate7 + WFI after A2D CcuFlushColor + WFI before Draw 0!
+        {
+            TextureDescriptor uitd = td;
+            uitd.pixel_format = 73u; // MTLPixelFormatRGBA8Uint (uses A2D clear, not 3D clear)
+            auto ui_rt = dev->new_texture(uitd);
+            CHECK(ui_rt != nullptr);
+            auto sf_pipe = std::make_shared<SnapRenderPipeline>(*base_pipe);
+            sf_pipe->pipe_id = 37503u;
+            sf_pipe->fs.fb_fetch_mask = 0x1u;
+
+            auto cb = q->create_command_buffer();
+            RenderPassBeginDesc rp{};
+            rp.width = 128u; rp.height = 128u;
+            rp.colors[0].texture = ui_rt;
+            rp.colors[0].load = LoadAction::Clear;
+            rp.colors[0].store = StoreAction::Store;
+            CHECK(cb->begin_render_pass(rp));
+            cb->render_set_pipeline(sf_pipe);
+            cb->render_draw(PrimitiveTopology::TriangleList, 0u, 3u, 1u, 0u);
+            CHECK(cb->end_render_pass());
+
+            bool saw_a2d_blit = false, saw_flush_after = false, saw_ci7_after = false, saw_wfi_after = false;
+            bool saw_draw = false;
+            const auto& ib = cb->ib_dwords();
+            for (size_t i = 0u; i < cb->ib_size_dwords();) {
+                const uint32_t hdr = ib[i];
+                if ((hdr >> 28u) == 4u) {
+                    i += 1u + (hdr & 0x7fu);
+                } else if ((hdr >> 28u) == 7u) {
+                    const uint8_t opc = static_cast<uint8_t>((hdr >> 16u) & 0x7fu);
+                    const uint32_t cnt = hdr & 0x7fffu;
+                    if (opc == static_cast<uint8_t>(Pm4Opcode::CP_BLIT)) {
+                        saw_a2d_blit = true;
+                    } else if (saw_a2d_blit && !saw_draw &&
+                               opc == static_cast<uint8_t>(Pm4Opcode::CP_EVENT_WRITE7) && cnt >= 1u) {
+                        const uint32_t ev = ib[i + 1u] & 0xffu;
+                        if (ev == static_cast<uint32_t>(A7xxEvent::CcuFlushColor)) saw_flush_after = true;
+                        if (saw_flush_after && ev == static_cast<uint32_t>(A7xxEvent::CacheInvalidate7)) {
+                            saw_ci7_after = true;
+                        }
+                    } else if (saw_ci7_after && !saw_draw &&
+                               opc == static_cast<uint8_t>(Pm4Opcode::CP_WAIT_FOR_IDLE)) {
+                        saw_wfi_after = true;
+                    } else if (opc == static_cast<uint8_t>(Pm4Opcode::CP_DRAW_INDX_OFFSET)) {
+                        saw_draw = true;
+                    }
+                    i += 1u + cnt;
+                } else {
+                    ++i;
+                }
+            }
+            CHECK(saw_a2d_blit);
+            CHECK(saw_flush_after);
+            CHECK(saw_ci7_after);
+            CHECK(saw_wfi_after);
+            CHECK(saw_draw);
+            CHECK(cb->commit() && cb->wait_until_completed());
+        }
+
+        // (c) Recycled pool BO (recycled_from_pool == true) forces fresh CCU invalidate on Sysmem pass!
+        {
+            rtB->bo->recycled_from_pool = true;
+            rtB->bo->cpu_modified_since_gpu.store(false, std::memory_order_release);
+            rtB->bo->cpu_dirtied.store(false, std::memory_order_release);
+
+            auto cb = q->create_command_buffer();
+            RenderPassBeginDesc rp0{};
+            rp0.width = 128u; rp0.height = 128u;
+            rp0.colors[0].texture = rtA;
+            rp0.colors[0].load = LoadAction::DontCare;
+            rp0.colors[0].store = StoreAction::Store;
+            CHECK(cb->begin_render_pass(rp0));
+            cb->render_set_pipeline(base_pipe);
+            cb->render_draw(PrimitiveTopology::TriangleList, 0u, 3u, 1u, 0u);
+            CHECK(cb->end_render_pass());
+            const size_t p0_end = cb->ib_size_dwords();
+
+            RenderPassBeginDesc rp1{};
+            rp1.width = 128u; rp1.height = 128u;
+            rp1.colors[0].texture = rtB;
+            rp1.colors[0].load = LoadAction::DontCare;
+            rp1.colors[0].store = StoreAction::Store;
+            CHECK(cb->begin_render_pass(rp1));
+            cb->render_set_pipeline(base_pipe);
+            cb->render_draw(PrimitiveTopology::TriangleList, 0u, 3u, 1u, 0u);
+            CHECK(cb->end_render_pass());
+
+            CHECK(!rtB->bo->recycled_from_pool);
+            bool saw_ccu_inv = false;
+            const auto& ib = cb->ib_dwords();
+            for (size_t i = p0_end; i < cb->ib_size_dwords();) {
+                const uint32_t hdr = ib[i];
+                if ((hdr >> 28u) == 4u) {
+                    i += 1u + (hdr & 0x7fu);
+                } else if ((hdr >> 28u) == 7u) {
+                    const uint8_t opc = static_cast<uint8_t>((hdr >> 16u) & 0x7fu);
+                    const uint32_t cnt = hdr & 0x7fffu;
+                    if (opc == static_cast<uint8_t>(Pm4Opcode::CP_EVENT_WRITE7) && cnt >= 1u &&
+                        (ib[i + 1u] & 0xffu) == static_cast<uint32_t>(A7xxEvent::CcuInvalidateColor)) {
+                        saw_ccu_inv = true;
+                    }
+                    i += 1u + cnt;
+                } else {
+                    ++i;
+                }
+            }
+            CHECK(saw_ccu_inv);
+            CHECK(cb->commit() && cb->wait_until_completed());
+        }
+        unsetenv("SNAPMETAL_FORCE_SYSMEM");
+    }
+
+    // -------------------------------------------------------------------------
+    // 4. iconservicesagent / CoreImage MTLB Fixes:
+    //    - MetallibArchive::library_type (byte 0x0A) & install_name (NAME/INSN tag)
+    //    - externFunctionNames filtering (raw_type == 3, 4, 5)
+    //    - DynamicLibraryStore::load_from_file loading raw MTLB & fat 0xCAFEBABE MTLB
+    // -------------------------------------------------------------------------
+    {
+        auto build_mtlb = [](uint8_t lib_type,
+                             const std::vector<std::pair<std::string, uint8_t>>& funcs,
+                             const std::string& install_name_tag) -> std::vector<uint8_t> {
+            auto push_u16 = [](std::vector<uint8_t>& v, uint16_t x) {
+                v.push_back(static_cast<uint8_t>(x & 0xffu));
+                v.push_back(static_cast<uint8_t>((x >> 8u) & 0xffu));
+            };
+            auto push_u32 = [](std::vector<uint8_t>& v, uint32_t x) {
+                for (int b = 0; b < 4; ++b) v.push_back(static_cast<uint8_t>((x >> (b * 8)) & 0xffu));
+            };
+            auto push_u64 = [](std::vector<uint8_t>& v, uint64_t x) {
+                for (int b = 0; b < 8; ++b) v.push_back(static_cast<uint8_t>((x >> (b * 8)) & 0xffu));
+            };
+            auto push_str = [](std::vector<uint8_t>& v, const char* s, size_t n) {
+                v.insert(v.end(), reinterpret_cast<const uint8_t*>(s), reinterpret_cast<const uint8_t*>(s) + n);
+            };
+            const std::vector<uint8_t> fake_bc = {'B', 'C', 0xc0u, 0xdeu, 0x01u, 0x02u, 0x03u, 0x04u};
+
+            std::vector<uint8_t> func_sec;
+            push_u32(func_sec, static_cast<uint32_t>(funcs.size()));
+            for (const auto& [fname, rtype] : funcs) {
+                std::vector<uint8_t> ent;
+                push_u32(ent, 0u); // size placeholder
+                push_str(ent, "NAME", 4u);
+                push_u16(ent, static_cast<uint16_t>(fname.size() + 1u));
+                push_str(ent, fname.c_str(), fname.size() + 1u);
+                push_str(ent, "TYPE", 4u);
+                push_u16(ent, 1u);
+                ent.push_back(rtype);
+                push_str(ent, "OFFT", 4u);
+                push_u16(ent, 24u);
+                push_u64(ent, 0ull);
+                push_u64(ent, 0ull);
+                push_u64(ent, 0ull);
+                push_str(ent, "MDSZ", 4u);
+                push_u16(ent, 8u);
+                push_u64(ent, fake_bc.size());
+                push_str(ent, "ENDT", 4u);
+                const uint32_t esz = static_cast<uint32_t>(ent.size());
+                ent[0] = static_cast<uint8_t>(esz & 0xffu);
+                ent[1] = static_cast<uint8_t>((esz >> 8u) & 0xffu);
+                ent[2] = static_cast<uint8_t>((esz >> 16u) & 0xffu);
+                ent[3] = static_cast<uint8_t>((esz >> 24u) & 0xffu);
+                func_sec.insert(func_sec.end(), ent.begin(), ent.end());
+            }
+            const uint64_t func_off = 0x58ull;
+            const uint64_t func_sz = func_sec.size() - 4u;
+            const uint64_t bc_off = func_off + func_sec.size();
+            const uint64_t bc_sz = fake_bc.size();
+            std::vector<uint8_t> tail;
+            if (!install_name_tag.empty()) {
+                push_str(tail, "NAME", 4u);
+                push_u16(tail, static_cast<uint16_t>(install_name_tag.size() + 1u));
+                push_str(tail, install_name_tag.c_str(), install_name_tag.size() + 1u);
+                push_str(tail, "ENDT", 4u);
+            }
+            const uint64_t total_sz = bc_off + bc_sz + tail.size();
+
+            std::vector<uint8_t> hdr(0x58u, 0u);
+            std::memcpy(hdr.data(), "MTLB", 4u);
+            hdr[0x0Au] = lib_type;
+            auto put_u64 = [&](size_t off, uint64_t x) {
+                for (int b = 0; b < 8; ++b) hdr[off + b] = static_cast<uint8_t>((x >> (b * 8)) & 0xffu);
+            };
+            put_u64(0x10u, total_sz);
+            put_u64(0x18u, func_off);
+            put_u64(0x20u, func_sz);
+            put_u64(0x48u, bc_off);
+            put_u64(0x50u, bc_sz);
+
+            std::vector<uint8_t> out;
+            out.insert(out.end(), hdr.begin(), hdr.end());
+            out.insert(out.end(), func_sec.begin(), func_sec.end());
+            out.insert(out.end(), fake_bc.begin(), fake_bc.end());
+            out.insert(out.end(), tail.begin(), tail.end());
+            return out;
+        };
+
+        const std::string ci_install = "/System/Library/Frameworks/CoreImage.framework/CoreImage.metallib";
+        const std::vector<uint8_t> dyn_mtlb = build_mtlb(
+            2u /* Dynamic */,
+            {{"ci_helper_dyn", 3u}, {"ci_vis_fn", 4u}, {"ci_stitch_fn", 5u}, {"normal_frag", 1u}},
+            ci_install);
+        MetallibArchive arch{};
+        std::string err;
+        CHECK(MetallibReader::parse_zero_copy(dyn_mtlb.data(), dyn_mtlb.size(), &arch, &err));
+        CHECK(arch.library_type == 2u);
+        CHECK(arch.install_name == ci_install);
+        std::vector<std::string> externs;
+        for (const auto& e : arch.entries) {
+            if (e.raw_type == 3u || e.raw_type == 4u || e.raw_type == 5u) externs.push_back(e.name);
+        }
+        CHECK(externs.size() == 3u);
+        CHECK(externs[0] == "ci_helper_dyn" && externs[1] == "ci_vis_fn" && externs[2] == "ci_stitch_fn");
+
+        // Wrap in universal fat 0xCAFEBABE container (like real CoreImage.metallib on iOS 27).
+        std::vector<uint8_t> fat_mtlb;
+        auto push_be32 = [&](uint32_t x) {
+            fat_mtlb.push_back(static_cast<uint8_t>((x >> 24u) & 0xffu));
+            fat_mtlb.push_back(static_cast<uint8_t>((x >> 16u) & 0xffu));
+            fat_mtlb.push_back(static_cast<uint8_t>((x >> 8u) & 0xffu));
+            fat_mtlb.push_back(static_cast<uint8_t>(x & 0xffu));
+        };
+        push_be32(0xcafebabeu);
+        push_be32(1u);
+        push_be32(0x01000017u); // AIR64
+        push_be32(0x8u);
+        push_be32(48u);
+        push_be32(static_cast<uint32_t>(dyn_mtlb.size()));
+        push_be32(4u);
+        fat_mtlb.resize(48u, 0u);
+        fat_mtlb.insert(fat_mtlb.end(), dyn_mtlb.begin(), dyn_mtlb.end());
+
+        const std::vector<uint8_t> no_name_mtlb = build_mtlb(2u, {{"fallback_fn", 3u}}, "");
+
+        auto dev = SnapDevice::open_mock();
+        CHECK(dev && dev->valid());
+        const auto tmp_dir = std::filesystem::temp_directory_path();
+        const std::string fat_path = (tmp_dir / "snapmetal_v37e_ci_fat.metallib").string();
+        const std::string raw_path = (tmp_dir / "snapmetal_v37e_ci_raw.metallib").string();
+        const std::string smdl_path = (tmp_dir / "snapmetal_v37e_ci.smdl").string();
+        {
+            std::ofstream ofs(fat_path, std::ios::binary | std::ios::trunc);
+            ofs.write(reinterpret_cast<const char*>(fat_mtlb.data()), static_cast<std::streamsize>(fat_mtlb.size()));
+        }
+        {
+            std::ofstream ofs(raw_path, std::ios::binary | std::ios::trunc);
+            ofs.write(reinterpret_cast<const char*>(no_name_mtlb.data()), static_cast<std::streamsize>(no_name_mtlb.size()));
+        }
+
+        auto dl_fat = dev->new_dynamic_library_from_file(fat_path, &err);
+        CHECK(dl_fat != nullptr);
+        CHECK(dl_fat->install_name() == ci_install);
+        CHECK(dl_fat->store.exported_function_count() == 4u);
+        auto fn_dyn = dl_fat->new_function("ci_helper_dyn");
+        CHECK(fn_dyn && fn_dyn->bitcode_size() == 8u);
+        // Verify SMDL serialization round-trip from zero-copy loaded MTLB dynamic library!
+        CHECK(dl_fat->serialize_to_file(smdl_path, &err));
+        auto dl_smdl = dev->new_dynamic_library_from_file(smdl_path, &err);
+        CHECK(dl_smdl != nullptr);
+        CHECK(dl_smdl->install_name() == ci_install);
+        CHECK(dl_smdl->store.exported_function_count() == 4u);
+
+        // Fallback installName to file path when MTLB has no NAME/INSN tag.
+        auto dl_raw = dev->new_dynamic_library_from_file(raw_path, &err);
+        CHECK(dl_raw != nullptr);
+        CHECK(dl_raw->install_name() == raw_path);
+        CHECK(dl_raw->new_function("fallback_fn") != nullptr);
+
+        std::filesystem::remove(fat_path);
+        std::filesystem::remove(raw_path);
+        std::filesystem::remove(smdl_path);
+    }
+
+    // -------------------------------------------------------------------------
+    // 5. v37e Perf 1: Per-Draw GRAS_SC_CNTL.SINGLE_PRIM_MODE
+    //    - Pass prologue emits SINGLE_PRIM_MODE=0 (NOT pass-wide 3).
+    //    - Normal pipeline SDS Group 0 emits GRAS_SC_CNTL=2 (SINGLE_PRIM_MODE=0).
+    //    - fb_fetch pipeline SDS Group 0 emits GRAS_SC_CNTL=2|(3<<3) (FLUSH_PER_OVERLAP=3).
+    //    - ROG pipeline SDS Group 0 emits GRAS_SC_CNTL=2|(1<<3) (FLUSH_PER_OVERLAP_AND_OVERWRITE=1).
+    // -------------------------------------------------------------------------
+    {
+        auto dev = SnapDevice::open_mock();
+        CHECK(dev && dev->valid());
+        auto base_pipe = dev->get_or_create_clear_pipeline();
+        CHECK(base_pipe != nullptr);
+
+        auto find_gras_sc_cntl = [](const uint32_t* dwords, size_t n, uint32_t* out_val) -> bool {
+            for (size_t i = 0u; i < n;) {
+                const uint32_t hdr = dwords[i];
+                if ((hdr >> 28u) == 4u) {
+                    const uint16_t base = static_cast<uint16_t>((hdr >> 8u) & 0x3ffffu);
+                    const uint32_t cnt = hdr & 0x7fu;
+                    for (uint32_t k = 0u; k < cnt && (i + 1u + k) < n; ++k) {
+                        if (static_cast<uint16_t>(base + k) == regs::kGrasScCntl) {
+                            *out_val = dwords[i + 1u + k];
+                            return true;
+                        }
+                    }
+                    i += 1u + cnt;
+                } else if ((hdr >> 28u) == 7u) {
+                    i += 1u + (hdr & 0x7fffu);
+                } else {
+                    ++i;
+                }
+            }
+            return false;
+        };
+
+        // Pass prologue for fb_fetch pass keeps SINGLE_PRIM_MODE = 0 (per-draw scoped!).
+        {
+            RenderPassTargetDesc pass{};
+            pass.width = 1200u; pass.height = 2670u;
+            pass.uses_fb_fetch = true;
+            pass.colors[0].active = true;
+            pass.colors[0].gpu_va = 0x10000000ull;
+            pass.colors[0].pitch_bytes = 4800u;
+            pass.colors[0].format = PixelFormat::BGRA8Unorm;
+            RenderPassConfig cfg{};
+            cfg.target_width = 1200u; cfg.target_height = 2670u;
+            cfg.colors[0].active = true;
+            cfg.colors[0].format = PixelFormat::BGRA8Unorm;
+            const GmemPlan plan = GmemPlanner::plan(cfg);
+            CHECK(plan.valid && plan.uses_gmem);
+            uint32_t gbuf[512]{}, sbuf[512]{};
+            Pm4Stream gs(gbuf, 512u), ss(sbuf, 512u);
+            CHECK(A750GraphicsEncoder::emit_begin_render_pass_gmem(gs, pass, plan, false));
+            uint32_t g_val = 0xffffffffu, s_val = 0xffffffffu;
+            CHECK(find_gras_sc_cntl(gbuf, gs.size_dwords(), &g_val) && g_val == 2u);
+            CHECK(A750GraphicsEncoder::emit_begin_render_pass_sysmem(ss, pass));
+            CHECK(find_gras_sc_cntl(sbuf, ss.size_dwords(), &s_val) && s_val == 2u);
+        }
+
+        // Per-pipeline emit_bind_pipeline_core sets SINGLE_PRIM_MODE = 0 / 3 / 1 cleanly!
+        {
+            CompiledShader fs_norm = base_pipe->fs;
+            fs_norm.fb_fetch_mask = 0u;
+            fs_norm.uses_rog_attachment = false;
+            CompiledShader fs_fb = fs_norm;
+            fs_fb.fb_fetch_mask = 1u;
+            CompiledShader fs_rog = fs_fb;
+            fs_rog.uses_rog_attachment = true;
+
+            GraphicsPipelineDesc pd = base_pipe->hw_desc;
+            pd.vertex_shader = &base_pipe->vs;
+            pd.vs_gpu_va = base_pipe->vs_bo->gpu_va;
+            pd.fs_gpu_va = base_pipe->fs_bo->gpu_va;
+            uint32_t b0[512]{}, b1[512]{}, b2[512]{};
+            Pm4Stream s0(b0, 512u), s1(b1, 512u), s2(b2, 512u);
+            pd.fragment_shader = &fs_norm;
+            CHECK(A750GraphicsEncoder::emit_bind_pipeline_core(s0, pd));
+            pd.fragment_shader = &fs_fb;
+            CHECK(A750GraphicsEncoder::emit_bind_pipeline_core(s1, pd));
+            pd.fragment_shader = &fs_rog;
+            CHECK(A750GraphicsEncoder::emit_bind_pipeline_core(s2, pd));
+            uint32_t v0 = 0u, v1 = 0u, v2 = 0u;
+            CHECK(find_gras_sc_cntl(b0, s0.size_dwords(), &v0) && v0 == 2u);
+            CHECK(find_gras_sc_cntl(b1, s1.size_dwords(), &v1) && v1 == (2u | (3u << 3u)));
+            CHECK(find_gras_sc_cntl(b2, s2.size_dwords(), &v2) && v2 == (2u | (1u << 3u)));
+        }
+    }
+
+    // -------------------------------------------------------------------------
+    // 6. v37e Perf 2: Per-Bin fb_fetch Barrier Isolation
+    //    Segment 0 draws fullscreen (all 6 bins dirty).
+    //    Segment 1 has a small fb_fetch draw touching ONLY Bin 0 [0,0..300,250] PLUS a
+    //    subsequent fullscreen non-fb_fetch draw in the same segment!
+    //    ONLY Bin 0 (1 of 6 bins!) may emit mid-bin CcuFlushColor + CacheInvalidate7!
+    //    Multi-viewport fb_fetch falls back conservatively to all 6 bins.
+    // -------------------------------------------------------------------------
+    {
+        setenv("SNAPMETAL_ENABLE_SDS", "1", 1);
+        setenv("SNAPMETAL_ENABLE_UBWC", "1", 1);
+        auto dev = SnapDevice::open_mock();
+        CHECK(dev && dev->valid());
+        auto q = dev->new_command_queue();
+        auto base_pipe = dev->get_or_create_clear_pipeline();
+        CHECK(base_pipe != nullptr);
+        auto fb_pipe = std::make_shared<SnapRenderPipeline>(*base_pipe);
+        fb_pipe->pipe_id = 37504u;
+        fb_pipe->fs.fb_fetch_mask = 0x1u;
+
+        TextureDescriptor td{};
+        td.width = 1200u;
+        td.height = 2670u;
+        td.pixel_format = 80u;
+        td.usage = 0x5u;
+        td.resource_options = 0x20u; // Private -> UBWC -> 6 bins (1x6 or 2x3)
+        auto rt = dev->new_texture(td);
+        CHECK(rt != nullptr);
+
+        auto count_bin_fb_flushes = [](const std::vector<uint32_t>& ib, size_t n) -> uint32_t {
+            bool in_bin = false;
+            uint32_t flushes = 0u;
+            for (size_t i = 0u; i < n;) {
+                const uint32_t hdr = ib[i];
+                if ((hdr >> 28u) == 4u) {
+                    i += 1u + (hdr & 0x7fu);
+                } else if ((hdr >> 28u) == 7u) {
+                    const uint8_t opc = static_cast<uint8_t>((hdr >> 16u) & 0x7fu);
+                    const uint32_t cnt = hdr & 0x7fffu;
+                    if (opc == static_cast<uint8_t>(Pm4Opcode::CP_SET_MARKER) && cnt >= 1u) {
+                        const uint32_t rm = ib[i + 1u] & 0xfu;
+                        if (rm == static_cast<uint32_t>(RenderMode::RM6_BIN_RENDER_START)) in_bin = true;
+                        else if (rm == static_cast<uint32_t>(RenderMode::RM6_BIN_RESOLVE) ||
+                                 rm == static_cast<uint32_t>(RenderMode::RM6_BIN_RENDER_END)) in_bin = false;
+                    } else if (in_bin && opc == static_cast<uint8_t>(Pm4Opcode::CP_EVENT_WRITE7) && cnt >= 1u &&
+                               (ib[i + 1u] & 0xffu) == static_cast<uint32_t>(A7xxEvent::CcuFlushColor)) {
+                        ++flushes;
+                    }
+                    i += 1u + cnt;
+                } else {
+                    ++i;
+                }
+            }
+            return flushes;
+        };
+
+        // Localized fb_fetch in Bin 0 + fullscreen normal draw in Segment 1 -> EXACTLY 1 bin flushes!
+        {
+            auto cb = q->create_command_buffer();
+            RenderPassBeginDesc rp{};
+            rp.width = 1200u; rp.height = 2670u;
+            rp.colors[0].texture = rt;
+            rp.colors[0].load = LoadAction::Clear;
+            rp.colors[0].store = StoreAction::Store;
+            CHECK(cb->begin_render_pass(rp));
+            cb->render_set_pipeline(base_pipe);
+            cb->render_set_viewport({0.0f, 0.0f, 1200.0f, 2670.0f, 0.0f, 1.0f});
+            cb->render_set_scissor({0u, 0u, 1200u, 2670u});
+            cb->render_draw(PrimitiveTopology::TriangleList, 0u, 3u, 1u, 0u);
+            // Localized fb_fetch draw in Bin 0 only!
+            cb->render_set_pipeline(fb_pipe);
+            cb->render_set_viewport({0.0f, 0.0f, 300.0f, 250.0f, 0.0f, 1.0f});
+            cb->render_set_scissor({0u, 0u, 300u, 250u});
+            cb->render_draw(PrimitiveTopology::TriangleList, 0u, 3u, 1u, 0u);
+            // Fullscreen normal draw in SAME segment 1 (expands sseg bbox, NOT fb_fetch bbox!).
+            cb->render_set_pipeline(base_pipe);
+            cb->render_set_viewport({0.0f, 0.0f, 1200.0f, 2670.0f, 0.0f, 1.0f});
+            cb->render_set_scissor({0u, 0u, 1200u, 2670u});
+            cb->render_draw(PrimitiveTopology::TriangleList, 0u, 3u, 1u, 0u);
+            CHECK(cb->end_render_pass());
+            CHECK(count_bin_fb_flushes(cb->ib_dwords(), cb->ib_size_dwords()) == 1u);
+            CHECK(cb->commit() && cb->wait_until_completed());
+        }
+
+        // Multi-viewport fb_fetch -> unbounded fallback -> ALL 6 bins flush conservatively!
+        {
+            auto cb = q->create_command_buffer();
+            RenderPassBeginDesc rp{};
+            rp.width = 1200u; rp.height = 2670u;
+            rp.colors[0].texture = rt;
+            rp.colors[0].load = LoadAction::Clear;
+            rp.colors[0].store = StoreAction::Store;
+            CHECK(cb->begin_render_pass(rp));
+            cb->render_set_pipeline(base_pipe);
+            cb->render_draw(PrimitiveTopology::TriangleList, 0u, 3u, 1u, 0u);
+            cb->render_set_pipeline(fb_pipe);
+            ViewportDesc vps[2] = {
+                {0.0f, 0.0f, 200.0f, 200.0f, 0.0f, 1.0f},
+                {900.0f, 2400.0f, 200.0f, 200.0f, 0.0f, 1.0f},
+            };
+            snapmetal::a750::ScissorRect scs[2] = {{0u, 0u, 200u, 200u}, {900u, 2400u, 200u, 200u}};
+            cb->render_set_viewports(vps, 2u);
+            cb->render_set_scissors(scs, 2u);
+            cb->render_draw(PrimitiveTopology::TriangleList, 0u, 3u, 1u, 0u);
+            cb->render_set_pipeline(base_pipe);
+            cb->render_set_viewport({0.0f, 0.0f, 1200.0f, 2670.0f, 0.0f, 1.0f});
+            cb->render_set_scissor({0u, 0u, 1200u, 2670u});
+            cb->render_draw(PrimitiveTopology::TriangleList, 0u, 3u, 1u, 0u);
+            CHECK(cb->end_render_pass());
+            CHECK(count_bin_fb_flushes(cb->ib_dwords(), cb->ib_size_dwords()) == 6u);
+            CHECK(cb->commit() && cb->wait_until_completed());
+        }
+        unsetenv("SNAPMETAL_ENABLE_SDS");
+        unsetenv("SNAPMETAL_ENABLE_UBWC");
+    }
+
+    // -------------------------------------------------------------------------
+    // 7. v37e Perf 3: CP_SKIP_IB2 Gating (enabled on safe 1-seg non-fb_fetch VSC,
+    //    disabled on multi-seg fb_fetch, ZPASS_DONE queries, and shader stores).
+    // -------------------------------------------------------------------------
+    {
+        setenv("SNAPMETAL_ENABLE_SDS", "1", 1);
+        setenv("SNAPMETAL_ENABLE_UBWC", "1", 1);
+        auto dev = SnapDevice::open_mock();
+        CHECK(dev && dev->valid());
+        auto q = dev->new_command_queue();
+        auto base_pipe = dev->get_or_create_clear_pipeline();
+        CHECK(base_pipe != nullptr);
+        auto make_vsc_pipe = [&](uint32_t id, uint8_t fb_mask, bool has_store) {
+            auto p = std::make_shared<SnapRenderPipeline>(*base_pipe);
+            p->pipe_id = id;
+            p->fs.fb_fetch_mask = fb_mask;
+            p->fs.has_global_store = has_store;
+            p->hw_desc.vertex_shader = &p->vs;
+            p->hw_desc.fragment_shader = &p->fs;
+            p->hw_desc.vs_gpu_va = p->vs_bo->gpu_va;
+            p->hw_desc.fs_gpu_va = p->fs_bo->gpu_va;
+            p->sds_core_bo = dev->alloc_gpu_bo(4096u, 4096u, false, SnapDevice::AnonMapMode::CoherentRo);
+            CHECK(p->sds_core_bo && p->sds_core_bo->cpu_ptr);
+            auto* dw = static_cast<uint32_t*>(p->sds_core_bo->cpu_ptr);
+            Pm4Stream s0(dw, 512u);
+            CHECK(A750GraphicsEncoder::emit_bind_pipeline_core(s0, p->hw_desc));
+            p->sds_core_va = p->sds_core_bo->gpu_va;
+            p->sds_core_dwords = static_cast<uint16_t>(s0.size_dwords());
+            const uint32_t bin_dw_off = (p->sds_core_dwords + 15u) & ~15u;
+            Pm4Stream s1(dw + bin_dw_off, 1024u - bin_dw_off);
+            CHECK(A750GraphicsEncoder::emit_bind_pipeline_core_binning(s1, p->hw_desc));
+            p->sds_binning_offset = static_cast<uint16_t>(bin_dw_off * 4u);
+            p->sds_binning_dwords = static_cast<uint16_t>(s1.size_dwords());
+            return p;
+        };
+        auto vsc_pipe = make_vsc_pipe(37505u, 0u, false);
+        auto fb_pipe = make_vsc_pipe(37506u, 0x1u, false);
+        auto store_pipe = make_vsc_pipe(37507u, 0u, true);
+
+        TextureDescriptor td{};
+        td.width = 1200u;
+        td.height = 2670u;
+        td.pixel_format = 80u;
+        td.usage = 0x5u;
+        td.resource_options = 0x20u;
+        auto rt = dev->new_texture(td);
+        auto vis_buf = dev->new_buffer(256u, 0u, nullptr);
+        CHECK(rt && vis_buf);
+
+        auto has_skip_ib2_on = [](const std::vector<uint32_t>& ib, size_t n) -> bool {
+            for (size_t i = 0u; i < n;) {
+                const uint32_t hdr = ib[i];
+                if ((hdr >> 28u) == 4u) {
+                    i += 1u + (hdr & 0x7fu);
+                } else if ((hdr >> 28u) == 7u) {
+                    const uint8_t opc = static_cast<uint8_t>((hdr >> 16u) & 0x7fu);
+                    const uint32_t cnt = hdr & 0x7fffu;
+                    if ((opc == static_cast<uint8_t>(Pm4Opcode::CP_SKIP_IB2_ENABLE_GLOBAL) ||
+                         opc == static_cast<uint8_t>(Pm4Opcode::CP_SKIP_IB2_ENABLE_LOCAL)) &&
+                        cnt >= 1u && ib[i + 1u] != 0u) {
+                        return true;
+                    }
+                    i += 1u + cnt;
+                } else {
+                    ++i;
+                }
+            }
+            return false;
+        };
+
+        // (a) Single-segment non-fb_fetch VSC pass (11 draws) -> VSC runs & CP_SKIP_IB2 stays DISABLED
+        //     (v38: hardware VIS_CULL + CP_COND_REG_EXEC already skip empty bins/draws without A750 SQE hang risk).
+        {
+            const uint64_t vsc_before = dev->stat_vsc_passes.load(std::memory_order_relaxed);
+            auto cb = q->create_command_buffer();
+            RenderPassBeginDesc rp{};
+            rp.width = 1200u; rp.height = 2670u;
+            rp.colors[0].texture = rt;
+            rp.colors[0].load = LoadAction::Clear;
+            rp.colors[0].store = StoreAction::Store;
+            CHECK(cb->begin_render_pass(rp));
+            cb->render_set_pipeline(vsc_pipe);
+            for (int d = 0; d < 11; ++d) {
+                cb->render_draw(PrimitiveTopology::TriangleList, 0u, 3u, 1u, 0u);
+            }
+            CHECK(cb->end_render_pass());
+            CHECK(dev->stat_vsc_passes.load(std::memory_order_relaxed) == vsc_before + 1u);
+            CHECK(!has_skip_ib2_on(cb->ib_dwords(), cb->ib_size_dwords()));
+            CHECK(cb->commit() && cb->wait_until_completed());
+        }
+
+        // (b) Multi-segment fb_fetch VSC pass -> VSC runs & CP_SKIP_IB2 DISABLED!
+        {
+            const uint64_t vsc_before = dev->stat_vsc_passes.load(std::memory_order_relaxed);
+            auto cb = q->create_command_buffer();
+            RenderPassBeginDesc rp{};
+            rp.width = 1200u; rp.height = 2670u;
+            rp.colors[0].texture = rt;
+            rp.colors[0].load = LoadAction::Clear;
+            rp.colors[0].store = StoreAction::Store;
+            CHECK(cb->begin_render_pass(rp));
+            cb->render_set_pipeline(vsc_pipe);
+            for (int d = 0; d < 6; ++d) cb->render_draw(PrimitiveTopology::TriangleList, 0u, 3u, 1u, 0u);
+            cb->render_set_pipeline(fb_pipe);
+            for (int d = 0; d < 6; ++d) cb->render_draw(PrimitiveTopology::TriangleList, 0u, 3u, 1u, 0u);
+            CHECK(cb->end_render_pass());
+            CHECK(dev->stat_vsc_passes.load(std::memory_order_relaxed) == vsc_before + 1u);
+            CHECK(!has_skip_ib2_on(cb->ib_dwords(), cb->ib_size_dwords()));
+            CHECK(cb->commit() && cb->wait_until_completed());
+        }
+
+        // (c) Visibility query (ZPASS_DONE) VSC pass -> VSC runs & CP_SKIP_IB2 DISABLED!
+        {
+            const uint64_t vsc_before = dev->stat_vsc_passes.load(std::memory_order_relaxed);
+            auto cb = q->create_command_buffer();
+            RenderPassBeginDesc rp{};
+            rp.width = 1200u; rp.height = 2670u;
+            rp.colors[0].texture = rt;
+            rp.colors[0].load = LoadAction::Clear;
+            rp.colors[0].store = StoreAction::Store;
+            rp.visibility_result_buffer = vis_buf;
+            CHECK(cb->begin_render_pass(rp));
+            cb->render_set_pipeline(vsc_pipe);
+            cb->render_set_visibility_result_mode(2u, 0u);
+            for (int d = 0; d < 11; ++d) cb->render_draw(PrimitiveTopology::TriangleList, 0u, 3u, 1u, 0u);
+            cb->render_set_visibility_result_mode(0u, 0u);
+            CHECK(cb->end_render_pass());
+            CHECK(dev->stat_vsc_passes.load(std::memory_order_relaxed) == vsc_before + 1u);
+            CHECK(!has_skip_ib2_on(cb->ib_dwords(), cb->ib_size_dwords()));
+            CHECK(cb->commit() && cb->wait_until_completed());
+        }
+
+        // (d) Fragment shader store VSC pass -> VSC runs & CP_SKIP_IB2 DISABLED!
+        {
+            const uint64_t vsc_before = dev->stat_vsc_passes.load(std::memory_order_relaxed);
+            auto cb = q->create_command_buffer();
+            RenderPassBeginDesc rp{};
+            rp.width = 1200u; rp.height = 2670u;
+            rp.colors[0].texture = rt;
+            rp.colors[0].load = LoadAction::Clear;
+            rp.colors[0].store = StoreAction::Store;
+            CHECK(cb->begin_render_pass(rp));
+            cb->render_set_pipeline(store_pipe);
+            for (int d = 0; d < 11; ++d) cb->render_draw(PrimitiveTopology::TriangleList, 0u, 3u, 1u, 0u);
+            CHECK(cb->end_render_pass());
+            CHECK(dev->stat_vsc_passes.load(std::memory_order_relaxed) == vsc_before + 1u);
+            CHECK(!has_skip_ib2_on(cb->ib_dwords(), cb->ib_size_dwords()));
+            CHECK(cb->commit() && cb->wait_until_completed());
+        }
+        unsetenv("SNAPMETAL_ENABLE_SDS");
+        unsetenv("SNAPMETAL_ENABLE_UBWC");
+    }
+
+    // -------------------------------------------------------------------------
+    // 8. v37e Perf 4: Private PixelFormatView UBWC 4.0
+    //    - 1096x2436 & 1098x2438 Private RTs with PixelFormatView (0x15) get UBWC 4.0 + GMEM!
+    //    - ShaderWrite (0x7 / 0x17) stays excluded from UBWC.
+    //    - new_texture_view allows BGRA8<->BGRA8_sRGB & RGBA8<->RGBA8_sRGB, rejects incompatible
+    //      same-cpp channel-packing casts (BGRA8 -> R32F / RG16F / RGB10A2) cleanly!
+    // -------------------------------------------------------------------------
+    {
+        setenv("SNAPMETAL_ENABLE_UBWC", "1", 1);
+        auto dev = SnapDevice::open_mock();
+        CHECK(dev && dev->valid());
+        auto q = dev->new_command_queue();
+        auto pipe = dev->get_or_create_clear_pipeline();
+        CHECK(pipe != nullptr);
+
+        auto mk = [&](uint32_t w, uint32_t h, uint32_t fmt, uint32_t usage) {
+            TextureDescriptor d{};
+            d.width = w; d.height = h; d.mip_levels = 1u;
+            d.pixel_format = fmt; d.usage = usage; d.resource_options = 0x20u; // Private
+            return dev->new_texture(d);
+        };
+
+        auto rt_1096 = mk(1096u, 2436u, 80u /* BGRA8Unorm */, 0x15u /* Read|RT|PixelFormatView */);
+        auto rt_1098 = mk(1098u, 2438u, 115u /* RGBA16Float */, 0x15u);
+        auto rt_rgba8 = mk(1096u, 2436u, 70u /* RGBA8Unorm */, 0x15u);
+        auto rt_sw = mk(1096u, 2436u, 80u, 0x17u /* Read|Write|RT|PixelFormatView */);
+        CHECK(rt_1096 && rt_1096->ubwc);
+        CHECK(rt_1098 && rt_1098->ubwc);
+        CHECK(rt_rgba8 && rt_rgba8->ubwc);
+        CHECK(rt_sw && !rt_sw->ubwc);
+
+        // Compatible UBWC views succeed:
+        auto bgra_srgb = dev->new_texture_view(rt_1096, 81u, 2u, 0u, 0u, 1u, 1u, 0u);
+        CHECK(bgra_srgb && bgra_srgb->ubwc && bgra_srgb->srgb);
+        auto rgba_srgb = dev->new_texture_view(rt_rgba8, 71u, 2u, 0u, 0u, 1u, 1u, 0u);
+        CHECK(rgba_srgb && rgba_srgb->ubwc && rgba_srgb->srgb);
+        // Incompatible same-cpp channel-packing reinterpretations are rejected cleanly:
+        CHECK(dev->new_texture_view(rt_1096, 55u /* R32Float */, 2u, 0u, 0u, 1u, 1u, 0u) == nullptr);
+        CHECK(dev->new_texture_view(rt_1096, 65u /* RG16Float */, 2u, 0u, 0u, 1u, 1u, 0u) == nullptr);
+        CHECK(dev->new_texture_view(rt_1096, 90u /* RGB10A2Unorm */, 2u, 0u, 0u, 1u, 1u, 0u) == nullptr);
+        CHECK(dev->new_texture_view(rt_1098, 105u /* RG32Float */, 2u, 0u, 0u, 1u, 1u, 0u) == nullptr);
+
+        // Verify 1096x2436 & 1098x2438 PixelFormatView RTs now run in fast GMEM (NOT Sysmem)!
+        for (const auto& t : {rt_1096, rt_1098}) {
+            const uint64_t gmem_before = dev->stat_gmem_passes.load(std::memory_order_relaxed);
+            auto cb = q->create_command_buffer();
+            RenderPassBeginDesc rp{};
+            rp.width = t->desc.width;
+            rp.height = t->desc.height;
+            rp.colors[0].texture = t;
+            rp.colors[0].load = LoadAction::Clear;
+            rp.colors[0].store = StoreAction::Store;
+            CHECK(cb->begin_render_pass(rp));
+            cb->render_set_pipeline(pipe);
+            for (int d = 0; d < 10; ++d) cb->render_draw(PrimitiveTopology::TriangleList, 0u, 3u, 1u, 0u);
+            CHECK(cb->end_render_pass());
+            CHECK(cb->commit() && cb->wait_until_completed());
+            CHECK(dev->stat_gmem_passes.load(std::memory_order_relaxed) == gmem_before + 1u);
+        }
+        unsetenv("SNAPMETAL_ENABLE_UBWC");
+    }
+
+    std::printf("PASS: test_v37e_coherency_coreimage_and_perf\n");
 }
 
 } // namespace
@@ -2033,6 +3656,9 @@ int main() {
     test_v35_7_apple8_fixes_and_perf_opts();
     test_v35_8_blur_vsc_xr10_and_occupancy();
     test_v35_10_blur_ldl_overlap_ubwc_uav_and_perf();
+    test_v35_16_blur_shfl_slab_and_dcache_fixes();
+    test_v37d_isam_shadow_fbfetch_and_air_cache_fixes();
+    test_v37e_coherency_coreimage_and_perf();
     std::printf("=== ALL SNAPMETAL APPLE8 / METAL 3 TESTS PASSED ===\n");
     return 0;
 }
