@@ -1,4 +1,17 @@
-# 05. SnapMetal Milestone Status (`v0.2-alpha` — `adreno750`)
+# 05. SnapMetal Milestone Status (`v0.2.1-alpha` — `adreno750`)
+
+## `v0.2.1-alpha` — Build Reproducibility (no driver changes)
+
+No driver behaviour changes: the iOS bundle built from this tag has the same three CDHashes as `v0.2-alpha` and the reference device (`libsnapmetal.dylib` `4ac2fecb…bf1a`, `NativeAdrenoMetal` `6e5df505…78f7`, `libhouji_display.dylib` `1e973fa8…c85a`).
+The only source edits are for Linux host builds (glibc defines `uint64_t` as `unsigned long`, Darwin as `unsigned long long`):
+two `std::max(...)` calls in `src/runtime.cpp` now spell out `std::max<uint64_t>`, and two Apple-only perf members in `include/snapmetal/runtime.hpp` are marked `[[maybe_unused]]` (clang `-Wunused-private-field` under `-Werror`). On Darwin both are no-ops for code generation. `tests/test_snapmetal_m5_runtime.cpp` allocates its fake IOSurface backings page-aligned (glibc `malloc` does not page-align large blocks the way macOS does).
+
+- [x] Builds from a clean clone without any local workspace: `--bundle-only`, `scripts/build-ios27.sh`, `SnapMetalDiag`/`SnapMetalPerf`, host `ctest`.
+- [x] Full runtime-assets package no longer depends on a private `ios27-baseline/` workspace: UniXNU helpers via `scripts/fetch-unixnu-tools.py` (pinned + SHA-256), Apple trust caches via `scripts/make-apple-trust-bundle.py` (from the IPSW, never committed), default allowlist in `config/NativeAdrenoMetal.clients`. With the reference inputs it reproduces the Xiaomi 14 v46 Stage 1 `gpuaddon.bin` / `owner-trust.bundle` byte for byte.
+- [x] `scripts/preflight.py` checks toolchain (Xcode 27+ / iPhoneOS 27.0 SDK, CMake, LLVM) and external inputs; build scripts auto-detect Xcode instead of assuming `/Applications/Xcode-beta.app`.
+- [x] `scripts/build-ios27.sh` and the other entry scripts are executable in git.
+- [x] Linux host build: zero-LLVM configuration builds and passes 6/6 suites on Ubuntu 24.04 aarch64 (clang 18); the LLVM-based compiler needs LLVM 23+ (`scripts/preflight.py` checks it).
+- [x] `scripts/fetch-unixnu-tools.py` falls back to the GitHub contents API when raw.githubusercontent.com is unreachable.
 
 ## Completed in `v0.2-alpha` (`adreno750` Primary Branch)
 

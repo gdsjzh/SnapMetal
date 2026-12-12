@@ -1,6 +1,6 @@
 # 07. Porting SnapMetal to Other GPUs & Opening Community Branches
 
-SnapMetal's **`adreno750`** branch (`v0.2-alpha`) is the flagship reference implementation for Qualcomm Adreno 750 (`FD750` / `a7xx_gen3`). Because SnapMetal is intentionally structured around a clean **Metal/AIR → SnapIR → Target Backend** boundary, porting to other Adreno generations or non-Adreno GPUs reuses the majority of the frontend, runtime, and Apple 8 Metal SPI stack.
+SnapMetal's **`adreno750`** branch (`v0.2.1-alpha`) is the flagship reference implementation for Qualcomm Adreno 750 (`FD750` / `a7xx_gen3`). Because SnapMetal is intentionally structured around a clean **Metal/AIR → SnapIR → Target Backend** boundary, porting to other Adreno generations or non-Adreno GPUs reuses the majority of the frontend, runtime, and Apple 8 Metal SPI stack.
 
 > **Branch Policy**:
 > - Keep `adreno750` strictly focused on Qualcomm Adreno 750 (`FD750`).

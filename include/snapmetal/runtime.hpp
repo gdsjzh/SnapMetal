@@ -2978,8 +2978,8 @@ private:
     };
     std::mutex perf_mu_;
     PerfWindow perf_win_{};
-    uint64_t last_slow44_ns_ = 0;
-    uint64_t last_slow44_ms_ = 0;
+    [[maybe_unused]] uint64_t last_slow44_ns_ = 0;  // used only on Apple targets
+    [[maybe_unused]] uint64_t last_slow44_ms_ = 0;  // used only on Apple targets
     XrayRole xray_role_ = XrayRole::None;
     std::mutex xray_mu_;
     uint32_t xray_row_cursor_ = 0;

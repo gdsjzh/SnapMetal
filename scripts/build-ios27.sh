@@ -3,7 +3,9 @@ set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 BUILD_DIR="${ROOT}/build-ios27"
-export DEVELOPER_DIR="${DEVELOPER_DIR:-/Applications/Xcode-beta.app/Contents/Developer}"
+# Xcode with an iPhoneOS SDK >= 27.0: $DEVELOPER_DIR, else xcode-select, else /Applications/Xcode*.app.
+DEVELOPER_DIR="$(PYTHONDONTWRITEBYTECODE=1 python3 "${ROOT}/scripts/snapmetal_toolchain.py")"
+export DEVELOPER_DIR
 
 SDK_PATH="$(xcrun --sdk iphoneos --show-sdk-path)"
 CC_BIN="$(xcrun --sdk iphoneos --find clang)"

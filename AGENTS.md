@@ -1,4 +1,4 @@
-# AGENTS.md — AI Agent Operational Playbook for SnapMetal (`v0.2-alpha` / `adreno750`)
+# AGENTS.md — AI Agent Operational Playbook for SnapMetal (`v0.2.1-alpha` / `adreno750`)
 
 > **Target Audience**: Autonomous AI coding agents and engineers operating with a reasoning/thinking model inside a full coding harness (shell, CMake, Clang/Xcode, LLVM, Python 3, disassembler, device tools).
 >
@@ -8,7 +8,7 @@
 
 ## 1. Project Identity & Current Branch
 
-- **Project**: SnapMetal (`v0.2-alpha`) — Single-layer native Metal GPU driver + `AIR → SnapIR → IR3` compiler.
+- **Project**: SnapMetal (`v0.2.1-alpha`) — Single-layer native Metal GPU driver + `AIR → SnapIR → IR3` compiler.
 - **Primary Branch**: `adreno750` (Qualcomm Adreno 750 / `FD750` / `a7xx_gen3` / SM8650, **complete `MTLGPUFamilyApple8` support**).
 - **Strict Non-Goals (NEVER introduce)**: Vulkan, Turnip, SPIR-V, NIR, `metal2vulkan`, `AdrenoMetal`, or any multi-layer API translation wrapper.
 - **Porting Branches**: Other GPU ports (e.g., `adreno740`, `adreno830`, `mali-*`) belong on separate branches; see [`docs/07-porting-other-gpus.md`](docs/07-porting-other-gpus.md).
@@ -51,10 +51,11 @@ When those env vars are unset, optional external-fixture subtests skip cleanly a
 ## 3. Exact iOS `arm64e` Cross-Compilation & Packaging Procedure
 
 ### Prerequisites
-- macOS host with Xcode + iPhoneOS SDK installed.
-- Set `DEVELOPER_DIR` if using Xcode Beta or a non-default Xcode installation:
+- macOS host with **Xcode 27+ (iPhoneOS 27.0 SDK)**; older SDKs cannot compile the iOS 27 `MTLDevice` surface under `-Werror`.
+- Run `python3 scripts/preflight.py --ios` (add `--full` for Step 3B) first; it reports every missing tool/input with the fix.
+- Xcode is resolved from `--developer-dir`, `$DEVELOPER_DIR`, `xcode-select -p`, `/Applications/Xcode-beta.app`, `/Applications/Xcode.app` (first one with an iPhoneOS SDK >= 27.0), e.g.:
   ```bash
-  export DEVELOPER_DIR=/Applications/Xcode-beta.app/Contents/Developer
+  export DEVELOPER_DIR=/path/to/Xcode.app/Contents/Developer   # only if auto-detection picks the wrong one
   ```
 - Optional target override (defaults to `arm64e-apple-ios27.0`):
   ```bash
@@ -72,24 +73,22 @@ What this script guarantees automatically:
 1. Compiles all 14 core C++20 units (`-O3 -DNDEBUG -std=c++20 -DSNAPMETAL_WITH_IOKIT=1 -fPIC`) and links `libsnapmetal.dylib` (`@loader_path/libsnapmetal.dylib`).
 2. Compiles `src/ios/snapmetal_metal_bundle.mm` (`-fobjc-arc -x objective-c++`) and links `NativeAdrenoMetal` (`-bundle`, allowing unresolved `_OBJC_CLASS_$__MTLDevice` / `_OBJC_METACLASS_$__MTLDevice` resolved by Metal.framework at load time).
 3. Runs `otool -L` to **fail-fast** if any forbidden dependency (`Versions/A/IOKit`, `vulkan`, `freedreno`, `turnip`, `moltenvk`, `metal2vulkan`) ever leaks in.
-4. Ad-hoc codesigns both Mach-Os with `--pagesize 4096` (required by iOS/XNU 4 KiB trustcache verification) and extracts both 40-hex SHA-1 `CDHash`es.
+4. Ad-hoc codesigns the three Mach-Os (`libsnapmetal.dylib`, `libhouji_display.dylib`, `NativeAdrenoMetal`) with `--pagesize 4096` (required by iOS/XNU 4 KiB trustcache verification) and extracts their 40-hex SHA-1 `CDHash`es (reference: `1e973fa8…c85a`, `4ac2fecb…bf1a`, `6e5df505…78f7`).
 5. Packs `NativeAdrenoMetal.bundle/`, `NativeAdrenoMetal.publish`, and `NativeAdrenoMetal.clients` into `gpuaddon.bin` (`NGPUADD2` zlib archive).
 
 ### Step 3B — Full Integration Package (For UniXNU / Native iOS Kernel Image)
-When integrating with a UniXNU / native iOS kernel build that mounts `gpuaddon.bin` and verifies `owner-trust.bundle`:
+When integrating with a UniXNU / native iOS kernel build that mounts `gpuaddon.bin` and verifies `owner-trust.bundle`. Two inputs are not in the repo (Apple trust caches; UniXNU helper scripts) — fetch/derive them first:
 ```bash
-export SNAPMETAL_WORKSPACE_ROOT=/path/to/your-workspace
-PYTHONDONTWRITEBYTECODE=1 python3 scripts/build-and-package-snapmetal.py \
-  --workspace "$SNAPMETAL_WORKSPACE_ROOT" \
-  --output "$SNAPMETAL_WORKSPACE_ROOT/ios27-baseline/runtime/command-inputs/24-snapmetal-full" \
-  --no-vpu33
+python3 scripts/fetch-unixnu-tools.py                     # third_party/unixnu/, pinned commit + sha256
+python3 scripts/make-apple-trust-bundle.py --ipsw /path/to/iPhone17,1_27.0.1_24A446_Restore.ipsw
+PYTHONDONTWRITEBYTECODE=1 python3 scripts/build-and-package-snapmetal.py   # -> ./out/snapmetal-full
 ```
-*(Or pass `--vpu33-firmware /path/to/vpu33_4v.mbn` if packing VPU firmware into the same `gpuaddon.bin`.)*
+*(Or pass `--vpu33-firmware /path/to/vpu33_4v.mbn` if packing VPU firmware into the same `gpuaddon.bin`; `--workspace DIR` keeps the legacy `ios27-baseline/` layout.)* Never commit `inputs/`, `*.ipsw`, `*.trustcache` or the fetched UniXNU files (all git-ignored). See [`docs/06-build-and-usage.md`](docs/06-build-and-usage.md) section 5.
 
 Required kernel-side contracts for `NativeAdrenoMetal.bundle` to boot and run iOS UI:
 1. Kernel publishes `IOAcceleratorES` accepting `AGXDeviceUserClient` (`open_type = 0x4147`) implementing **NativeAdreno KMD ABI v2** (see [`docs/04-houji-kmd-abi.md`](docs/04-houji-kmd-abi.md) and `include/snapmetal/kmd_houji.hpp`).
 2. Kernel loads `gpuaddon.bin` (`gpu-addon=1`) into `/System/Library/Extensions/` or its addon mount so Metal loads `NativeAdrenoMetal.bundle` (`NSPrincipalClass = NativeAdrenoMetalDevice`) for processes listed in `NativeAdrenoMetal.clients` (or all clients when published).
-3. Kernel trustcache includes the exact 2 `CDHash`es reported in `runtime-assets.json` (`exact_added_cdhashes`).
+3. Kernel trustcache includes the exact 3 `CDHash`es reported in `runtime-assets.json` (`exact_added_cdhashes`).
 4. **Display safety**: If using direct DPU scanout, do **NOT** retire swap `N+1` before hardware TE latches swap `N+1` (QuartzCore treats `swap_wait(N+1) == 0` as permission to overwrite surface `N` immediately, which will otherwise cause horizontal black-tile tears during GMEM scanout).
 
 ### Step 3C — Build Standalone CMake iOS Probe (`snapmetal-probe`)

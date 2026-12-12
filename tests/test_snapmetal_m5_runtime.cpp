@@ -13,7 +13,30 @@
 #include <fstream>
 #include <sys/mman.h>
 #include <thread>
+#include <new>
 #include <vector>
+
+// Host memory imported as an IOSurface must be 4 KiB aligned (SnapDevice::import_host_memory).
+// macOS malloc happens to page-align large blocks, glibc does not, so tests that model an
+// IOSurface backing use this allocator instead of relying on std::allocator.
+template <class T>
+struct PageAlignedAllocator {
+    using value_type = T;
+    PageAlignedAllocator() = default;
+    template <class U>
+    PageAlignedAllocator(const PageAlignedAllocator<U>&) noexcept {}
+    T* allocate(std::size_t n) {
+        void* p = nullptr;
+        if (posix_memalign(&p, 4096u, n * sizeof(T)) != 0) throw std::bad_alloc();
+        return static_cast<T*>(p);
+    }
+    void deallocate(T* p, std::size_t) noexcept { std::free(p); }
+    template <class U>
+    bool operator==(const PageAlignedAllocator<U>&) const noexcept { return true; }
+    template <class U>
+    bool operator!=(const PageAlignedAllocator<U>&) const noexcept { return false; }
+};
+using PageAlignedBytes = std::vector<uint8_t, PageAlignedAllocator<uint8_t>>;
 
 namespace {
 
@@ -1563,7 +1586,7 @@ void test_v2_bgr10_xr_iosurface_and_format_mapping() {
     // QuartzCore 1/4-screen backdrop IOSurface: 300x668 MTLPixelFormatBGR10_XR (554).
     const size_t pitch = 1216u; // align_up(300 * 4, 64)
     const size_t alloc_bytes = pitch * 668u;
-    std::vector<uint8_t> backing(alloc_bytes, 0u);
+    PageAlignedBytes backing(alloc_bytes, 0u);
     TextureDescriptor td{};
     td.width = 300u;
     td.height = 668u;
@@ -2053,7 +2076,7 @@ void test_v16_tile3_ds_alloc_cull_toggle_and_fmt550() {
         CHECK(tex550 != nullptr && tex550->bytes_per_row == 512u &&
               tex550->snap_format == snapmetal::gmem::PixelFormat::RGBA16Float);
 
-        std::vector<uint8_t> surf(64u * 256u + 4096u, 0u);
+        PageAlignedBytes surf(64u * 256u + 4096u, 0u);
         // Valid IOSurface plane succeeds as 4-bpp BGR10XR.
         auto ok_surf = dev->new_texture_on_iosurface(td, surf.data(), surf.size(), 0u, 256u);
         CHECK(ok_surf != nullptr && ok_surf->snap_format == snapmetal::gmem::PixelFormat::BGR10XR);
@@ -2213,7 +2236,7 @@ void test_v17_forensic_probe_pages_pixels_and_geom() {
         CHECK(vb != nullptr && ib != nullptr);
 
         // Exercise IOSurface 2-plane tracking on ForensicProbe.
-        std::vector<uint8_t> surf(64u * 256u + 4096u, 0x80u);
+        PageAlignedBytes surf(64u * 256u + 4096u, 0x80u);
         snapmetal::runtime::TextureDescriptor s550 = rt_d;
         s550.pixel_format = 550u;
         auto stex = dev->new_texture_on_iosurface(s550, surf.data(), surf.size(), 0u, 256u, 0u, 2u,
@@ -8701,7 +8724,7 @@ void test_v44e_b3a8_two_plane_alpha_and_ubwc_ccu() {
     const uint32_t p0_bpr = 256u;
     const uint32_t p1_off = p0_bpr * 64u;
     const uint32_t p1_bpr = 64u;
-    std::vector<uint8_t> backing(p1_off + p1_bpr * 64u, 0x00u);
+    PageAlignedBytes backing(p1_off + p1_bpr * 64u, 0x00u);
     // Mark Plane 1 alpha non-zero (0x80) so unpack/pack path exercises both planes cleanly.
     std::memset(backing.data() + p1_off, 0x80, p1_bpr * 64u);
 

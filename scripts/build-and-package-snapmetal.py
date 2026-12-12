@@ -1,6 +1,17 @@
 #!/usr/bin/env python3
 """Build, sign, and package the pure-SnapMetal iOS 27 NativeAdrenoMetal.bundle + gpuaddon.bin
-into an isolated houji iOS 27 runtime-assets directory (ZERO Vulkan / Turnip / metal2vulkan / AdrenoMetal).
+(ZERO Vulkan / Turnip / metal2vulkan / AdrenoMetal).
+
+Modes:
+  --bundle-only   compile, link, ad-hoc sign and pack gpuaddon.bin. Needs only Xcode 27+.
+  (default)       additionally append the CDHashes to Apple's trust caches -> owner-trust.bundle
+                  and write runtime-assets.json. Needs two inputs that are not in this repository:
+                    inputs/apple-trust.bundle           scripts/make-apple-trust-bundle.py (from the IPSW)
+                    third_party/unixnu/trust-append-module.py   scripts/fetch-unixnu-tools.py
+                  Optional: --vpu33-firmware (Qualcomm video firmware from the device).
+  --workspace DIR legacy UniXNU workspace layout (ios27-baseline/...) for all of the above.
+
+Run  python3 scripts/preflight.py --full  to check every input before building.
 """
 import argparse
 import hashlib
@@ -11,13 +22,16 @@ import re
 import shutil
 import struct
 import subprocess
+import sys
 import zlib
 
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from snapmetal_toolchain import resolve_developer_dir  # noqa: E402
 
 SNAPMETAL_ROOT = Path(__file__).resolve().parents[1]
-DEFAULT_WORKSPACE = Path(
-    os.environ.get('SNAPMETAL_WORKSPACE_ROOT', str(SNAPMETAL_ROOT.parent / 'snapmetal-workspace'))
-)
+DEFAULT_APPLE_TRUST = SNAPMETAL_ROOT / 'inputs/apple-trust.bundle'
+DEFAULT_TRUST_APPENDER = SNAPMETAL_ROOT / 'third_party/unixnu/trust-append-module.py'
+DEFAULT_CLIENTS = SNAPMETAL_ROOT / 'config/NativeAdrenoMetal.clients'
 VPU33_ARCHIVE_PATH = 'firmware/qcom/sm8650/houji/vpu33_4v.mbn'
 
 INFO_PLIST = """<?xml version="1.0" encoding="UTF-8"?>
@@ -83,26 +97,30 @@ def main() -> None:
     parser.add_argument(
         '--workspace',
         type=Path,
-        default=DEFAULT_WORKSPACE,
-        help='Optional UniXNU/iOS27 baseline workspace root (default: $SNAPMETAL_WORKSPACE_ROOT)',
+        default=Path(os.environ['SNAPMETAL_WORKSPACE_ROOT']) if os.environ.get('SNAPMETAL_WORKSPACE_ROOT') else None,
+        help='Optional legacy UniXNU/iOS27 workspace root (default: $SNAPMETAL_WORKSPACE_ROOT, else unused)',
     )
     parser.add_argument(
         '--output',
         type=Path,
         default=None,
-        help='Output directory (default: ./build-bundle in --bundle-only mode, or <workspace>/ios27-baseline/runtime/command-inputs/24-snapmetal-full)',
+        help='Output directory (default: ./build-bundle with --bundle-only, ./out/snapmetal-full otherwise, '
+             'or <workspace>/ios27-baseline/runtime/command-inputs/24-snapmetal-full with --workspace)',
     )
     parser.add_argument(
         '--bundle-only',
         action='store_true',
         help='Build, verify, and ad-hoc sign NativeAdrenoMetal.bundle + libsnapmetal.dylib without requiring a UniXNU trustcache workspace',
     )
-    parser.add_argument('--developer-dir', default=os.environ.get(
-        'DEVELOPER_DIR', '/Applications/Xcode-beta.app/Contents/Developer'))
+    parser.add_argument('--developer-dir', default=None,
+                        help='Xcode developer dir (default: $DEVELOPER_DIR, xcode-select, /Applications/Xcode*.app)')
     parser.add_argument('--ios-target', default=os.environ.get('SNAPMETAL_IOS_TARGET', 'arm64e-apple-ios27.0'))
-    parser.add_argument('--apple-trust', type=Path, default=None, help='Path to base apple-trust.bundle for trustcache appending')
-    parser.add_argument('--trust-appender', type=Path, default=None, help='Path to trust-append-module.py')
-    parser.add_argument('--clients', type=Path, default=None, help='Path to NativeAdrenoMetal.clients allowlist')
+    parser.add_argument('--apple-trust', type=Path, default=None,
+                        help='Base apple-trust.bundle (default: inputs/apple-trust.bundle; see scripts/make-apple-trust-bundle.py)')
+    parser.add_argument('--trust-appender', type=Path, default=None,
+                        help='trust-append-module.py (default: third_party/unixnu/; see scripts/fetch-unixnu-tools.py)')
+    parser.add_argument('--clients', type=Path, default=None,
+                        help='NativeAdrenoMetal.clients allowlist (default: config/NativeAdrenoMetal.clients)')
     parser.add_argument(
         '--vpu33-firmware',
         type=Path,
@@ -116,22 +134,44 @@ def main() -> None:
     )
     args = parser.parse_args()
 
-    workspace_root = args.workspace.resolve()
-    apple_trust = args.apple_trust or (
-        workspace_root / 'ios27-baseline/runtime/command-inputs/22-gpu-runtime-r2507-opt-008/apple-trust.bundle'
-    )
-    trust_appender = args.trust_appender or (
-        workspace_root / 'ios27-baseline/xnu-tree/scripts/trust-append-module.py'
-    )
-    clients_source = args.clients or (
-        workspace_root / 'houji-sys/graphics/metal/NativeAdrenoMetal.clients'
-    )
+    workspace_root = args.workspace.resolve() if args.workspace else None
+
+    def pick(explicit, legacy_rel, default):
+        # explicit flag > legacy workspace file (if present) > repository default
+        if explicit is not None:
+            return explicit.resolve()
+        if workspace_root is not None and (workspace_root / legacy_rel).is_file():
+            return workspace_root / legacy_rel
+        return default
+
+    apple_trust = pick(args.apple_trust,
+                       'ios27-baseline/runtime/command-inputs/22-gpu-runtime-r2507-opt-008/apple-trust.bundle',
+                       DEFAULT_APPLE_TRUST)
+    trust_appender = pick(args.trust_appender, 'ios27-baseline/xnu-tree/scripts/trust-append-module.py',
+                          DEFAULT_TRUST_APPENDER)
+    clients_source = pick(args.clients, 'houji-sys/graphics/metal/NativeAdrenoMetal.clients', DEFAULT_CLIENTS)
     if args.output is not None:
         out_dir = args.output.resolve()
     elif args.bundle_only:
         out_dir = (SNAPMETAL_ROOT / 'build-bundle').resolve()
-    else:
+    elif workspace_root is not None:
         out_dir = (workspace_root / 'ios27-baseline/runtime/command-inputs/24-snapmetal-full').resolve()
+    else:
+        out_dir = (SNAPMETAL_ROOT / 'out/snapmetal-full').resolve()
+
+    if not args.bundle_only:
+        # Fail before compiling if an external input of the full package is missing.
+        missing = []
+        if not apple_trust.is_file():
+            missing.append(f'  apple-trust.bundle: {apple_trust}\n'
+                           '    -> python3 scripts/make-apple-trust-bundle.py --ipsw <iPhone17,1 24A446 IPSW>'
+                           ' (or pass --apple-trust)')
+        if not trust_appender.is_file():
+            missing.append(f'  trust-append-module.py: {trust_appender}\n'
+                           '    -> python3 scripts/fetch-unixnu-tools.py (or pass --trust-appender)')
+        if missing:
+            raise SystemExit('Full package inputs are missing (use --bundle-only to skip the trust bundle):\n'
+                             + '\n'.join(missing))
 
     vpu33_bytes = None
     vpu33_sha256 = None
@@ -161,8 +201,9 @@ def main() -> None:
         elif artifact_path.exists() or artifact_path.is_symlink():
             artifact_path.unlink()
 
+    developer_dir = resolve_developer_dir(args.developer_dir)
     env = dict(os.environ)
-    env['DEVELOPER_DIR'] = args.developer_dir
+    env['DEVELOPER_DIR'] = developer_dir
     sdk = subprocess.check_output(
         ['xcrun', '--sdk', 'iphoneos', '--show-sdk-path'], text=True, env=env
     ).strip()
@@ -375,7 +416,7 @@ def main() -> None:
 
     trust_bundle = out_dir / 'owner-trust.bundle'
     subprocess.run([
-        'python3', str(trust_appender),
+        sys.executable, str(trust_appender),
         str(apple_trust), str(trust_bundle), *cdhashes,
     ], check=True)
 

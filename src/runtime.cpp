@@ -23886,7 +23886,7 @@ bool SnapCommandBuffer::finish_completion(uint64_t prev_gpu_end_ns) {
             ok = false;
         } else {
             const uint64_t g_start = gpu_start_ns_.load(std::memory_order_acquire);
-            const uint64_t g_end = std::max(g_start + 1000ull, monotonic_media_ns());
+            const uint64_t g_end = std::max<uint64_t>(g_start + 1000ull, monotonic_media_ns());
             gpu_end_ns_.store(g_end, std::memory_order_release);
             done_n = device_->stat_gpu_completed.fetch_add(1u, std::memory_order_relaxed) + 1u;
             if (device_->service_port() != 0u) {
@@ -24084,7 +24084,7 @@ bool SnapCommandBuffer::finish_completion(uint64_t prev_gpu_end_ns) {
     } else if (ok) {
         const uint64_t g_start = gpu_start_ns_.load(std::memory_order_acquire);
         if (g_start != 0u) {
-            const uint64_t g_end = std::max(g_start + 1000ull, monotonic_media_ns());
+            const uint64_t g_end = std::max<uint64_t>(g_start + 1000ull, monotonic_media_ns());
             gpu_end_ns_.store(g_end, std::memory_order_release);
         }
     }

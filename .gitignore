@@ -34,3 +34,10 @@ __pycache__/
 *.log
 .vscode/
 .idea/
+
+# External inputs that must never be committed (see docs/06-build-and-usage.md section 5)
+/inputs/
+/third_party/unixnu/*
+!/third_party/unixnu/README.md
+*.trustcache
+*.ipsw

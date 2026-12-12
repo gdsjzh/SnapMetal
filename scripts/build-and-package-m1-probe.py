@@ -1,6 +1,10 @@
 #!/usr/bin/env python3
-"""Build, sign, and package the pure-SnapMetal M1 hardware probe bundle into an isolated
-houji iOS 27 runtime-assets directory (ZERO Vulkan / Turnip / metal2vulkan / AdrenoMetal).
+"""Build, sign, and package the pure-SnapMetal M1 hardware probe bundle
+(ZERO Vulkan / Turnip / metal2vulkan / AdrenoMetal).
+
+--bundle-only needs only Xcode 27+. The default mode also writes owner-trust.bundle and needs the
+same two external inputs as build-and-package-snapmetal.py (inputs/apple-trust.bundle and
+third_party/unixnu/trust-append-module.py); see docs/06-build-and-usage.md.
 """
 import argparse
 import hashlib
@@ -11,16 +15,16 @@ import re
 import shutil
 import struct
 import subprocess
+import sys
 import zlib
 
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from snapmetal_toolchain import resolve_developer_dir  # noqa: E402
 
 SNAPMETAL_ROOT = Path(__file__).resolve().parents[1]
-WORKSPACE_ROOT = Path(os.environ.get('SNAPMETAL_WORKSPACE_ROOT', str(SNAPMETAL_ROOT.parent / 'snapmetal-workspace')))
-DEFAULT_OUT = WORKSPACE_ROOT / 'ios27-baseline/runtime/command-inputs/23-snapmetal-m1-probe'
-OPT008_APPLE_TRUST = (
-    WORKSPACE_ROOT / 'ios27-baseline/runtime/command-inputs/22-gpu-runtime-r2507-opt-008/apple-trust.bundle'
-)
-TRUST_APPENDER = WORKSPACE_ROOT / 'ios27-baseline/xnu-tree/scripts/trust-append-module.py'
+DEFAULT_OUT = SNAPMETAL_ROOT / 'out/snapmetal-m1-probe'
+DEFAULT_APPLE_TRUST = SNAPMETAL_ROOT / 'inputs/apple-trust.bundle'
+DEFAULT_TRUST_APPENDER = SNAPMETAL_ROOT / 'third_party/unixnu/trust-append-module.py'
 
 INFO_PLIST = """<?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
@@ -82,10 +86,22 @@ def pack_ngpuadd2(entries: list[tuple[str, int, bytes]], out_path: Path) -> None
 
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('--output', type=Path, default=DEFAULT_OUT)
-    parser.add_argument('--developer-dir', default=os.environ.get(
-        'DEVELOPER_DIR', '/Applications/Xcode-beta.app/Contents/Developer'))
+    parser.add_argument('--output', type=Path, default=DEFAULT_OUT,
+                        help='Output directory (default: ./out/snapmetal-m1-probe). It is deleted and recreated.')
+    parser.add_argument('--developer-dir', default=None,
+                        help='Xcode developer dir (default: $DEVELOPER_DIR, xcode-select, /Applications/Xcode*.app)')
+    parser.add_argument('--bundle-only', action='store_true',
+                        help='Skip owner-trust.bundle / runtime-assets.json (no external inputs needed)')
+    parser.add_argument('--apple-trust', type=Path, default=DEFAULT_APPLE_TRUST)
+    parser.add_argument('--trust-appender', type=Path, default=DEFAULT_TRUST_APPENDER)
     args = parser.parse_args()
+
+    if not args.bundle_only:
+        for label, path, fix in (
+                ('apple-trust.bundle', args.apple_trust, 'python3 scripts/make-apple-trust-bundle.py --ipsw <IPSW>'),
+                ('trust-append-module.py', args.trust_appender, 'python3 scripts/fetch-unixnu-tools.py')):
+            if not path.is_file():
+                raise SystemExit(f'{label} not found: {path}\n  -> {fix}  (or use --bundle-only)')
 
     out_dir = args.output.resolve()
     if out_dir.exists():
@@ -93,7 +109,7 @@ def main() -> None:
     out_dir.mkdir(parents=True, exist_ok=True)
 
     env = dict(os.environ)
-    env['DEVELOPER_DIR'] = args.developer_dir
+    env['DEVELOPER_DIR'] = resolve_developer_dir(args.developer_dir)
     sdk = subprocess.check_output(
         ['xcrun', '--sdk', 'iphoneos', '--show-sdk-path'], text=True, env=env
     ).strip()
@@ -210,11 +226,17 @@ def main() -> None:
     addon_bin = out_dir / 'gpuaddon.bin'
     pack_ngpuadd2(entries, addon_bin)
 
+    if args.bundle_only:
+        shutil.rmtree(obj_dir)
+        print(json.dumps({'passed': True, 'mode': 'bundle-only', 'output': str(out_dir),
+                          'addon_bytes': addon_bin.stat().st_size, 'cdhashes': cdhashes}, indent=2))
+        return
+
     # Append our 2 exact CDHashes onto the original Apple trust modules -> owner-trust.bundle.
     trust_bundle = out_dir / 'owner-trust.bundle'
     subprocess.run([
-        'python3', str(TRUST_APPENDER),
-        str(OPT008_APPLE_TRUST), str(trust_bundle), *cdhashes,
+        sys.executable, str(args.trust_appender),
+        str(args.apple_trust), str(trust_bundle), *cdhashes,
     ], check=True)
 
     # Write build.py-compatible runtime-assets.json inside out_dir.

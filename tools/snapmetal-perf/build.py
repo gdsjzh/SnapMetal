@@ -3,13 +3,16 @@
 import os
 import plistlib
 import subprocess
+import sys
 import tempfile
 import zipfile
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
+sys.path.insert(0, str(HERE.parents[1] / "scripts"))
+from snapmetal_toolchain import resolve_developer_dir  # noqa: E402
 OUT_IPA = HERE / "SnapMetalPerf.ipa"
-DEV_DIR = os.environ.get("DEVELOPER_DIR", "/Applications/Xcode-beta.app/Contents/Developer")
+DEV_DIR = resolve_developer_dir()
 ENV = dict(os.environ, DEVELOPER_DIR=DEV_DIR)
 
 INFO_PLIST = {

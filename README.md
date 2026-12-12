@@ -1,7 +1,7 @@
-# SnapMetal (`v0.2-alpha` — Branch: `adreno750`)
+# SnapMetal (`v0.2.1-alpha` — Branch: `adreno750`)
 
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
-[![Release](https://img.shields.io/badge/version-v0.2--alpha-orange.svg)](#)
+[![Release](https://img.shields.io/badge/version-v0.2.1--alpha-orange.svg)](#)
 [![Primary Branch](https://img.shields.io/badge/branch-adreno750-green.svg)](#branch-strategy--porting-to-other-gpus)
 [![Metal Family](https://img.shields.io/badge/Metal-Apple8%20(Complete)-purple.svg)](#complete-apple-8-mtlgpufamilyapple8-capabilities)
 
@@ -10,7 +10,7 @@
 The primary reference branch (**`adreno750`**) targets **Qualcomm Adreno 750 (`FD750`, `a7xx_gen3`, chip ID `0x43051401`)** (e.g., Xiaomi 14 / SM8650 running native iOS 27 `24A446` `arm64e`), delivering **complete Apple 8 (`MTLGPUFamilyApple8`) GPU capabilities**, native `AIR → SnapIR → A750 IR3` single-pass compilation, hardware GMEM + VSC binning, and 120 Hz desktop/UI rendering.
 
 > **SnapMetal** 是一个从零构建、单层直连、零中间转译层的原生 **Metal** GPU 驱动与着色器编译器（**零 Vulkan / 零 Turnip / 零 SPIR-V / 零 NIR / 零 metal2vulkan / 零 AdrenoMetal**）。
-> 当前主分支 **`adreno750`**（当前版本 **`v0.2-alpha`**，首发 `v0.1-alpha`）完整适配高通 **Adreno 750 (`FD750`, SM8650)**，提供**完备的 Apple 8 (`MTLGPUFamilyApple8`) 能力**；同时开放其他 GPU/SoC 适配分支，欢迎社区与 AI Agent 协同移植。
+> 当前主分支 **`adreno750`**（当前版本 **`v0.2.1-alpha`**，首发 `v0.1-alpha`）完整适配高通 **Adreno 750 (`FD750`, SM8650)**，提供**完备的 Apple 8 (`MTLGPUFamilyApple8`) 能力**；同时开放其他 GPU/SoC 适配分支，欢迎社区与 AI Agent 协同移植。
 
 ---
 
@@ -67,7 +67,7 @@ SnapMetal on the **`adreno750`** branch implements **complete Apple 8 (`MTLGPUFa
 
 ## Branch Strategy & Porting to Other GPUs
 
-- **`adreno750` (Current Primary Branch, tagged `v0.2-alpha`)**: Complete reference implementation for Qualcomm Adreno 750 (`FD750`, `a7xx_gen3`, SM8650).
+- **`adreno750` (Current Primary Branch, tagged `v0.2.1-alpha`)**: Complete reference implementation for Qualcomm Adreno 750 (`FD750`, `a7xx_gen3`, SM8650).
 - **Open Porting Branches (Community & AI-Agent Contributions Welcome!)**:
   We are actively preparing to open dedicated branches for other GPUs and SoCs:
   - `adreno740` / `adreno730` / `adreno725` (Qualcomm A7xx Gen1/Gen2)
@@ -81,9 +81,21 @@ SnapMetal cleanly separates its **GPU-agnostic Metal/AIR frontend** (`MetallibRe
 ## Quick Start: Build & Test on Host (macOS / Linux)
 
 ### 1. Prerequisites
-- **CMake** >= 3.20, **C++20 compiler** (Apple Clang / Clang)
-- **LLVM** (with `llvm-config`, for the optional `snapmetal-airc` CLI & LLVM-based compiler tests; set `-DSNAPMETAL_BUILD_COMPILER=OFF` to build `snapmetal_core` + 6 core tests with **zero LLVM dependency**)
-- For cross-compiling iOS `arm64e` `NativeAdrenoMetal.bundle`, `SnapMetalPerf`, and `SnapMetalDiag`: macOS with **Xcode / iPhoneOS SDK** (`DEVELOPER_DIR`)
+
+| Build | Host | Tools |
+| --- | --- | --- |
+| Host library + 8 test suites | macOS or Linux | **CMake** >= 3.20, **C++20 Clang** (Apple Clang 15+ / Clang 15+), **LLVM 23+** with `llvm-config` (verified: Homebrew LLVM 23.1.5; LLVM 18 lacks `llvm::UncondBrInst`/`CondBrInst` and fails; only for `snapmetal-airc` and 2 of the 8 suites — `-DSNAPMETAL_BUILD_COMPILER=OFF` builds the rest with **zero LLVM dependency**) |
+| iOS `arm64e` bundle, probe, `SnapMetalDiag`, `SnapMetalPerf` | **macOS only** (Xcode) | **Xcode 27 or newer with the iPhoneOS 27.0 SDK** (verified: Xcode 27.0 `27A5228h` on macOS 27.2, Apple Silicon). The bundle implements the iOS 27 `MTLDevice` protocol surface and compiles with `-Werror`, so older SDKs fail. Command Line Tools alone have no iPhoneOS SDK. The two test apps compile `shaders.metal` with the host Metal framework. |
+| Full runtime-assets package (`owner-trust.bundle`) | macOS | the above plus two inputs that are **not** in this repository: Apple's trust caches from the iOS IPSW and two UniXNU helper scripts — see [External inputs](#external-inputs-not-in-this-repository) |
+
+Check everything in one go (nothing is downloaded or changed):
+```bash
+python3 scripts/preflight.py          # host build
+python3 scripts/preflight.py --ios    # + iOS cross builds
+python3 scripts/preflight.py --full   # + full runtime-assets package
+```
+
+The scripts find Xcode via `--developer-dir`, `$DEVELOPER_DIR`, `xcode-select -p`, then `/Applications/Xcode-beta.app` and `/Applications/Xcode.app`, and stop with a clear message if no iPhoneOS SDK >= 27.0 is found.
 
 ### 2. Configure, Build & Run All 8 Host Test Suites
 ```bash
@@ -110,22 +122,32 @@ Expected result: **8/8 tests passed (100%)** (`snapmetal_m0_tests`, `snapmetal_m
 
 ## Building & Using `NativeAdrenoMetal.bundle` (iOS `arm64e`)
 
-### Option A — Standalone Bundle Build (No Kernel Workspace Needed)
-Compiles `libsnapmetal.dylib` + `NativeAdrenoMetal.bundle`, verifies zero forbidden dependencies (`otool -L`), ad-hoc signs with 4096-byte pages, and packs `gpuaddon.bin` (`NGPUADD2`):
+### Option A — Standalone Bundle Build (No External Inputs)
+Compiles `libsnapmetal.dylib`, `libhouji_display.dylib` + `NativeAdrenoMetal.bundle`, verifies zero forbidden dependencies (`otool -L`), ad-hoc signs with 4096-byte pages, and packs `gpuaddon.bin` (`NGPUADD2`):
 ```bash
-export DEVELOPER_DIR=/Applications/Xcode-beta.app/Contents/Developer  # or your Xcode path
 python3 scripts/build-and-package-snapmetal.py --bundle-only --output ./out/snapmetal-bundle
+# optional: --developer-dir /Applications/Xcode.app/Contents/Developer
 ```
+The printed CDHashes are `1e973fa8…c85a`, `4ac2fecb…bf1a`, `6e5df505…78f7` — byte-identical to the bundle on the reference device.
 
-### Option B — Full Runtime-Assets Package (With UniXNU / Native iOS Kernel Workspace)
-Packages `gpuaddon.bin`, appends the signed CDHashes to `owner-trust.bundle`, and generates `runtime-assets.json`:
+### Option B — Full Runtime-Assets Package (`owner-trust.bundle` + `runtime-assets.json`)
+Appends the three CDHashes to Apple's IPSW trust caches (`owner-trust.bundle`) and writes `runtime-assets.json`. This needs the external inputs below; no kernel workspace is required any more:
 ```bash
-export SNAPMETAL_WORKSPACE_ROOT=/path/to/your-ios-workspace
-python3 scripts/build-and-package-snapmetal.py \
-  --workspace "$SNAPMETAL_WORKSPACE_ROOT" \
-  --no-vpu33
+python3 scripts/fetch-unixnu-tools.py                                   # UniXNU helpers, pinned + sha256
+python3 scripts/make-apple-trust-bundle.py --ipsw /path/to/iPhone17,1_27.0.1_24A446_Restore.ipsw
+python3 scripts/build-and-package-snapmetal.py                          # -> ./out/snapmetal-full
 ```
-*(Pass `--vpu33-firmware /path/to/vpu33_4v.mbn` if your kernel also loads video firmware from `gpuaddon.bin`.)*
+*(Add `--vpu33-firmware /path/to/vpu33_4v.mbn` if your kernel also loads the video firmware from `gpuaddon.bin`. With the reference inputs this reproduces the Xiaomi 14 v46 Stage 1 `gpuaddon.bin` / `owner-trust.bundle` byte for byte. `--workspace DIR` still accepts the old `ios27-baseline/` layout.)*
+
+### External inputs (not in this repository)
+
+| Input | Why it is not here | How to get it | Used by |
+| --- | --- | --- | --- |
+| `inputs/apple-trust.bundle` | Apple data (the IPSW trust caches) | `scripts/make-apple-trust-bundle.py --ipsw <IPSW>`; for iPhone17,1 24A446 the three trust caches and the result (`8f0735dd…37f3`) are pinned by SHA-256 | Option B only |
+| `third_party/unixnu/{trust-append-module,bundle-ipsw-trust}.py` | third-party (UniXNU, BSD-2-Clause-Patent) | `scripts/fetch-unixnu-tools.py` (commit `9bfc45a7`, SHA-256 pinned; see [`third_party/unixnu/README.md`](third_party/unixnu/README.md)) | Option B only |
+| `vpu33_4v.mbn` | Qualcomm firmware from the device | copy it from your own phone's firmware partition | optional |
+
+Everything else — sources, tables, the `NativeAdrenoMetal.clients` allowlist ([`config/`](config/NativeAdrenoMetal.clients)), shader test sources — is in the tree; the test apps generate their `default.metallib` from `shaders.metal` at build time.
 
 See **[`docs/06-build-and-usage.md`](docs/06-build-and-usage.md)** and **[`AGENTS.md`](AGENTS.md)** for full runtime integration, kernel ABI requirements, environment variables, and troubleshooting.
 
@@ -158,13 +180,15 @@ See **[`docs/06-build-and-usage.md`](docs/06-build-and-usage.md)** and **[`AGENT
 │   ├── 05-roadmap-and-bringup.md     # Milestone status (v0.1/v0.2-alpha) & future GPU roadmap
 │   ├── 06-build-and-usage.md         # Full build, packaging, deployment & runtime guide
 │   └── 07-porting-other-gpus.md      # Architecture split & guide for new GPU branches
+├── config/NativeAdrenoMetal.clients  # Default process allowlist packed into gpuaddon.bin
 ├── include/snapmetal/                # Public/internal C++20 headers
 ├── src/
 │   ├── compiler/                     # MetallibReader, BitcodeAirReader, SnapIR, IR3 Codegen
 │   ├── ios/snapmetal_metal_bundle.mm # Native ObjC++ MTLDevice/SPI plugin bundle
 │   └── *.cpp                         # PM4 encoder, A750 3D/context, Apple8 engines, GMEM, runtime, KMD
 ├── tests/                            # 8 self-contained host test suites (ctest)
-├── scripts/                          # Bundle packaging, iOS CMake helper, probe & perf log parser
+├── scripts/                          # Bundle packaging, preflight, IPSW trust bundle, iOS CMake helper, probe & perf log parser
+├── third_party/unixnu/               # Pins for the two fetched UniXNU helpers (files themselves are not committed)
 └── tools/
     ├── snapmetal_airc.cpp            # Offline AIR/metallib -> SnapIR -> IR3 CLI compiler
     ├── snapmetal_probe.cpp           # KMD ABI v2 mock/hardware self-test probe
@@ -176,6 +200,6 @@ See **[`docs/06-build-and-usage.md`](docs/06-build-and-usage.md)** and **[`AGENT
 
 ## Disclaimer / 免责声明
 
-SnapMetal (`v0.2-alpha`) is **experimental research software** provided **"AS IS"** under the [MIT License](LICENSE) with **no warranty of any kind**. Running bare-metal GPU drivers and custom system bundles on physical devices carries risks of crashes, overheating, data loss, or hardware damage. This project is **not affiliated with Apple Inc., Qualcomm Incorporated, or Xiaomi Corp.**, and contains **zero proprietary Apple/Qualcomm binaries, SDKs, or firmware**.
+SnapMetal (`v0.2.1-alpha`) is **experimental research software** provided **"AS IS"** under the [MIT License](LICENSE) with **no warranty of any kind**. Running bare-metal GPU drivers and custom system bundles on physical devices carries risks of crashes, overheating, data loss, or hardware damage. This project is **not affiliated with Apple Inc., Qualcomm Incorporated, or Xiaomi Corp.**, and contains **zero proprietary Apple/Qualcomm binaries, SDKs, or firmware**.
 
 Please read the complete **[`DISCLAIMER.md`](DISCLAIMER.md)** before building or running this software.
