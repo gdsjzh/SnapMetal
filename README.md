@@ -187,7 +187,7 @@ See **[`docs/06-build-and-usage.md`](docs/06-build-and-usage.md)** and **[`AGENT
 │   ├── compiler/                     # MetallibReader, BitcodeAirReader, SnapIR, IR3 Codegen
 │   ├── ios/snapmetal_metal_bundle.mm # Native ObjC++ MTLDevice/SPI plugin bundle
 │   └── *.cpp                         # PM4 encoder, A750 3D/context, Apple8 engines, GMEM, runtime, KMD
-├── tests/                            # 8 self-contained host test suites (ctest)
+├── tests/                            # 9 self-contained host test suites (ctest, 8 on Linux)
 ├── scripts/                          # Bundle packaging, preflight, IPSW trust bundle, iOS CMake helper, probe & perf log parser
 ├── third_party/unixnu/               # Pins for the two fetched UniXNU helpers (files themselves are not committed)
 └── tools/
@@ -199,8 +199,20 @@ See **[`docs/06-build-and-usage.md`](docs/06-build-and-usage.md)** and **[`AGENT
 
 ---
 
+## Support & Sponsorship / 赞助与支持
+
+This project is completely free and open-source, with **zero paywalls, perks, or strings attached**. Giving nothing at all is 100% fine—a GitHub Star, an issue report, or simply having fun tinkering with it already means a lot. If you genuinely have spare change burning a hole in your pocket and feel like buying the author a drink or chipping in a few bucks toward electricity and compute bills, feel free to drop whatever you like—strictly optional, never expected:
+
+> 本项目完全开源、免费，**没有任何付费功能、门槛或隐藏条件**——一分不给也完全没关系，点个 Star、提个 Issue，或者单纯觉得有意思、折腾得开心，就已经足够了。如果你确实手头宽裕得实在没处花，又刚好想请作者喝杯奶茶、补贴一点电费和算力账单，随缘丢几块钱就行，完全量力而行，切勿勉强。
+
+<p align="center">
+  <img src="docs/assets/sponsor.jpg" alt="Alipay / WeChat Sponsor QR" width="480" />
+</p>
+
+---
+
 ## Disclaimer / 免责声明
 
-SnapMetal (`v0.2.1-alpha`) is **experimental research software** provided **"AS IS"** under the [MIT License](LICENSE) with **no warranty of any kind**. Running bare-metal GPU drivers and custom system bundles on physical devices carries risks of crashes, overheating, data loss, or hardware damage. This project is **not affiliated with Apple Inc., Qualcomm Incorporated, or Xiaomi Corp.**, and contains **zero proprietary Apple/Qualcomm binaries, SDKs, or firmware**.
+SnapMetal (`v0.3.0-alpha`) is **experimental research software** provided **"AS IS"** under the [MIT License](LICENSE) with **no warranty of any kind**. Running bare-metal GPU drivers and custom system bundles on physical devices carries risks of crashes, overheating, data loss, or hardware damage. This project is **not affiliated with Apple Inc., Qualcomm Incorporated, or Xiaomi Corp.**, and contains **zero proprietary Apple/Qualcomm binaries, SDKs, or firmware**.
 
 Please read the complete **[`DISCLAIMER.md`](DISCLAIMER.md)** before building or running this software.
