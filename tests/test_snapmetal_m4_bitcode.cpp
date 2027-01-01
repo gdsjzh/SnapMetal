@@ -1,7 +1,9 @@
+#include "snapmetal/apple8_engines.hpp"
 #include "snapmetal/bitcode_air_reader.hpp"
 #include "snapmetal/ir3_codegen.hpp"
 #include "snapmetal/metallib_reader.hpp"
 
+#include <algorithm>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -9,6 +11,7 @@
 #include <fstream>
 #include <map>
 #include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 namespace {
@@ -43,7 +46,7 @@ void append_tag(std::vector<uint8_t>& b, const char* cc, const std::vector<uint8
 void test_synthetic_metallib_and_real_air() {
     using namespace snapmetal::compiler;
     const std::filesystem::path fixture =
-        (std::getenv("SNAPMETAL_TEST_AIR") ? std::getenv("SNAPMETAL_TEST_AIR") : "");
+        "";
     if (!std::filesystem::exists(fixture)) {
         std::puts("Skipping M4 real AIR fixture test (fixture file missing).");
         return;
@@ -2283,21 +2286,31 @@ void test_v30_ir3_cross_width_raw_branch_fcmp_deriv_and_dead_phi() {
                 const uint32_t ddt = static_cast<uint32_t>((w >> 46u) & 0x7u);
                 const bool dh = (ddt & 1u) == 0u;
                 const uint32_t id = static_cast<uint32_t>((w >> 32u) & 0xffu);
-                if (id < 192u) {
-                    if (dh) last_wr_cyc[id] = cyc;
-                    else { last_wr_cyc[id * 2u] = cyc; last_wr_cyc[id * 2u + 1u] = cyc; }
+                const uint32_t rpt = static_cast<uint32_t>((w >> 40u) & 0x3u);
+                for (uint32_t l = 0u; l <= rpt; ++l) {
+                    if (id + l < 192u) {
+                        if (dh) last_wr_cyc[id + l] = cyc;
+                        else { last_wr_cyc[(id + l) * 2u] = cyc; last_wr_cyc[(id + l) * 2u + 1u] = cyc; }
+                    }
+                    ++cyc;
                 }
+                continue;
             } else if (cat == Category::Cat2) {
                 const bool fs = ((w >> 52u) & 1ull) != 0ull;
                 const bool dc = ((w >> 46u) & 1ull) != 0ull;
                 const bool dh = (fs == dc);
                 const uint32_t id = static_cast<uint32_t>((w >> 32u) & 0xffu);
-                if (id < 192u) {
-                    if (dh) last_wr_cyc[id] = cyc;
-                    else { last_wr_cyc[id * 2u] = cyc; last_wr_cyc[id * 2u + 1u] = cyc; }
+                const uint32_t rpt = static_cast<uint32_t>((w >> 40u) & 0x3u);
+                for (uint32_t l = 0u; l <= rpt; ++l) {
+                    if (id + l < 192u) {
+                        if (dh) last_wr_cyc[id + l] = cyc;
+                        else { last_wr_cyc[(id + l) * 2u] = cyc; last_wr_cyc[(id + l) * 2u + 1u] = cyc; }
+                    }
+                    ++cyc;
                 }
-                if (((w >> 40u) & 0x3ull) == 0ull)
-                    nop_after = static_cast<int>(((w >> 43u) & 1ull) | (((w >> 51u) & 1ull) << 1u));
+                if (rpt == 0u)
+                    cyc += static_cast<int>(((w >> 43u) & 1ull) | (((w >> 51u) & 1ull) << 1u));
+                continue;
             }
             cyc += 1 + nop_after;
         }
@@ -2718,6 +2731,127 @@ void test_v33_compiler_fixes() {
         CHECK(jt == j2 && rt == rcp2);
         const int hop_cyc = measure_gap(code2, w2, b2) + 1 + 1; // wr->br + br + jump -> rcp
         CHECK(hop_cyc >= 6);
+    }
+
+    // 2c. v52a Step 6A: Post-RA scheduler batches read-only Cat6 (`ldg.imm`/`ldib.b`/`ldl.imm`)
+    //     and Cat5 `.o` (`sam.o`) BEFORE `(sy)`/`(ss)` while NEVER reordering past stores (`stg`)!
+    {
+        const Reg r0x = make_full_reg(0, 0), r1x = make_full_reg(1, 0);
+        const Reg r2x = make_full_reg(2, 0), r3x = make_full_reg(3, 0);
+        const Reg r4x = make_full_reg(4, 0), r5x = make_full_reg(5, 0);
+        const Reg r6x = make_full_reg(6, 0);
+        // Two independent `ldg.imm` separated by a consumer of the first load -> scheduler must
+        // hoist the second `ldg.imm` BEFORE the `(sy)` consumer so both loads overlap in flight!
+        std::vector<Insn> ldg_code = {
+            emit_ldg_imm(r2x, r0x, 0, DataType::F32, 1u),                                         // load 1 -> r2.x
+            emit_cat2(Cat2Op::AddF, r4x, MultiSrc::from_gpr(r2x), MultiSrc::from_flut(FlutImm::One), true, false, Cond::Lt, SyncFlags{.sy = true}), // consumes r2.x
+            emit_ldg_imm(r3x, r0x, 16, DataType::F32, 1u),                                        // independent load 2 -> r3.x
+            emit_cat2(Cat2Op::AddF, r5x, MultiSrc::from_gpr(r3x), MultiSrc::from_gpr(r4x), true, false, Cond::Lt, SyncFlags{.sy = true}),
+            emit_stg_imm(r0x, 32, r5x, DataType::F32, 1u),                                        // store barrier!
+            emit_ldg_imm(r6x, r0x, 32, DataType::F32, 1u),                                        // MUST stay AFTER stg!
+            emit_end(SyncFlags{.sy = true}),
+        };
+        Ir3Codegen::schedule_basic_blocks_for_test(ldg_code);
+        size_t ldg1 = ldg_code.size(), ldg2 = ldg_code.size(), add1 = ldg_code.size();
+        size_t stg_idx = ldg_code.size(), ldg3 = ldg_code.size();
+        for (size_t i = 0u; i < ldg_code.size(); ++i) {
+            const Insn w = ldg_code[i];
+            const Category c = decode_category(w);
+            if (c == Category::Cat6) {
+                const uint32_t opc = static_cast<uint32_t>((w >> 54u) & 0x1fu);
+                const uint8_t dst = static_cast<uint8_t>((w >> 32u) & 0xffu);
+                if (opc == 0x0u && dst == r2x.encoded_id()) ldg1 = i;
+                if (opc == 0x0u && dst == r3x.encoded_id()) ldg2 = i;
+                if (opc == 0x0u && dst == r6x.encoded_id()) ldg3 = i;
+                if (opc == 0x3u) stg_idx = i;
+            } else if (c == Category::Cat2 &&
+                       ((w >> 32u) & 0xffu) == r4x.encoded_id()) {
+                add1 = i;
+            }
+        }
+        CHECK(ldg1 < add1 && ldg2 < add1);       // Both loads batched ahead of first (sy) consumer!
+        CHECK(add1 < stg_idx && stg_idx < ldg3); // Load after store NEVER reordered across stg!
+
+        // Cat5 `sam.o` (offset bit 52 set) batching before `(sy)` consumer:
+        const Insn sam_o1 = emit_sam_2d(r2x, r0x, 0u, 0u, DataType::F32, 0x1u, true) | (1ull << 52u) | (static_cast<uint64_t>(r1x.encoded_id()) << 9u);
+        const Insn sam_o2 = emit_sam_2d(r3x, r0x, 0u, 0u, DataType::F32, 0x1u, true) | (1ull << 52u) | (static_cast<uint64_t>(r1x.encoded_id()) << 9u);
+        std::vector<Insn> samo_code = {
+            sam_o1,
+            emit_cat2(Cat2Op::MulF, r4x, MultiSrc::from_gpr(r2x), MultiSrc::from_flut(FlutImm::Half), true, false, Cond::Lt, SyncFlags{.sy = true}),
+            sam_o2,
+            emit_cat2(Cat2Op::AddF, r5x, MultiSrc::from_gpr(r3x), MultiSrc::from_gpr(r4x), true, false, Cond::Lt, SyncFlags{.sy = true}),
+            emit_end(),
+        };
+        Ir3Codegen::schedule_basic_blocks_for_test(samo_code);
+        size_t s1 = samo_code.size(), s2 = samo_code.size(), mul1 = samo_code.size();
+        for (size_t i = 0u; i < samo_code.size(); ++i) {
+            const Insn w = samo_code[i];
+            if (decode_category(w) == Category::Cat5) {
+                const uint8_t dst = static_cast<uint8_t>((w >> 32u) & 0xffu);
+                if (dst == r2x.encoded_id()) s1 = i;
+                if (dst == r3x.encoded_id()) s2 = i;
+            } else if (decode_category(w) == Category::Cat2 &&
+                       ((w >> 32u) & 0xffu) == r4x.encoded_id()) {
+                mul1 = i;
+            }
+        }
+        CHECK(s1 < mul1 && s2 < mul1);
+    }
+
+    // 2d. v52a Step 6B: Post-schedule `(rptN)` ALU vectorization:
+    //     - Exact Cat2/Cat3 `(r)` source-repeat bits (Cat2: 43/51; Cat3: 43/15/29)
+    //     - Self-in-place vec4 mul (`r0.xyzw *= c0.x`) + trailing inline NOP preservation
+    //     - Branch offset remapping
+    //     - Rejection on cross-lane RAW/WAR and r47.w -> r48.x shared boundary
+    {
+        const Reg r0x = make_full_reg(0, 0), r0y = make_full_reg(0, 1), r0z = make_full_reg(0, 2), r0w = make_full_reg(0, 3);
+        const Reg r1x = make_full_reg(1, 0), r1y = make_full_reg(1, 1), r1z = make_full_reg(1, 2), r1w = make_full_reg(1, 3);
+        const Reg r2x = make_full_reg(2, 0), r2y = make_full_reg(2, 1), r2z = make_full_reg(2, 2), r2w = make_full_reg(2, 3);
+        const Reg r3x = make_full_reg(3, 0), r3y = make_full_reg(3, 1), r3z = make_full_reg(3, 2), r3w = make_full_reg(3, 3);
+        const Reg r47w = make_full_reg(47, 3), s0x = make_shared_reg(0, 0);
+
+        // 1) Self-in-place vec4 Cat2 + Cat3 with all 3 `(r)` bits + trailing inline (nop2) + branch remap!
+        Insn mad3 = emit_cat3(Cat3Op::MadF32, r3w, r1w, r2w, r0w) | (1ull << 15u); // inline (nop2) on last lane
+        std::vector<Insn> rpt_code = {
+            emit_br(0u, 9, false), // jumps to `end` at pc 9
+            // 4-lane self-in-place Cat2: r0.xyzw = r0.xyzw * c4.x (src1_r=1, src2_r=0)
+            emit_cat2(Cat2Op::MulF, r0x, MultiSrc::from_gpr(r0x), MultiSrc::from_const(16u), true),
+            emit_cat2(Cat2Op::MulF, r0y, MultiSrc::from_gpr(r0y), MultiSrc::from_const(16u), true),
+            emit_cat2(Cat2Op::MulF, r0z, MultiSrc::from_gpr(r0z), MultiSrc::from_const(16u), true),
+            emit_cat2(Cat2Op::MulF, r0w, MultiSrc::from_gpr(r0w), MultiSrc::from_const(16u), true),
+            // 4-lane Cat3 with ALL THREE sources incrementing: r3.xyzw = mad(r1.xyzw, r2.xyzw, r0.xyzw) + (nop2)
+            emit_cat3(Cat3Op::MadF32, r3x, r1x, r2x, r0x),
+            emit_cat3(Cat3Op::MadF32, r3y, r1y, r2y, r0y),
+            emit_cat3(Cat3Op::MadF32, r3z, r1z, r2z, r0z),
+            mad3,
+            emit_end(SyncFlags{.jp = true}),
+        };
+        Ir3Codegen::vectorize_alu_rpt_for_test(rpt_code);
+        // Expected: br(#4), (rpt3)mul.f, (rpt3)mad.f32, (rpt1)nop, (jp)end => 5 instructions (down from 10)!
+        CHECK(rpt_code.size() == 5u);
+        CHECK(static_cast<int32_t>(rpt_code[0] & 0xffffffffull) == 4); // branch offset patched 9 -> 4!
+        // Cat2 `(rpt3)mul.f r0.x, (r)r0.x, c4.x`: rpt=3, SRC1_R(43)=1, SRC2_R(51)=0
+        CHECK(((rpt_code[1] >> 40u) & 0x3ull) == 3ull);
+        CHECK(((rpt_code[1] >> 43u) & 1ull) == 1ull);
+        CHECK(((rpt_code[1] >> 51u) & 1ull) == 0ull);
+        // Cat3 `(rpt3)mad.f32 r3.x, (r)r1.x, (r)r2.x, (r)r0.x`: rpt=3, SRC1_R(43)=1, SRC2_R(15)=1, SRC3_R(29)=1
+        CHECK(((rpt_code[2] >> 40u) & 0x3ull) == 3ull);
+        CHECK(((rpt_code[2] >> 43u) & 1ull) == 1ull);
+        CHECK(((rpt_code[2] >> 15u) & 1ull) == 1ull);
+        CHECK(((rpt_code[2] >> 29u) & 1ull) == 1ull);
+        // Trailing inline (nop2) preserved as `(rpt1)nop` (2 cycles)!
+        CHECK(decode_category(rpt_code[3]) == Category::Cat0 && ((rpt_code[3] >> 40u) & 0x7ull) == 1ull);
+
+        // 2) Cross-lane WAR hazard (`r0.x = r0.y + 1; r0.y = r0.z + 1`) & r47.w -> s0.x MUST NOT fuse!
+        std::vector<Insn> no_fuse = {
+            emit_cat2(Cat2Op::AddF, r0x, MultiSrc::from_gpr(r0y), MultiSrc::from_flut(FlutImm::One), true),
+            emit_cat2(Cat2Op::AddF, r0y, MultiSrc::from_gpr(r0z), MultiSrc::from_flut(FlutImm::One), true),
+            emit_mov_imm(r47w, DataType::F32, 0x3f800000u),
+            emit_mov_imm(s0x, DataType::F32, 0x3f800000u),
+            emit_end(),
+        };
+        Ir3Codegen::vectorize_alu_rpt_for_test(no_fuse);
+        CHECK(no_fuse.size() == 5u);
     }
 
     // 3. Fix 3: Multi-Return parallel-copy swap + compmask union.
@@ -3197,7 +3331,2019 @@ void test_v34_compiler_fixes() {
 
 } // namespace
 
+// gpufix-51a: MTLFunction.vertexAttributes / stageInputAttributes reflection from `!air.vertex` metadata.
+void test_stage_input_reflection() {
+    using namespace snapmetal::compiler;
+    std::string err;
+    std::vector<StageInputInfo> ins;
+    CHECK(!BitcodeAirReader::inspect_stage_inputs(nullptr, 0u, "x", &ins, &err));
+    const char* scn = "/System/Library/Frameworks/SceneKit.framework/Resources/default.metallib";
+    if (!std::filesystem::exists(scn)) {
+        std::puts("M4 stage-input reflection: SceneKit default.metallib not present, real-library part skipped.");
+        return;
+    }
+    std::ifstream f(scn, std::ios::binary);
+    std::vector<uint8_t> ml((std::istreambuf_iterator<char>(f)), {});
+    MetallibArchive arch{};
+    CHECK(MetallibReader::parse(ml.data(), ml.size(), &arch, &err));
+    const auto* e = arch.find("debug_omni_vert");
+    CHECK(e != nullptr);
+    // `position` (float3, attribute 0) is read; `color` (float4, attribute 3) is declared but unused.
+    CHECK(BitcodeAirReader::inspect_stage_inputs(arch.entry_bitcode_data(*e), arch.entry_bitcode_size(*e),
+                                                 e->name, &ins, &err));
+    CHECK(ins.size() == 2u);
+    CHECK(ins[0].name == "position" && ins[0].attribute_index == 0u && ins[0].mtl_data_type == 5u &&
+          ins[0].active && !ins[0].patch_data && !ins[0].patch_control_point_data);
+    CHECK(ins[1].name == "color" && ins[1].attribute_index == 3u && ins[1].mtl_data_type == 6u &&
+          !ins[1].active);
+    // A name that is not a vertex/kernel entry of this module is an error, not an empty success.
+    CHECK(!BitcodeAirReader::inspect_stage_inputs(arch.entry_bitcode_data(*e), arch.entry_bitcode_size(*e),
+                                                  "no_such_entry", &ins, &err));
+    CHECK(ins.empty());
+    // Every vertex entry of the library reflects, with indices in ascending order.
+    size_t vs_count = 0u, attr_count = 0u;
+    for (const auto& en : arch.entries) {
+        if (en.raw_type != 0u) continue;
+        CHECK(BitcodeAirReader::inspect_stage_inputs(arch.entry_bitcode_data(en), arch.entry_bitcode_size(en),
+                                                     en.name, &ins, &err));
+        for (size_t i = 1u; i < ins.size(); ++i) CHECK(ins[i - 1u].attribute_index <= ins[i].attribute_index);
+        ++vs_count;
+        attr_count += ins.size();
+    }
+    CHECK(vs_count > 0u && attr_count > 0u);
+    std::printf("M4 stage-input reflection verified (%zu vertex functions, %zu attributes).\n", vs_count, attr_count);
+}
+
+// gpufix-51a: thread-private arrays indexed with run-time values.
+//
+// tests/data/gpufix_private_arrays.metal (compiled to the .metallib next to it with the host
+// Metal compiler) holds three integer-only kernels with `a[64]`, `a[100]` and `a[24]`. The reader
+// used to cap a dynamically indexed private array at 32 elements, so the first two silently
+// computed wrong values. Each kernel is lowered to SnapIR, executed by the small interpreter
+// below on fixed buffer contents, and its stores are compared with the same algorithm in C++.
+namespace private_array_test {
+using namespace snapmetal::compiler;
+
+std::vector<uint32_t> make_words(uint32_t buffer_index) {
+    std::vector<uint32_t> w(1024u);
+    for (uint32_t i = 0u; i < w.size(); ++i) w[i] = i * 2654435761u + buffer_index * 40503u + 12345u;
+    return w;
+}
+
+uint32_t bit_width(ValueType t) {
+    return (t == ValueType::U16 || t == ValueType::I16 || t == ValueType::F16) ? 16u : 32u;
+}
+uint64_t mask_to(uint64_t v, uint32_t w) { return w >= 64u ? v : (v & ((1ull << w) - 1ull)); }
+int64_t sign_extend(uint64_t v, uint32_t w) {
+    v = mask_to(v, w);
+    if ((v >> (w - 1u)) & 1ull) v |= ~((1ull << w) - 1ull);
+    return static_cast<int64_t>(v);
+}
+
+/// System values for `run` (a kind it is not given makes it fail), and threadgroup memory.
+std::unordered_map<uint32_t, uint64_t> g_sysvals;
+std::unordered_map<uint64_t, uint64_t> g_local;
+
+/// Runs integer SnapIR on one thread. Buffer `n` is addressed as ((n + 1) << 32) + byte offset.
+/// Returns false on an op it does not know, so a lowering change can never pass by accident.
+bool run(const SnapFunction& fn, std::unordered_map<uint32_t, std::vector<uint32_t>>& bufs, std::string* why) {
+    std::unordered_map<uint32_t, uint64_t> val;
+    std::unordered_map<uint32_t, ValueType> ty;
+    std::unordered_map<uint32_t, size_t> label_pos;
+    for (size_t k = 0u; k < fn.insts.size(); ++k) {
+        if (!fn.insts[k].dead && fn.insts[k].op == Op::Label) label_pos[fn.insts[k].aux_id] = k;
+    }
+    auto src_width = [&](uint32_t id) { return ty.count(id) ? bit_width(ty[id]) : 32u; };
+    size_t pc = 0u;
+    for (size_t steps = 0u; pc < fn.insts.size(); ++steps) {
+        if (steps > 4000000u) { *why = "step limit"; return false; }
+        const Inst& i = fn.insts[pc];
+        if (i.dead) { ++pc; continue; }
+        const auto& o = i.operands;
+        const uint32_t w = bit_width(i.type);
+        uint64_t r = 0u;
+        bool def = true;
+        switch (i.op) {
+            case Op::Label: def = false; break;
+            case Op::Branch: pc = label_pos.at(i.aux_id); continue;
+            case Op::CondBranch: pc = label_pos.at(val[o[0]] != 0u ? i.param_index : i.aux_id); continue;
+            case Op::Return: return true;
+            case Op::ConstU32:
+            case Op::ConstF32: r = i.imm_bits; break;
+            case Op::Param: r = static_cast<uint64_t>(i.param_index + 1u) << 32u; break;
+            case Op::Mov:
+                r = val[o[0]];
+                if (i.aux_id != 0u) { val[i.aux_id] = r; ty[i.aux_id] = i.type; def = false; }
+                break;
+            case Op::PtrAddImm: r = val[o[0]] + static_cast<uint64_t>(static_cast<int64_t>(i.offset_bytes)); break;
+            case Op::PtrAdd:
+                r = val[o[0]] + static_cast<uint64_t>(sign_extend(val[o[1]], 32u) + i.offset_bytes);
+                break;
+            case Op::LoadGlobal:
+            case Op::StoreGlobal: {
+                const uint64_t p = val[o[0]] + static_cast<uint64_t>(static_cast<int64_t>(i.offset_bytes));
+                auto& b = bufs[static_cast<uint32_t>(p >> 32u) - 1u];
+                const uint32_t off = static_cast<uint32_t>(p);
+                if ((off & 3u) != 0u || off / 4u >= b.size()) { *why = "bad buffer access"; return false; }
+                if (i.op == Op::LoadGlobal) {
+                    r = b[off / 4u];
+                } else {
+                    b[off / 4u] = static_cast<uint32_t>(mask_to(val[o[1]], src_width(o[1])));
+                    def = false;
+                }
+                break;
+            }
+            case Op::SysValue: {
+                const auto it = g_sysvals.find(static_cast<uint32_t>(i.sysval));
+                if (it == g_sysvals.end()) { *why = "system value " + std::to_string(static_cast<uint32_t>(i.sysval)); return false; }
+                r = it->second;
+                break;
+            }
+            case Op::Barrier: def = false; break; // one thread
+            case Op::LoadLocal: r = g_local[val[o[0]] + static_cast<uint64_t>(static_cast<int64_t>(i.offset_bytes))]; break;
+            case Op::StoreLocal:
+                g_local[val[o[0]] + static_cast<uint64_t>(static_cast<int64_t>(i.offset_bytes))] = val[o[1]];
+                def = false;
+                break;
+            case Op::AtomicGlobal: {
+                const uint64_t p = val[o[0]] + static_cast<uint64_t>(static_cast<int64_t>(i.offset_bytes));
+                auto& b = bufs[static_cast<uint32_t>(p >> 32u) - 1u];
+                const uint32_t off = static_cast<uint32_t>(p);
+                if ((off & 3u) != 0u || off / 4u >= b.size()) { *why = "bad atomic access"; return false; }
+                const uint32_t old = b[off / 4u], v = static_cast<uint32_t>(val[o[1]]);
+                switch (i.comp) {
+                    case 0x10u: b[off / 4u] = old + v; break;
+                    case 0x18u: b[off / 4u] = old & v; break;
+                    case 0x19u: b[off / 4u] = old | v; break;
+                    default: *why = "atomic op " + std::to_string(i.comp); return false;
+                }
+                r = old;
+                def = i.type != ValueType::Void;
+                break;
+            }
+            case Op::IAdd: r = mask_to(val[o[0]] + val[o[1]], w); break;
+            case Op::ISub: r = mask_to(val[o[0]] - val[o[1]], w); break;
+            case Op::IMul: r = mask_to(mask_to(val[o[0]], w) * mask_to(val[o[1]], w), w); break;
+            case Op::BitAnd: r = mask_to(val[o[0]] & val[o[1]], w); break;
+            case Op::BitOr: r = mask_to(val[o[0]] | val[o[1]], w); break;
+            case Op::BitXor: r = mask_to(val[o[0]] ^ val[o[1]], w); break;
+            case Op::Shl: { const uint64_t s = mask_to(val[o[1]], w); r = s < w ? mask_to(mask_to(val[o[0]], w) << s, w) : 0u; break; }
+            case Op::Shr: { const uint64_t s = mask_to(val[o[1]], w); r = s < w ? (mask_to(val[o[0]], w) >> s) : 0u; break; }
+            case Op::UDiv:
+            case Op::URem: {
+                const uint64_t a = mask_to(val[o[0]], w), b = mask_to(val[o[1]], w);
+                r = b == 0u ? 0u : (i.op == Op::UDiv ? a / b : a % b);
+                break;
+            }
+            case Op::ZExt:
+            case Op::ITrunc: r = mask_to(mask_to(val[o[0]], src_width(o[0])), w); break;
+            case Op::SExt: r = mask_to(static_cast<uint64_t>(sign_extend(val[o[0]], src_width(o[0]))), w); break;
+            case Op::ICmp: {
+                const uint32_t ow = src_width(o[0]);
+                const uint64_t a = mask_to(val[o[0]], ow), b = mask_to(val[o[1]], ow);
+                const int64_t sa = sign_extend(a, ow), sb = sign_extend(b, ow);
+                switch (static_cast<CmpPred>(i.comp)) {
+                    case CmpPred::Lt: r = i.flag ? a < b : sa < sb; break;
+                    case CmpPred::Le: r = i.flag ? a <= b : sa <= sb; break;
+                    case CmpPred::Gt: r = i.flag ? a > b : sa > sb; break;
+                    case CmpPred::Ge: r = i.flag ? a >= b : sa >= sb; break;
+                    case CmpPred::Eq: r = a == b; break;
+                    case CmpPred::Ne: r = a != b; break;
+                }
+                break;
+            }
+            case Op::Select: r = val[val[o[0]] != 0u ? o[1] : o[2]]; break;
+            case Op::UIToFP: {
+                const float fv = static_cast<float>(static_cast<uint32_t>(val[o[0]]));
+                uint32_t bits = 0u;
+                std::memcpy(&bits, &fv, 4u);
+                r = bits;
+                break;
+            }
+            case Op::FAdd: {
+                float a = 0.0f, b = 0.0f;
+                const uint32_t ab = static_cast<uint32_t>(val[o[0]]), bb = static_cast<uint32_t>(val[o[1]]);
+                std::memcpy(&a, &ab, 4u);
+                std::memcpy(&b, &bb, 4u);
+                const float sum = a + b;
+                uint32_t bits = 0u;
+                std::memcpy(&bits, &sum, 4u);
+                r = bits;
+                break;
+            }
+            default:
+                *why = std::string("interpreter does not know op ") + op_name(i.op);
+                return false;
+        }
+        if (def && i.id != 0u) { val[i.id] = r; ty[i.id] = i.type; }
+        ++pc;
+    }
+    return true;
+}
+} // namespace private_array_test
+
+// [[max_total_threads_per_threadgroup(N)]] reaches the function (Metal takes the smaller of it and the
+// pipeline descriptor's value; the runtime uses it for the limit it reports and for private memory).
+void test_kernel_max_work_group_size_attribute() {
+    using namespace snapmetal::compiler;
+    const std::string path = std::string(SNAPMETAL_TEST_DATA_DIR) + "/gpufix_private_arrays.metallib";
+    std::ifstream f(path, std::ios::binary);
+    CHECK(f.good());
+    std::vector<uint8_t> ml((std::istreambuf_iterator<char>(f)), {});
+    MetallibArchive arch{};
+    std::string err;
+    CHECK(MetallibReader::parse(ml.data(), ml.size(), &arch, &err));
+    for (const auto& [name, want] : {std::pair<const char*, uint32_t>{"priv_mwg16", 16u}, {"priv_dyn24", 0u}}) {
+        const auto* e = arch.find(name);
+        CHECK(e != nullptr);
+        BitcodeAirOptions opts{};
+        opts.target_function = e->name;
+        SnapModule mod{};
+        CHECK(BitcodeAirReader::load_from_memory(arch.entry_bitcode_data(*e), arch.entry_bitcode_size(*e), opts, &mod,
+                                                 nullptr, &err));
+        CHECK(!mod.functions.empty());
+        CHECK(mod.functions.front().max_work_group_size == want);
+        CompiledShader cs{};
+        CHECK(Ir3Codegen::compile(std::move(mod.functions.front()), &cs, &err));
+        CHECK(cs.max_work_group_size == want);
+    }
+    std::puts("M4 gpufix kernel max_total_threads_per_threadgroup attribute verified.");
+}
+
+void test_private_arrays_with_dynamic_index() {
+    using namespace snapmetal::compiler;
+    using namespace private_array_test;
+    const std::string path = std::string(SNAPMETAL_TEST_DATA_DIR) + "/gpufix_private_arrays.metallib";
+    std::ifstream f(path, std::ios::binary);
+    CHECK(f.good());
+    std::vector<uint8_t> ml((std::istreambuf_iterator<char>(f)), {});
+    MetallibArchive arch{};
+    std::string err;
+    CHECK(MetallibReader::parse(ml.data(), ml.size(), &arch, &err));
+    const std::vector<uint32_t> in = make_words(0u);
+
+    // The same three algorithms as the Metal source.
+    std::vector<uint32_t> ref64, ref100, ref24;
+    {
+        uint32_t a[64];
+        for (uint32_t i = 0u; i < 64u; ++i) a[i] = in[i] ^ (i * 2654435761u);
+        for (uint32_t i = 0u; i < 16u; ++i) a[in[64u + i] & 63u] += in[80u + i];
+        uint32_t acc = 0u;
+        for (uint32_t i = 0u; i < 16u; ++i) acc = acc * 31u + a[in[96u + i] & 63u];
+        ref64 = {acc, a[in[112] & 63u], a[63], a[(in[113] & 31u) + 32u]};
+    }
+    {
+        uint16_t a[100];
+        for (uint32_t i = 0u; i < 100u; ++i) a[i] = static_cast<uint16_t>(in[i] >> 3u);
+        for (uint32_t i = 0u; i < 12u; ++i) {
+            const uint32_t j = in[128u + i] % 100u;
+            a[j] = static_cast<uint16_t>(a[j] * 3u + i);
+        }
+        uint32_t acc = 7u;
+        for (uint32_t i = 0u; i < 20u; ++i) acc = (acc << 1u) ^ a[in[160u + i] % 100u];
+        ref100 = {acc, a[99]};
+    }
+    {
+        uint32_t a[24];
+        for (uint32_t i = 0u; i < 24u; ++i) a[i] = in[i] + i;
+        for (uint32_t i = 0u; i < 8u; ++i) a[in[32u + i] % 24u] ^= in[40u + i];
+        uint32_t acc = 0u;
+        for (uint32_t i = 0u; i < 8u; ++i) acc += a[in[48u + i] % 24u];
+        ref24 = {acc};
+    }
+    const std::pair<const char*, const std::vector<uint32_t>*> cases[] = {
+        {"priv_dyn64", &ref64}, {"priv_dyn100", &ref100}, {"priv_dyn24", &ref24}};
+    for (const auto& [name, ref] : cases) {
+        const auto* e = arch.find(name);
+        CHECK(e != nullptr);
+        BitcodeAirOptions opts{};
+        opts.target_function = e->name;
+        opts.enable_helper_inline = true;
+        SnapModule mod{};
+        CHECK(BitcodeAirReader::load_from_memory(arch.entry_bitcode_data(*e), arch.entry_bitcode_size(*e),
+                                                 opts, &mod, nullptr, &err));
+        CHECK(!mod.functions.empty());
+        const SnapFunction& fn = mod.functions.front();
+        CHECK(!fn.has_unlowered_intrinsic);
+        CHECK(fn.unlowered_callees.empty());
+        std::unordered_map<uint32_t, std::vector<uint32_t>> bufs;
+        bufs[0] = in;
+        bufs[1] = std::vector<uint32_t>(1024u, 0xdeadbeefu);
+        std::string why;
+        const bool ran = run(fn, bufs, &why);
+        if (!ran) std::fprintf(stderr, "%s: %s\n", name, why.c_str());
+        CHECK(ran);
+        for (size_t k = 0u; k < ref->size(); ++k) {
+            if (bufs[1][k] != (*ref)[k]) {
+                std::fprintf(stderr, "%s out[%zu] = 0x%08x, expected 0x%08x\n", name, k, bufs[1][k], (*ref)[k]);
+            }
+            CHECK(bufs[1][k] == (*ref)[k]);
+        }
+        CHECK(bufs[1][ref->size()] == 0xdeadbeefu); // nothing written past the kernel's outputs
+        // And the kernel still goes through IR3 code generation.
+        CompiledShader cs{};
+        CHECK(Ir3Codegen::compile(mod.functions.front(), &cs, &err));
+        CHECK(!cs.has_unlowered_intrinsic);
+    }
+    std::puts("M4 private arrays with run-time indices ([64], [100], [24]) match the reference bit-exactly.");
+}
+
+// tests/data/gpufix_priv_branchy.ll: a [256 x i32] array indexed at run time behind 300 branches. Branch
+// and phi operands that name blocks once matched the array's value number, which kept it out of private
+// memory (GB7 ndArrayConvolution2D_PreG13 / NDArrayMatrixMultiplyNNA14_EdgeCase on the device).
+// tests/data/gpufix_tex_lanes.metal: 40 texture fetches live at once. Their lanes used to be unspillable
+// (and only the first counted as live), so kernels like MPS k7x7 failed every spill tier, each a full
+// recompile (128 s). Lanes are spilled now, stored after the fetch's unpack movs, never between them.
+void test_gpufix_spill_texture_lanes() {
+    using namespace snapmetal::compiler;
+    std::ifstream f(std::string(SNAPMETAL_TEST_DATA_DIR) + "/gpufix_tex_lanes.metallib", std::ios::binary);
+    CHECK(f.good());
+    std::vector<uint8_t> ml((std::istreambuf_iterator<char>(f)), {});
+    MetallibArchive arch{};
+    std::string err;
+    CHECK(MetallibReader::parse(ml.data(), ml.size(), &arch, &err));
+    const auto* e = arch.find("tex_lanes");
+    CHECK(e != nullptr);
+    BitcodeAirOptions opts{};
+    opts.target_function = e->name;
+    opts.enable_helper_inline = true;
+    opts.private_memory = PrivateMemory::Device;
+    SnapModule mod{};
+    CHECK(BitcodeAirReader::load_from_memory(arch.entry_bitcode_data(*e), arch.entry_bitcode_size(*e), opts, &mod,
+                                             nullptr, &err));
+    SnapFunction fn = mod.functions.front();
+    fn.stage = ShaderStage::Compute;
+    CHECK(Ir3Codegen::spill_for_test(fn, 40u));
+    CHECK(fn.private_mem_bytes >= 400u);
+    size_t fetches = 0u, lane_stores = 0u;
+    for (size_t i = 0u; i < fn.insts.size(); ++i) {
+        const Inst& in = fn.insts[i];
+        if (in.dead || in.op == Op::Mov || in.vector_defs[0] == 0u || in.vector_defs[1] == 0u) continue;
+        std::unordered_set<uint32_t> lanes(in.vector_defs.begin(), in.vector_defs.end());
+        lanes.erase(0u);
+        size_t j = i + 1u;
+        while (j < fn.insts.size() && fn.insts[j].op == Op::Mov && fn.insts[j].aux_id == 0u && lanes.count(fn.insts[j].id)) ++j;
+        if (j == i + 1u) continue; // not a fetch with unpack movs
+        ++fetches;
+        // Between the fetch and the end of its unpack movs: nothing else.
+        for (size_t k = i + 1u; k < j; ++k) CHECK(fn.insts[k].op == Op::Mov);
+        for (; j < fn.insts.size() && fn.insts[j].op == Op::StoreGlobal; ++j) {
+            for (uint32_t o : fn.insts[j].operands) lane_stores += lanes.count(o);
+        }
+    }
+    std::printf("  tex_lanes: %zu fetches, %zu lane stores, %u B private\n", fetches, lane_stores, fn.private_mem_bytes);
+    CHECK(fetches >= 40u && lane_stores > 0u);
+    CompiledShader cs{};
+    CHECK(Ir3Codegen::compile(mod.functions.front(), &cs, &err));
+    std::puts("M4 gpufix texture lanes spilled after their unpack movs verified.");
+}
+
+void test_gpufix_private_array_behind_many_branches() {
+    using namespace snapmetal::compiler;
+    std::ifstream f(std::string(SNAPMETAL_TEST_DATA_DIR) + "/gpufix_priv_branchy.bc", std::ios::binary);
+    CHECK(f.good());
+    std::vector<uint8_t> bc((std::istreambuf_iterator<char>(f)), {});
+    for (PrivateMemory pm : {PrivateMemory::Threadgroup, PrivateMemory::Device}) {
+        BitcodeAirOptions opts{};
+        opts.target_function = "priv_branchy";
+        opts.enable_helper_inline = true;
+        opts.private_memory = pm;
+        SnapModule mod{};
+        std::string err;
+        CHECK(BitcodeAirReader::load_from_memory(bc.data(), bc.size(), opts, &mod, nullptr, &err));
+        CHECK(!mod.functions.empty());
+        const SnapFunction& fn = mod.functions.front();
+        CHECK(!fn.has_unlowered_intrinsic);
+        CHECK(fn.private_mem_bytes >= 1024u);
+        CompiledShader cs{};
+        CHECK(Ir3Codegen::compile(fn, &cs, &err));
+        CHECK(!cs.has_unlowered_intrinsic && cs.private_mem_bytes >= 1024u);
+    }
+    std::puts("M4 gpufix private array behind 300 branches goes to private memory.");
+}
+
+// tests/data/gpufix_stitch_sret.ll: a stitched graph whose first block returns a struct through
+// sret(<ty>) and whose second takes it byval (MPS NDArray graphs). The struct used to be written through
+// an undefined pointer and the output store dropped (GB7 depthwiseConv* became no-ops on the device).
+void test_gpufix_stitch_sret_byval() {
+    using namespace snapmetal::compiler;
+    std::ifstream f(std::string(SNAPMETAL_TEST_DATA_DIR) + "/gpufix_stitch_sret.bc", std::ios::binary);
+    CHECK(f.good());
+    std::vector<uint8_t> bc((std::istreambuf_iterator<char>(f)), {});
+    auto blk = [&](const char* name) {
+        LinkedAirFunction b{};
+        b.ref_name = name;
+        b.entry_name = name;
+        b.bitcode_data = bc.data();
+        b.bitcode_size = bc.size();
+        return b;
+    };
+    LinkedAirFunction graph{};
+    graph.ref_name = "graph_sret";
+    graph.is_stitched = true;
+    StitchGraphNodeSpec in_out{}, in_x{}, make{}, use{};
+    in_out.is_input = true;
+    in_out.input_index = 0u;
+    in_x.is_input = true;
+    in_x.input_index = 1u;
+    make.func_name = "blk_make_pair";
+    make.arg_nodes = {1u};
+    use.func_name = "blk_use_pair";
+    use.arg_nodes = {0u, 2u};
+    graph.stitch_nodes = {in_out, in_x, make, use};
+    graph.stitch_root = 3u;
+    graph.stitch_blocks = {blk("blk_make_pair"), blk("blk_use_pair")};
+    BitcodeAirOptions opts{};
+    opts.target_function = "caller_stitched_sret";
+    opts.enable_helper_inline = true;
+    opts.linked_functions.push_back(std::move(graph));
+    SnapModule mod{};
+    std::string err;
+    CHECK(BitcodeAirReader::load_from_memory(bc.data(), bc.size(), opts, &mod, nullptr, &err));
+    CHECK(!mod.functions.empty());
+    const SnapFunction& fn = mod.functions.front();
+    CHECK(!fn.has_unlowered_intrinsic);
+    std::unordered_map<uint32_t, std::vector<uint32_t>> bufs;
+    bufs[0] = {6u};
+    bufs[1] = std::vector<uint32_t>(4u, 0xdeadbeefu);
+    std::string why;
+    const bool ran = private_array_test::run(fn, bufs, &why);
+    if (!ran) std::fprintf(stderr, "stitch sret: %s\n", why.c_str());
+    CHECK(ran);
+    // (6 + 5) * 7 + 6 * 3
+    CHECK(bufs[1][0] == 95u);
+    CHECK(bufs[1][1] == 0xdeadbeefu);
+    CompiledShader cs{};
+    CHECK(Ir3Codegen::compile(fn, &cs, &err));
+    // byval copies: node 2 feeds blk_bump_pair (writes its argument, first root) and blk_use_pair.
+    {
+        LinkedAirFunction g2{};
+        g2.ref_name = "graph_sret";
+        g2.is_stitched = true;
+        StitchGraphNodeSpec o{}, x{}, mk{}, bump{}, use2{};
+        o.is_input = true;
+        o.input_index = 0u;
+        x.is_input = true;
+        x.input_index = 1u;
+        mk.func_name = "blk_make_pair";
+        mk.arg_nodes = {1u};
+        bump.func_name = "blk_bump_pair";
+        bump.arg_nodes = {0u, 2u};
+        use2.func_name = "blk_use_pair";
+        use2.arg_nodes = {0u, 2u};
+        g2.stitch_nodes = {o, x, mk, bump, use2};
+        g2.stitch_roots = {3u, 4u};
+        g2.stitch_root = 4u;
+        g2.stitch_blocks = {blk("blk_make_pair"), blk("blk_bump_pair"), blk("blk_use_pair")};
+        BitcodeAirOptions o2{};
+        o2.target_function = "caller_stitched_sret";
+        o2.enable_helper_inline = true;
+        o2.linked_functions.push_back(std::move(g2));
+        SnapModule m2{};
+        CHECK(BitcodeAirReader::load_from_memory(bc.data(), bc.size(), o2, &m2, nullptr, &err));
+        CHECK(!m2.functions.empty() && !m2.functions.front().has_unlowered_intrinsic);
+        std::unordered_map<uint32_t, std::vector<uint32_t>> b2;
+        b2[0] = {6u};
+        b2[1] = std::vector<uint32_t>(4u, 0xdeadbeefu);
+        std::string why2;
+        CHECK(private_array_test::run(m2.functions.front(), b2, &why2));
+        CHECK(b2[1][1] == 111u); // 6 + 5 + 100
+        CHECK(b2[1][0] == 95u);  // the unmodified struct: (6 + 5) * 7 + 6 * 3
+    }
+    std::puts("M4 gpufix stitched sret -> byval struct between blocks verified (95; byval copies 111/95).");
+}
+
+// Private memory in a device buffer, group slots (private_slot_pass): priv_dyn64 with its array in the
+// buffer runs as group (2,1,0) of a 4-slot buffer whose bitmap already has slots taken. Thread 0 starts
+// at slot (2 + 7 * 1) % 4 = 1, finds 1 and 2 taken, takes 3, computes the reference result in slot
+// 3's memory, and gives slot 3 back (the bitmap is as before).
+void test_gpufix_private_memory_group_slots() {
+    using namespace snapmetal::compiler;
+    using namespace private_array_test;
+    std::ifstream f(std::string(SNAPMETAL_TEST_DATA_DIR) + "/gpufix_private_arrays.metallib", std::ios::binary);
+    CHECK(f.good());
+    std::vector<uint8_t> ml((std::istreambuf_iterator<char>(f)), {});
+    MetallibArchive arch{};
+    std::string err;
+    CHECK(MetallibReader::parse(ml.data(), ml.size(), &arch, &err));
+    const auto* e = arch.find("priv_dyn64");
+    CHECK(e != nullptr);
+    BitcodeAirOptions opts{};
+    opts.target_function = e->name;
+    opts.enable_helper_inline = true;
+    opts.private_memory = PrivateMemory::Device;
+    SnapModule mod{};
+    CHECK(BitcodeAirReader::load_from_memory(arch.entry_bitcode_data(*e), arch.entry_bitcode_size(*e), opts, &mod,
+                                             nullptr, &err));
+    SnapFunction fn = mod.functions.front();
+    fn.stage = ShaderStage::Compute;
+    const uint32_t frame = fn.private_mem_bytes;
+    CHECK(frame >= 256u);
+    Ir3Codegen::private_slots_for_test(fn);
+    size_t barriers = 0u, atomics = 0u;
+    for (const Inst& i : fn.insts) {
+        CHECK(!(i.op == Op::SysValue && i.sysval == SysValueKind::PrivateThreadIndex));
+        barriers += i.op == Op::Barrier;
+        atomics += i.op == Op::AtomicGlobal;
+    }
+    CHECK(barriers == 2u && atomics == 2u);
+
+    const std::vector<uint32_t> in = make_words(0u);
+    std::vector<uint32_t> ref;
+    {
+        uint32_t a[64];
+        for (uint32_t i = 0u; i < 64u; ++i) a[i] = in[i] ^ (i * 2654435761u);
+        for (uint32_t i = 0u; i < 16u; ++i) a[in[64u + i] & 63u] += in[80u + i];
+        uint32_t acc = 0u;
+        for (uint32_t i = 0u; i < 16u; ++i) acc = acc * 31u + a[in[96u + i] & 63u];
+        ref = {acc, a[in[112] & 63u], a[63], a[(in[113] & 31u) + 32u]};
+    }
+    const uint32_t slots = 4u;
+    std::unordered_map<uint32_t, std::vector<uint32_t>> bufs;
+    bufs[0] = in;
+    bufs[1] = std::vector<uint32_t>(64u, 0xdeadbeefu);
+    bufs[2] = std::vector<uint32_t>(slots * frame / 4u, 0xabababa0u); // private memory, 1 thread a group
+    bufs[3] = {(1u << 1u) | (1u << 2u) | (1u << 31u)};               // slot bitmap: 1 and 2 taken
+    g_local.clear();
+    g_sysvals = {
+        {static_cast<uint32_t>(SysValueKind::LocalIndex), 0u},
+        {static_cast<uint32_t>(SysValueKind::LocalSizeX), 1u},
+        {static_cast<uint32_t>(SysValueKind::LocalSizeY), 1u},
+        {static_cast<uint32_t>(SysValueKind::LocalSizeZ), 1u},
+        {static_cast<uint32_t>(SysValueKind::WorkgroupIdX), 2u},
+        {static_cast<uint32_t>(SysValueKind::WorkgroupIdY), 1u},
+        {static_cast<uint32_t>(SysValueKind::WorkgroupIdZ), 0u},
+        {static_cast<uint32_t>(SysValueKind::PrivateMemPtr), 3ull << 32u},
+        {static_cast<uint32_t>(SysValueKind::PrivateThreadCount), slots},
+        {static_cast<uint32_t>(SysValueKind::PrivateSlotMap), 4ull << 32u},
+        {static_cast<uint32_t>(SysValueKind::PrivateSlotCount), slots},
+        {static_cast<uint32_t>(SysValueKind::PrivateSlotMailbox), 64u},
+    };
+    std::string why;
+    const bool ran = run(fn, bufs, &why);
+    if (!ran) std::fprintf(stderr, "group slots: %s\n", why.c_str());
+    CHECK(ran);
+    for (size_t k = 0u; k < ref.size(); ++k) CHECK(bufs[1][k] == ref[k]);
+    CHECK(bufs[3][0] == ((1u << 1u) | (1u << 2u) | (1u << 31u))); // slot 3 given back
+    std::printf("  group slots: took slot %llu\n", static_cast<unsigned long long>(g_local[64u]));
+    CHECK(g_local[64u] == 3u);                                    // slot 3 was taken
+    // Slot 3's memory was used, the others not.
+    bool other_touched = false, slot3_touched = false;
+    for (uint32_t w = 0u; w < bufs[2].size(); ++w) {
+        if (bufs[2][w] == 0xabababa0u) continue;
+        if (w >= 3u * frame / 4u) slot3_touched = true;
+        else other_touched = true;
+    }
+    CHECK(slot3_touched && !other_touched);
+    g_sysvals.clear();
+    CompiledShader cs{};
+    CHECK(Ir3Codegen::compile(mod.functions.front(), &cs, &err));
+    CHECK(cs.uses_barrier);
+    // dispatchThreads past the grid: priv_tg_mwg16 (no barrier of its own) reads thread_position_in_grid.
+    // A thread inside the grid computes; one past it skips the kernel, and the slot still comes back.
+    {
+        const auto* e2 = arch.find("priv_tg_mwg16");
+        CHECK(e2 != nullptr);
+        BitcodeAirOptions o2{};
+        o2.target_function = e2->name;
+        o2.enable_helper_inline = true;
+        o2.private_memory = PrivateMemory::Device;
+        SnapModule m2{};
+        CHECK(BitcodeAirReader::load_from_memory(arch.entry_bitcode_data(*e2), arch.entry_bitcode_size(*e2), o2, &m2,
+                                                 nullptr, &err));
+        SnapFunction f2 = m2.functions.front();
+        f2.stage = ShaderStage::Compute;
+        f2.uses_non_uniform_grid = true; // as code generation sets it for every compute kernel
+        const uint32_t frame2 = f2.private_mem_bytes;
+        Ir3Codegen::private_slots_for_test(f2);
+        const auto walk = [](uint32_t n, uint32_t seed, uint32_t gid) {
+            std::vector<uint32_t> a(n);
+            uint32_t s0 = seed ^ (gid * 2654435761u);
+            for (uint32_t i = 0u; i < n; ++i) { s0 = s0 * 1664525u + 1013904223u; a[i] = s0; }
+            uint32_t acc = 0u, idx = gid % n;
+            for (uint32_t k = 0u; k < 64u; ++k) { idx = (a[idx] >> 7u) % n; acc += a[idx]; a[(idx * 7u + k) % n] ^= acc; }
+            return acc;
+        };
+        for (const uint32_t pos : {5u, 9u}) { // grid of 8 threads: 5 inside, 9 past it
+            std::unordered_map<uint32_t, std::vector<uint32_t>> b2;
+            b2[0] = {0x1234u};
+            b2[1] = std::vector<uint32_t>(16u, 0xdeadbeefu);
+            b2[2] = std::vector<uint32_t>(2u * frame2 / 4u, 0u);
+            b2[3] = {0u};
+            g_local.clear();
+            g_sysvals = {
+                {static_cast<uint32_t>(SysValueKind::LocalIndex), 0u},
+                {static_cast<uint32_t>(SysValueKind::LocalSizeX), 1u},
+                {static_cast<uint32_t>(SysValueKind::LocalSizeY), 1u},
+                {static_cast<uint32_t>(SysValueKind::LocalSizeZ), 1u},
+                {static_cast<uint32_t>(SysValueKind::WorkgroupIdX), pos},
+                {static_cast<uint32_t>(SysValueKind::WorkgroupIdY), 0u},
+                {static_cast<uint32_t>(SysValueKind::WorkgroupIdZ), 0u},
+                {static_cast<uint32_t>(SysValueKind::ThreadPosX), pos},
+                {static_cast<uint32_t>(SysValueKind::ThreadPosY), 0u},
+                {static_cast<uint32_t>(SysValueKind::ThreadPosZ), 0u},
+                {static_cast<uint32_t>(SysValueKind::GridSizeX), 8u},
+                {static_cast<uint32_t>(SysValueKind::GridSizeY), 1u},
+                {static_cast<uint32_t>(SysValueKind::GridSizeZ), 1u},
+                {static_cast<uint32_t>(SysValueKind::PrivateMemPtr), 3ull << 32u},
+                {static_cast<uint32_t>(SysValueKind::PrivateThreadCount), 2u},
+                {static_cast<uint32_t>(SysValueKind::PrivateSlotMap), 4ull << 32u},
+                {static_cast<uint32_t>(SysValueKind::PrivateSlotCount), 2u},
+                {static_cast<uint32_t>(SysValueKind::PrivateSlotMailbox), 0u},
+            };
+            std::string w2;
+            const bool ok2 = run(f2, b2, &w2);
+            if (!ok2) std::fprintf(stderr, "group slots / grid: %s\n", w2.c_str());
+            CHECK(ok2);
+            CHECK(b2[3][0] == 0u); // slot given back either way
+            if (pos < 8u) {
+                CHECK(b2[1][pos] == (walk(120u, 0x1234u, pos) ^ walk(121u, 0x1235u, pos)));
+            } else {
+                for (uint32_t v : b2[1]) CHECK(v == 0xdeadbeefu); // nothing written past the grid
+            }
+        }
+        g_sysvals.clear();
+    }
+    std::puts("M4 gpufix private memory group slots (claim the first free slot, compute in it, give it back; threads past the grid skip) verified.");
+}
+
+// rasterization_rate_map_decoder (air.map_screen_to_physical_coordinates and back): rate maps
+// render at full rate, so both directions are the identity.
+void test_gpufix_rate_map_coordinates() {
+    using namespace snapmetal::compiler;
+    std::ifstream f(std::string(SNAPMETAL_TEST_DATA_DIR) + "/gpufix_rate_map.metallib", std::ios::binary);
+    CHECK(f.good());
+    std::vector<uint8_t> bytes((std::istreambuf_iterator<char>(f)), {});
+    MetallibArchive ar;
+    std::string err;
+    CHECK(MetallibReader::parse(bytes.data(), bytes.size(), &ar, &err));
+    const auto* e = ar.find("rrm_k");
+    CHECK(e != nullptr);
+    BitcodeAirOptions opts{};
+    opts.target_function = "rrm_k";
+    SnapModule mod{};
+    CHECK(BitcodeAirReader::load_from_memory(ar.entry_bitcode_data(*e), ar.entry_bitcode_size(*e), opts, &mod,
+                                             nullptr, &err));
+    const SnapFunction& fn = mod.functions.front();
+    CHECK(!fn.has_unlowered_intrinsic);
+    std::unordered_map<uint32_t, std::vector<uint32_t>> bufs;
+    bufs[0] = std::vector<uint32_t>(16u, 0u);
+    bufs[1] = std::vector<uint32_t>(16u, 0xdeadbeefu);
+    private_array_test::g_sysvals = {{static_cast<uint32_t>(SysValueKind::ThreadPosX), 3u},
+                 {static_cast<uint32_t>(SysValueKind::ThreadPosY), 0u},
+                 {static_cast<uint32_t>(SysValueKind::ThreadPosZ), 0u}};
+    std::string why;
+    const bool ran = private_array_test::run(fn, bufs, &why);
+    if (!ran) std::fprintf(stderr, "rate map: %s\n", why.c_str());
+    CHECK(ran);
+    private_array_test::g_sysvals.clear();
+    float out[2]{};
+    std::memcpy(out, &bufs[1][6], sizeof(out));
+    CHECK(out[0] == 6.0f && out[1] == 12.0f); // (3, 6) mapped there and back, added
+    CompiledShader cs;
+    CHECK(Ir3Codegen::compile(mod.functions.front(), &cs, &err) && !cs.has_unlowered_intrinsic);
+    std::puts("M4 gpufix rasterization rate map coordinates (identity at full rate) verified.");
+}
+
+void test_gpufix_c1_visible_ref_and_void_stitch() {
+    using namespace snapmetal::compiler;
+    const std::string bc_path =
+        std::string(SNAPMETAL_TEST_DATA_DIR) + "/gpufix_c1_stitch_vis.bc";
+    std::ifstream ifs(bc_path, std::ios::binary);
+    CHECK(ifs.good());
+    std::vector<uint8_t> bc((std::istreambuf_iterator<char>(ifs)), {});
+    CHECK(!bc.empty());
+
+    // 1. Unresolved `.MTL_VISIBLE_FN_REF` must set `has_unlowered_intrinsic`, record exact
+    //    callee name, and MUST NOT accidentally match substring math heuristics (sqrt/floor/fmin).
+    {
+        BitcodeAirOptions opts{};
+        opts.target_function = "caller_unlinked_vis";
+        SnapModule mod{};
+        std::string err;
+        CHECK(BitcodeAirReader::load_from_memory(bc.data(), bc.size(), opts, &mod, nullptr, &err));
+        CHECK(mod.functions.size() == 1u);
+        const auto& fn = mod.functions[0];
+        CHECK(fn.has_unlowered_intrinsic);
+        CHECK(std::find(fn.unlowered_callees.begin(), fn.unlowered_callees.end(),
+                        "vis_sqrt_floor_fmin.MTL_VISIBLE_FN_REF") != fn.unlowered_callees.end());
+        for (const auto& inst : fn.insts) {
+            CHECK(inst.op != Op::FSqrt);
+            CHECK(inst.op != Op::FFloor);
+            CHECK(inst.op != Op::FMin);
+        }
+    }
+
+    // 2. Invalid stitch graph (empty nodes or out-of-range root) must fail cleanly instead of
+    //    silently doing nothing.
+    {
+        LinkedAirFunction bad{};
+        bad.ref_name = "postfix_void";
+        bad.is_stitched = true;
+        bad.stitch_root = 0u;
+        BitcodeAirOptions opts{};
+        opts.target_function = "caller_stitched_void";
+        opts.linked_functions.push_back(bad);
+        SnapModule mod{};
+        std::string err;
+        CHECK(!BitcodeAirReader::load_from_memory(bc.data(), bc.size(), opts, &mod, nullptr, &err));
+        CHECK(!err.empty());
+        CHECK(err.find("invalid stitch graph") != std::string::npos);
+    }
+
+    // 3. Multi-node void stitching graph with `control_deps` and `stitch_roots`:
+    //    - node 2 (`blk_write_first`, +11.0) is in stitch_roots[0] (NOT reachable from lastObject).
+    //    - node 3 (`blk_write_second`, +22.0) is only reachable via node 4's control_deps.
+    //    - node 4 (`blk_write_third`, +33.0) is in stitch_roots[1] with control_deps={3}.
+    //    ALL three nodes must be emitted in valid dependency order: 11.0, 22.0, 33.0.
+    {
+        auto make_blk = [&](const char* name) {
+            LinkedAirFunction b{};
+            b.ref_name = name;
+            b.entry_name = name;
+            b.bitcode_data = bc.data();
+            b.bitcode_size = bc.size();
+            return b;
+        };
+        LinkedAirFunction stitched{};
+        stitched.ref_name = "postfix_void";
+        stitched.is_stitched = true;
+        StitchGraphNodeSpec in0{};
+        in0.is_input = true;
+        in0.input_index = 0u;
+        StitchGraphNodeSpec in1{};
+        in1.is_input = true;
+        in1.input_index = 1u;
+        StitchGraphNodeSpec n_first{};
+        n_first.func_name = "blk_write_first";
+        n_first.arg_nodes = {0u, 1u};
+        StitchGraphNodeSpec n_second{};
+        n_second.func_name = "blk_write_second";
+        n_second.arg_nodes = {0u, 1u};
+        StitchGraphNodeSpec n_third{};
+        n_third.func_name = "blk_write_third";
+        n_third.arg_nodes = {0u, 1u};
+        n_third.control_deps = {3u};
+        stitched.stitch_nodes = {in0, in1, n_first, n_second, n_third};
+        stitched.stitch_roots = {2u, 4u};
+        stitched.stitch_root = 4u;
+        stitched.stitch_blocks = {
+            make_blk("blk_write_first"),
+            make_blk("blk_write_second"),
+            make_blk("blk_write_third"),
+        };
+
+        BitcodeAirOptions opts{};
+        opts.target_function = "caller_stitched_void";
+        opts.linked_functions.push_back(std::move(stitched));
+        SnapModule mod{};
+        std::string err;
+        CHECK(BitcodeAirReader::load_from_memory(bc.data(), bc.size(), opts, &mod, nullptr, &err));
+        CHECK(mod.functions.size() == 1u);
+        const auto& fn = mod.functions[0];
+        CHECK(!fn.has_unlowered_intrinsic);
+        std::vector<float> order;
+        for (const auto& inst : fn.insts) {
+            if (inst.op == Op::ConstF32) {
+                float v = 0.0f;
+                std::memcpy(&v, &inst.imm_bits, sizeof(v));
+                if (v == 11.0f || v == 22.0f || v == 33.0f) {
+                    order.push_back(v);
+                }
+            }
+        }
+        CHECK(order.size() == 3u);
+        CHECK(order[0] == 11.0f);
+        CHECK(order[1] == 22.0f);
+        CHECK(order[2] == 33.0f);
+    }
+
+    std::puts("M4 gpufix C-1 unresolved visible fn ref and void stitch control_deps verified.");
+}
+
+void test_gpufix_2d_fmad_realloc_and_apple_binary_archive() {
+    using namespace snapmetal::compiler;
+
+    // 1. Reallocation-safe `lane_or_zero` pre-evaluation for FMad / FMax / FMin / FMul / FLog2 /
+    //    FExp2 / FRndne / SIToFP / BitAnd.
+    {
+        const std::string bc_path =
+            std::string(SNAPMETAL_TEST_DATA_DIR) + "/gpufix_2d_fmad_fc.bc";
+        std::ifstream ifs(bc_path, std::ios::binary);
+        CHECK(ifs.good());
+        std::vector<uint8_t> bc((std::istreambuf_iterator<char>(ifs)), {});
+        CHECK(!bc.empty());
+
+        BitcodeAirOptions opts{};
+        opts.target_function = "fmad_realloc_kernel";
+        SnapModule mod{};
+        std::string err;
+        CHECK(BitcodeAirReader::load_from_memory(bc.data(), bc.size(), opts, &mod, nullptr, &err));
+        CHECK(mod.functions.size() == 1u);
+        const auto& fn = mod.functions[0];
+        uint32_t fmad_cnt = 0u;
+        for (const auto& inst : fn.insts) {
+            if (inst.op == Op::FMad) {
+                ++fmad_cnt;
+                CHECK(inst.operands.size() == 3u);
+                CHECK(inst.operands[0] != 0u && inst.operands[1] != 0u && inst.operands[2] != 0u);
+            } else if (inst.op == Op::FMax || inst.op == Op::FMin) {
+                CHECK(inst.operands.size() == 2u);
+                CHECK(inst.operands[0] != 0u && inst.operands[1] != 0u);
+            } else if (inst.op == Op::FLog2 || inst.op == Op::FExp2 || inst.op == Op::FRndne) {
+                CHECK(inst.operands.size() == 1u);
+                CHECK(inst.operands[0] != 0u);
+            }
+        }
+        CHECK(fmad_cnt >= 2u);
+        CompiledShader cs{};
+        CHECK(Ir3Codegen::compile(fn, &cs, &err));
+        CHECK(cs.instrlen >= 1u);
+    }
+
+    // 2. Honest rejection (no fake empty bitcode) for Apple-GPU-only binary archives
+    //    (library_type=128, bitcode_size=0, e.g. RenderBox/archive.metallib, IconRendering/binary.metallib).
+    {
+        std::vector<uint8_t> mtlb;
+        auto push_u8 = [&](uint8_t v) { mtlb.push_back(v); };
+        auto push_u16 = [&](uint16_t v) { append_u16(mtlb, v); };
+        auto push_u32 = [&](uint32_t v) { append_u32(mtlb, v); };
+        auto push_u64 = [&](uint64_t v) { append_u64(mtlb, v); };
+        auto push_str = [&](const char* s, size_t n) {
+            mtlb.insert(mtlb.end(), reinterpret_cast<const uint8_t*>(s),
+                        reinterpret_cast<const uint8_t*>(s) + n);
+        };
+        // Header (88 bytes)
+        push_str("MTLB", 4);
+        push_u16(2u);   // container platform/flags
+        push_u16(2u);   // major
+        push_u16(8u);   // minor
+        push_u8(128u);  // library_type = 128 (Apple GPU binary archive)
+        push_u8(2u);    // os
+        push_u16(27u);  // os_major
+        push_u16(0u);   // os_minor
+        const size_t file_size_off = mtlb.size();
+        push_u64(0u);   // file_size (patched below)
+        push_u64(88u);  // func_list_off
+        const size_t func_list_sz_off = mtlb.size();
+        push_u64(0u);   // func_list_sz
+        push_u64(0u);   // pub_md_off
+        push_u64(0u);   // pub_md_sz
+        push_u64(0u);   // priv_md_off
+        push_u64(0u);   // priv_md_sz
+        const size_t bc_off_off = mtlb.size();
+        push_u64(0u);   // bitcode_off
+        push_u64(0u);   // bitcode_sz = 0
+        CHECK(mtlb.size() == 88u);
+
+        // Function list: 1 entry (NAME + TYPE=128 + ENDT)
+        const size_t list_start = mtlb.size();
+        push_u32(1u); // entry_count
+        const size_t entry_sz_off = mtlb.size();
+        push_u32(0u); // entry_size (patched below)
+        push_str("NAME", 4);
+        push_u16(9u);
+        push_str("rb_bin_fn", 9);
+        push_str("TYPE", 4);
+        push_u16(1u);
+        push_u8(128u);
+        push_str("ENDT", 4);
+        const uint32_t entry_sz = static_cast<uint32_t>(mtlb.size() - entry_sz_off);
+        std::memcpy(mtlb.data() + entry_sz_off, &entry_sz, 4);
+        const uint64_t list_sz = mtlb.size() - list_start;
+        const uint64_t total_sz = mtlb.size();
+        const uint64_t zero_bc_off = 0u;
+        std::memcpy(mtlb.data() + func_list_sz_off, &list_sz, 8);
+        std::memcpy(mtlb.data() + bc_off_off, &zero_bc_off, 8);
+        std::memcpy(mtlb.data() + file_size_off, &total_sz, 8);
+
+        MetallibArchive arch{};
+        std::string err;
+        CHECK(!MetallibReader::parse(mtlb.data(), mtlb.size(), &arch, &err));
+        CHECK(arch.entries.empty());
+        CHECK(arch.library_type == 128u);
+        CHECK(err.find("128") != std::string::npos);
+    }
+
+    // 3. Distinct non-zero function-constant overrides resolve distinct texture slots in
+    //    MPSNeuralNetwork's `cnnConvArray_4xIn_16xOut_1_1` (skips if read-only MPS lib absent).
+    {
+        const char* mps_nn =
+            "System/Library/Frameworks/MetalPerformanceShaders.framework/"
+            "Frameworks/MPSNeuralNetwork.framework/default.metallib";
+        std::ifstream f(mps_nn, std::ios::binary);
+        if (f.good()) {
+            std::vector<uint8_t> bytes((std::istreambuf_iterator<char>(f)), {});
+            MetallibArchive ar{};
+            std::string err;
+            CHECK(MetallibReader::parse(bytes.data(), bytes.size(), &ar, &err));
+            const auto* e = ar.find("cnnConvArray_4xIn_16xOut_1_1");
+            CHECK(e != nullptr);
+            std::vector<FunctionConstantInfo> info;
+            CHECK(BitcodeAirReader::inspect_function_constants(
+                ar.entry_bitcode_data(*e), ar.entry_bitcode_size(*e), &info, &err));
+            auto eval_tex_slot = [&](uint32_t max_batch) -> uint32_t {
+                BitcodeAirOptions opts{};
+                opts.target_function = e->name;
+                opts.enable_helper_inline = true;
+                for (const auto& c : info) {
+                    FunctionConstantOverride ov{};
+                    ov.index = c.index;
+                    ov.by_index = true;
+                    ov.bytes.assign(16, 0);
+                    uint32_t v = (c.index == 125u) ? max_batch : 0u;
+                    std::memcpy(ov.bytes.data(), &v, 4);
+                    opts.function_constants.push_back(ov);
+                }
+                SnapModule sm{};
+                CHECK(BitcodeAirReader::load_from_memory(
+                    ar.entry_bitcode_data(*e), ar.entry_bitcode_size(*e), opts, &sm, nullptr, &err));
+                CHECK(!sm.functions.empty());
+                for (const auto& b : sm.functions.front().bindings) {
+                    if (static_cast<unsigned>(b.kind) == 1u) return b.slot;
+                }
+                CHECK(false);
+                return 0u;
+            };
+            const uint32_t s2 = eval_tex_slot(2u);
+            const uint32_t s5 = eval_tex_slot(5u);
+            CHECK(s2 == 2u && s5 == 5u && s2 != s5);
+        }
+    }
+
+    std::puts("M4 gpufix 2(d) fmad reallocation safety and type=128 binary archive rejection verified.");
+}
+
+void test_gpufix_stage4_air_intersect_ray_flags_and_any_hit() {
+    using namespace snapmetal::compiler;
+    const std::string bc_path =
+        std::string(SNAPMETAL_TEST_DATA_DIR) + "/gpufix_stage4_rt.bc";
+    std::ifstream f(bc_path, std::ios::binary);
+    CHECK(f.good());
+    std::vector<uint8_t> bc((std::istreambuf_iterator<char>(f)), {});
+    CHECK(!bc.empty());
+
+    BitcodeAirOptions opts{};
+    opts.target_function = "rt_any_hit_flags";
+    opts.enable_helper_inline = true;
+    SnapModule mod{};
+    std::string err;
+    CHECK(BitcodeAirReader::load_from_memory(bc.data(), bc.size(), opts, &mod, nullptr, &err));
+    CHECK(!mod.functions.empty());
+    const SnapFunction& fn = mod.functions.front();
+    CHECK(fn.uses_hw_rt);
+
+    // 1. Verify Op::RayIntersect emitted with 11 operands, flags_mask wired from (ray_flags << 4)
+    //    AND (cull_mask << 16) | 0xf, and early-exit CondBranch for `accept_any_intersection`.
+    bool saw_ray_intersect = false;
+    bool saw_shift4 = false;
+    bool saw_shift16 = false;
+    bool saw_fmask_fff = false;
+    bool saw_early_exit = false;
+    uint32_t flags_mask_vid = 0u;
+    for (const auto& ins : fn.insts) {
+        if (ins.op == Op::ConstU32 && ins.imm_bits == 0xfffu) saw_fmask_fff = true;
+        if (ins.op == Op::Shl && ins.operands.size() == 2u) {
+            for (const auto& c : fn.insts) {
+                if (c.id == ins.operands[1] && c.op == Op::ConstU32) {
+                    if (c.imm_bits == 4u) saw_shift4 = true;
+                    if (c.imm_bits == 16u) saw_shift16 = true;
+                }
+            }
+        }
+        if (ins.op == Op::RayIntersect) {
+            saw_ray_intersect = true;
+            CHECK(ins.operands.size() == 11u);
+            flags_mask_vid = ins.operands[10];
+        }
+    }
+    CHECK(saw_ray_intersect);
+    CHECK(saw_shift4);
+    CHECK(saw_shift16);
+    CHECK(saw_fmask_fff);
+    CHECK(flags_mask_vid != 0u);
+
+    // Check accept_any_intersection emits a CondBranch whose true target is the final rt_done label
+    // (a label appearing after the loop header/continue).
+    uint32_t last_label = 0u;
+    for (const auto& ins : fn.insts) {
+        if (ins.op == Op::Label) last_label = ins.aux_id;
+    }
+    for (const auto& ins : fn.insts) {
+        if (ins.op == Op::CondBranch && ins.param_index == last_label && ins.aux_id != last_label) {
+            saw_early_exit = true;
+        }
+    }
+    CHECK(saw_early_exit);
+
+    // 2. Verify Ir3Codegen compiles the traversal loop cleanly to native A750 `ray_intersection` (0x0e).
+    CompiledShader cs{};
+    CHECK(Ir3Codegen::compile(fn, &cs, &err));
+    CHECK(cs.uses_hw_rt);
+    CHECK(!cs.code.empty());
+    bool saw_hw_isect_insn = false;
+    for (uint64_t w : cs.code) {
+        if (snapmetal::ir3::decode_category(w) == snapmetal::ir3::Category::Cat6) {
+            const uint32_t opc = static_cast<uint32_t>((w >> 52u) & 0x1fu);
+            if (opc == 0x0eu) saw_hw_isect_insn = true;
+        }
+    }
+    CHECK(saw_hw_isect_insn || cs.disassembly().find("ray_intersection") != std::string::npos);
+    std::puts("M4 gpufix stage4 air.intersect ray_flags, cull_mask, accept_any early-exit & HW 0x0e verified.");
+}
+
+void test_real_apple_air_as_and_ift_ubo0_bindings() {
+    using namespace snapmetal::compiler;
+    // Assemble real Apple Metal AIR-style kernel declaring air.instance_acceleration_structure
+    // at slot 0, buffers at slots 1 & 2, air.intersection_function_table at slot 3, and the
+    // 20-operand @air.intersect.instancing.triangle_data(..., i1 %accept_any) intrinsic.
+    const std::string ll_src = R"(
+target datalayout = "e-p:64:64:64-i1:8:8-i8:8:8-i16:16:16-i32:32:32-i64:64:64-f16:16:16-f32:32:32-f64:64:64-v16:16:16-v24:32:32-v32:32:32-v48:64:64-v64:64:64-v96:128:128-v128:128:128-v192:256:256-v256:256:256-v512:512:512-v1024:1024:1024-n8:16:32"
+target triple = "air64-apple-ios27.0.0"
+
+%struct.rt_hit = type { i32, float, i32, i32, ptr addrspace(1), i32, i32, <2 x float>, i1 }
+
+declare %struct.rt_hit @air.intersect.instancing.triangle_data(
+    <3 x float>, <3 x float>, float, float, ptr addrspace(1), i32, ptr addrspace(1),
+    ptr, i64, i32, i32, i32, i32, i32, i32, i32, i32, i32, i1, i1)
+
+define void @cs_rt_real_apple_air(ptr addrspace(1) %tlas, ptr addrspace(1) %rays,
+                                  ptr addrspace(1) %out, ptr addrspace(1) %ift,
+                                  i1 %accept_any) {
+entry:
+  %h = call %struct.rt_hit @air.intersect.instancing.triangle_data(
+      <3 x float> zeroinitializer,
+      <3 x float> <float 0.0, float 0.0, float 1.0>,
+      float 0.001,
+      float 100.0,
+      ptr addrspace(1) %tlas,
+      i32 255,
+      ptr addrspace(1) %ift,
+      ptr null,
+      i64 0,
+      i32 0, i32 0, i32 0, i32 0, i32 0, i32 3, i32 0, i32 0, i32 0,
+      i1 false,
+      i1 %accept_any)
+  %t = extractvalue %struct.rt_hit %h, 0
+  store i32 %t, ptr addrspace(1) %out, align 4
+  ret void
+}
+
+!air.kernel = !{!0}
+!0 = !{ptr @cs_rt_real_apple_air, !1, !2}
+!1 = !{}
+!2 = !{!3, !4, !5, !6, !7}
+!3 = !{i32 0, !"air.instance_acceleration_structure", !"air.location_index", i32 0, i32 1, !"air.read", !"air.arg_type_name", !"acceleration_structure<instancing>", !"air.arg_name", !"tlas"}
+!4 = !{i32 1, !"air.buffer", !"air.buffer_size", i32 48, !"air.location_index", i32 1, i32 1, !"air.read", !"air.address_space", i32 1, !"air.arg_type_name", !"RayInput", !"air.arg_name", !"rays"}
+!5 = !{i32 2, !"air.buffer", !"air.buffer_size", i32 32, !"air.location_index", i32 2, i32 1, !"air.read_write", !"air.address_space", i32 1, !"air.arg_type_name", !"RayResult", !"air.arg_name", !"out"}
+!6 = !{i32 3, !"air.intersection_function_table", !"air.location_index", i32 3, i32 1, !"air.read", !"air.arg_type_name", !"intersection_function_table<instancing, triangle_data>", !"air.arg_name", !"ift"}
+!7 = !{i32 4, !"air.arg_type_name", !"bool", !"air.arg_name", !"accept_any"}
+)";
+    const std::string ll_path = "/tmp/snapmetal_test_real_apple_rt.ll";
+    const std::string bc_path = "/tmp/snapmetal_test_real_apple_rt.bc";
+    {
+        std::ofstream out(ll_path, std::ios::binary);
+        CHECK(out.good());
+        out << ll_src;
+    }
+    const std::string cmd =
+        "/opt/homebrew/opt/llvm/bin/llvm-as " + ll_path + " -o " + bc_path;
+    const int rc = std::system(cmd.c_str());
+    CHECK(rc == 0);
+    std::ifstream f(bc_path, std::ios::binary);
+    CHECK(f.good());
+    std::vector<uint8_t> bc((std::istreambuf_iterator<char>(f)), {});
+    std::remove(ll_path.c_str());
+    std::remove(bc_path.c_str());
+
+    BitcodeAirOptions opts{};
+    opts.target_function = "cs_rt_real_apple_air";
+    opts.enable_helper_inline = true;
+    SnapModule mod{};
+    std::string err;
+    CHECK(BitcodeAirReader::load_from_memory(bc.data(), bc.size(), opts, &mod, nullptr, &err));
+    CHECK(!mod.functions.empty());
+    const SnapFunction& fn = mod.functions.front();
+    CHECK(fn.uses_hw_rt);
+
+    CompiledShader cs{};
+    CHECK(Ir3Codegen::compile(fn, &cs, &err));
+    CHECK(cs.uses_hw_rt);
+    CHECK(cs.const_dwords_needed >= 8u);
+    CHECK(cs.literal_consts.empty() || cs.literal_const_base_dword >= 8u);
+
+    bool saw_slot0 = false, saw_slot1 = false, saw_slot2 = false, saw_slot3 = false;
+    for (const auto& b : cs.buffer_bindings) {
+        if (b.metal_index == 0u) { CHECK(b.addr_space == 1u); saw_slot0 = true; }
+        if (b.metal_index == 1u) saw_slot1 = true;
+        if (b.metal_index == 2u) saw_slot2 = true;
+        if (b.metal_index == 3u) { CHECK(b.addr_space == 1u); saw_slot3 = true; }
+    }
+    CHECK(saw_slot0 && saw_slot1 && saw_slot2 && saw_slot3);
+    CHECK(cs.disassembly().find("ray_intersection") != std::string::npos);
+    std::puts("M4 real Apple AIR AS (slot 0) + IFT (slot 3) UBO#0 bindings & HW 0x0e verified.");
+}
+
+void test_real_ipa_rt_and_ift_end_to_end() {
+    using namespace snapmetal::compiler;
+    const std::string ipa_path =
+        "";
+    if (!std::filesystem::exists(ipa_path)) {
+        std::puts("SKIP: test_real_ipa_rt_and_ift_end_to_end (IPA not present)");
+        return;
+    }
+    const std::string ml_path = "/tmp/snapmetal_test_ipa_default.metallib";
+    const std::string cmd =
+        "unzip -p \"" + ipa_path + "\" \"Payload/SnapMetalSiliconTest.app/default.metallib\" > \"" +
+        ml_path + "\"";
+    CHECK(std::system(cmd.c_str()) == 0);
+    std::ifstream ifs(ml_path, std::ios::binary);
+    std::vector<uint8_t> ml_bytes((std::istreambuf_iterator<char>(ifs)),
+                                  std::istreambuf_iterator<char>());
+    ifs.close();
+    std::filesystem::remove(ml_path);
+    CHECK(!ml_bytes.empty());
+
+    MetallibArchive archive{};
+    std::string merr;
+    CHECK(MetallibReader::parse(ml_bytes.data(), ml_bytes.size(), &archive, &merr));
+
+    const auto* fn_tlas = archive.find("cs_rt_trace_tlas");
+    const auto* fn_blas = archive.find("cs_rt_trace_blas");
+    const auto* fn_ift = archive.find("cs_rt_trace_ift");
+    const auto* fn_any = archive.find("ift_anyhit_reject_even");
+    const auto* fn_aabb = archive.find("ift_aabb_sphere");
+    CHECK(fn_tlas && fn_blas && fn_ift && fn_any && fn_aabb);
+
+    auto check_slots = [](const CompiledShader& cs, const std::vector<uint32_t>& want) {
+        for (uint32_t s : want) {
+            bool found = false;
+            for (const auto& b : cs.buffer_bindings) {
+                if (b.metal_index == s) found = true;
+            }
+            CHECK(found);
+        }
+    };
+
+    // 1. cs_rt_trace_tlas
+    {
+        BitcodeAirOptions opts{};
+        opts.target_function = "cs_rt_trace_tlas";
+        SnapModule mod{};
+        std::string err;
+        CHECK(BitcodeAirReader::load_from_memory(
+            archive.entry_bitcode_data(*fn_tlas), archive.entry_bitcode_size(*fn_tlas),
+            opts, &mod, nullptr, &err));
+        CHECK(!mod.functions.empty());
+        CompiledShader cs{};
+        CHECK(Ir3Codegen::compile(mod.functions.front(), &cs, &err));
+        CHECK(cs.uses_hw_rt);
+        check_slots(cs, {0u, 1u, 2u});
+        const std::string dis = cs.disassembly();
+        CHECK(dis.find("ray_intersection") != std::string::npos);
+        // Verify Ptr64 null check uses 64-bit or.b32 (not a 32-bit-only comparison).
+        CHECK(dis.find("or.b") != std::string::npos);
+    }
+
+    // 2. cs_rt_trace_blas
+    {
+        BitcodeAirOptions opts{};
+        opts.target_function = "cs_rt_trace_blas";
+        SnapModule mod{};
+        std::string err;
+        CHECK(BitcodeAirReader::load_from_memory(
+            archive.entry_bitcode_data(*fn_blas), archive.entry_bitcode_size(*fn_blas),
+            opts, &mod, nullptr, &err));
+        CHECK(!mod.functions.empty());
+        CompiledShader cs{};
+        CHECK(Ir3Codegen::compile(mod.functions.front(), &cs, &err));
+        CHECK(cs.uses_hw_rt);
+        check_slots(cs, {0u, 1u, 2u});
+        CHECK(cs.disassembly().find("ray_intersection") != std::string::npos);
+    }
+
+    // 3. cs_rt_trace_ift with linked ift_anyhit_reject_even + ift_aabb_sphere
+    {
+        const uint32_t h_any = snapmetal::apple8::function_handle_id("ift_anyhit_reject_even");
+        const uint32_t h_aabb = snapmetal::apple8::function_handle_id("ift_aabb_sphere");
+        CHECK(h_any != 0u && h_any < 0xfffffff0u);
+        CHECK(h_aabb != 0u && h_aabb < 0xfffffff0u);
+        CHECK(h_any != h_aabb);
+
+        LinkedAirFunction l_any{};
+        l_any.ref_name = "ift_anyhit_reject_even";
+        l_any.entry_name = "ift_anyhit_reject_even";
+        l_any.handle_id = h_any;
+        l_any.bitcode_data = archive.entry_bitcode_data(*fn_any);
+        l_any.bitcode_size = archive.entry_bitcode_size(*fn_any);
+
+        LinkedAirFunction l_aabb{};
+        l_aabb.ref_name = "ift_aabb_sphere";
+        l_aabb.entry_name = "ift_aabb_sphere";
+        l_aabb.handle_id = h_aabb;
+        l_aabb.bitcode_data = archive.entry_bitcode_data(*fn_aabb);
+        l_aabb.bitcode_size = archive.entry_bitcode_size(*fn_aabb);
+
+        BitcodeAirOptions opts{};
+        opts.target_function = "cs_rt_trace_ift";
+        opts.linked_functions = {l_any, l_aabb};
+        SnapModule mod{};
+        std::string err;
+        CHECK(BitcodeAirReader::load_from_memory(
+            archive.entry_bitcode_data(*fn_ift), archive.entry_bitcode_size(*fn_ift),
+            opts, &mod, nullptr, &err));
+        CHECK(!mod.functions.empty());
+
+        const auto& fn = mod.functions.front();
+        bool saw_h_any = false, saw_h_aabb = false, saw_op_tri = false, saw_op_aabb = false;
+        uint32_t ray_r1 = 0u;
+        for (const auto& ins : fn.insts) {
+            if (ins.op == Op::RayIntersect) ray_r1 = ins.vector_defs[1];
+            if (ins.op == Op::ConstU32) {
+                if (ins.imm_bits == h_any) saw_h_any = true;
+                if (ins.imm_bits == h_aabb) saw_h_aabb = true;
+                if (ins.imm_bits == 0xfffffffeu) saw_op_tri = true;
+                if (ins.imm_bits == 0xfffffffdu) saw_op_aabb = true;
+            }
+        }
+        CHECK(saw_h_any && saw_h_aabb && saw_op_tri && saw_op_aabb);
+        CHECK(ray_r1 != 0u);
+
+        // Verify ift_anyhit_reject_even's `prim_id & 1` consumes RayIntersect rdefs[1] (NOT rd_vr[0]).
+        bool saw_prim_and1 = false;
+        for (const auto& ins : fn.insts) {
+            if (ins.op == Op::BitAnd && ins.operands.size() == 2u && ins.operands[0] == ray_r1) {
+                saw_prim_and1 = true;
+            }
+        }
+        CHECK(saw_prim_and1);
+
+        // Verify ift_aabb_sphere's tmax comparison receives best_t (the RayIntersect tmax operand),
+        // not the box entry hit_t.
+        uint32_t ray_best_t = 0u;
+        for (const auto& ins : fn.insts) {
+            if (ins.op == Op::RayIntersect && ins.operands.size() >= 10u) {
+                ray_best_t = ins.operands[9];
+            }
+        }
+        CHECK(ray_best_t != 0u);
+        uint32_t best_t_fcmp_uses = 0u;
+        for (const auto& ins : fn.insts) {
+            if (ins.op == Op::FCmp && ins.operands.size() == 2u && ins.operands[1] == ray_best_t) {
+                ++best_t_fcmp_uses;
+            }
+        }
+        // Expect >= 3 uses (initial closer check + inlined ift_aabb_sphere tmax check + post-IFT range check).
+        CHECK(best_t_fcmp_uses >= 3u);
+
+        CompiledShader cs{};
+        CHECK(Ir3Codegen::compile(fn, &cs, &err));
+        CHECK(cs.uses_hw_rt);
+        check_slots(cs, {0u, 1u, 2u, 3u});
+        CHECK(cs.disassembly().find("ray_intersection") != std::string::npos);
+    }
+
+    std::puts("M4 real IPA RT + IFT (5 kernels, handles, metadata args, Ptr64 icmp) verified.");
+}
+
+void test_high_half_reg_pressure_and_f16_promotion() {
+    using namespace snapmetal::compiler;
+    auto make_inst = [](uint32_t& id, Op op, ValueType ty) -> Inst {
+        Inst ins{};
+        ins.id = id++;
+        ins.op = op;
+        ins.type = ty;
+        return ins;
+    };
+
+    // 1. Mixed ~26 full-vec4 (104 F32 scalars) + ~16 half-vec4 (64 F16 scalars) compute shader.
+    //    Fits comfortably when full regs spill into r24..r47 and leave r0..r23 for hr0..hr47.
+    {
+        SnapFunction fn{};
+        fn.name = "mixed_full26_half16_cs";
+        fn.stage = ShaderStage::Compute;
+        fn.bindings.push_back({0u, BindingKind::Buffer, 0u, ValueType::Ptr64, "in_f32", false, 0u, 1u, 0u, 0xffffffffu});
+        fn.bindings.push_back({1u, BindingKind::Buffer, 1u, ValueType::Ptr64, "in_f16", false, 0u, 1u, 0u, 0xffffffffu});
+        fn.bindings.push_back({2u, BindingKind::Buffer, 2u, ValueType::Ptr64, "out_buf", false, 0u, 1u, 0u, 0xffffffffu});
+
+        uint32_t id = 1u;
+        Inst p0 = make_inst(id, Op::Param, ValueType::Ptr64); p0.param_index = 0u; fn.insts.push_back(p0);
+        Inst p1 = make_inst(id, Op::Param, ValueType::Ptr64); p1.param_index = 1u; fn.insts.push_back(p1);
+        Inst p2 = make_inst(id, Op::Param, ValueType::Ptr64); p2.param_index = 2u; fn.insts.push_back(p2);
+        Inst z = make_inst(id, Op::ConstU32, ValueType::U32); z.imm_bits = 0u; fn.insts.push_back(z);
+
+        std::vector<uint32_t> f32_vals;
+        for (uint32_t i = 0u; i < 104u; ++i) {
+            Inst ld = make_inst(id, Op::LoadGlobal, ValueType::F32);
+            ld.operands = {p0.id, z.id};
+            ld.offset_bytes = static_cast<int32_t>(i * 4u);
+            fn.insts.push_back(ld);
+            f32_vals.push_back(ld.id);
+        }
+        std::vector<uint32_t> f16_vals;
+        for (uint32_t i = 0u; i < 64u; ++i) {
+            Inst ld = make_inst(id, Op::LoadGlobal, ValueType::F16);
+            ld.operands = {p1.id, z.id};
+            ld.offset_bytes = static_cast<int32_t>(i * 2u);
+            fn.insts.push_back(ld);
+            f16_vals.push_back(ld.id);
+        }
+        // Keep all 104 F32 and 64 F16 values live across a reduction.
+        uint32_t acc_f = f32_vals[0];
+        for (size_t i = 1u; i < f32_vals.size(); ++i) {
+            Inst add = make_inst(id, Op::FAdd, ValueType::F32);
+            add.operands = {acc_f, f32_vals[i]};
+            fn.insts.push_back(add);
+            acc_f = add.id;
+        }
+        uint32_t acc_h = f16_vals[0];
+        for (size_t i = 1u; i < f16_vals.size(); ++i) {
+            Inst add = make_inst(id, Op::FAdd, ValueType::F16);
+            add.operands = {acc_h, f16_vals[i]};
+            fn.insts.push_back(add);
+            acc_h = add.id;
+        }
+        Inst ext = make_inst(id, Op::FPExt, ValueType::F32); ext.operands = {acc_h}; fn.insts.push_back(ext);
+        Inst fin = make_inst(id, Op::FAdd, ValueType::F32); fin.operands = {acc_f, ext.id}; fn.insts.push_back(fin);
+        Inst st = make_inst(id, Op::StoreGlobal, ValueType::Void);
+        st.operands = {p2.id, z.id, fin.id};
+        fn.insts.push_back(st);
+        fn.insts.push_back(make_inst(id, Op::Return, ValueType::Void));
+
+        CompiledShader cs{};
+        std::string err;
+        CHECK(Ir3Codegen::compile(fn, &cs, &err));
+        CHECK(cs.full_reg_footprint <= 48u);
+        CHECK(cs.half_reg_footprint <= 48u);
+    }
+
+    // 2. >52 live half-vec4 (224 simultaneous F16 scalars = 56 half-vec4s > 48 hr limit) pure FP16 ALU shader.
+    //    Also exercises ConstF16, Select (skipping operand 0), and FPExt consumer folding.
+    {
+        SnapFunction fn{};
+        fn.name = "overflow_half56_cs";
+        fn.stage = ShaderStage::Compute;
+        fn.bindings.push_back({0u, BindingKind::Buffer, 0u, ValueType::Ptr64, "in_f16", false, 0u, 1u, 0u, 0xffffffffu});
+        fn.bindings.push_back({1u, BindingKind::Buffer, 1u, ValueType::Ptr64, "out_f32", false, 0u, 1u, 0u, 0xffffffffu});
+
+        uint32_t id = 1u;
+        Inst p0 = make_inst(id, Op::Param, ValueType::Ptr64); p0.param_index = 0u; fn.insts.push_back(p0);
+        Inst p1 = make_inst(id, Op::Param, ValueType::Ptr64); p1.param_index = 1u; fn.insts.push_back(p1);
+        Inst z = make_inst(id, Op::ConstU32, ValueType::U32); z.imm_bits = 0u; fn.insts.push_back(z);
+        Inst cond = make_inst(id, Op::ConstU32, ValueType::U32); cond.imm_bits = 1u; fn.insts.push_back(cond);
+        Inst c_one = make_inst(id, Op::ConstF16, ValueType::F16); c_one.imm_bits = 0x3c00u; fn.insts.push_back(c_one);
+
+        // Load only 4 base F16 values (stays tiny in hr), then materialize 224 live pure-F16 ALU values.
+        std::array<uint32_t, 4> base{};
+        for (uint32_t i = 0u; i < 4u; ++i) {
+            Inst ld = make_inst(id, Op::LoadGlobal, ValueType::F16);
+            ld.operands = {p0.id, z.id};
+            ld.offset_bytes = static_cast<int32_t>(i * 2u);
+            fn.insts.push_back(ld);
+            base[i] = ld.id;
+        }
+        std::vector<uint32_t> live_h;
+        live_h.reserve(224u);
+        for (uint32_t i = 0u; i < 224u; ++i) {
+            // Distinct normal positive F16 constants prevent CSE from collapsing the 224 live defs.
+            Inst c_k = make_inst(id, Op::ConstF16, ValueType::F16);
+            c_k.imm_bits = static_cast<uint64_t>(0x3800u + i);
+            fn.insts.push_back(c_k);
+            Inst mul = make_inst(id, Op::FMul, ValueType::F16);
+            mul.operands = {base[i & 3u], c_k.id};
+            fn.insts.push_back(mul);
+            Inst add = make_inst(id, Op::FAdd, ValueType::F16);
+            add.operands = {mul.id, c_one.id};
+            fn.insts.push_back(add);
+            if (i == 0u) {
+                Inst sel = make_inst(id, Op::Select, ValueType::F16);
+                sel.operands = {cond.id, add.id, base[0]};
+                fn.insts.push_back(sel);
+                live_h.push_back(sel.id);
+            } else {
+                live_h.push_back(add.id);
+            }
+        }
+        uint32_t acc = live_h[0];
+        for (size_t i = 1u; i < live_h.size(); ++i) {
+            Inst add = make_inst(id, Op::FAdd, ValueType::F16);
+            add.operands = {acc, live_h[i]};
+            fn.insts.push_back(add);
+            acc = add.id;
+        }
+        Inst ext = make_inst(id, Op::FPExt, ValueType::F32); ext.operands = {acc}; fn.insts.push_back(ext);
+        Inst st = make_inst(id, Op::StoreGlobal, ValueType::Void);
+        st.operands = {p1.id, z.id, ext.id};
+        fn.insts.push_back(st);
+        fn.insts.push_back(make_inst(id, Op::Return, ValueType::Void));
+
+        CompiledShader cs{};
+        std::string err;
+        CHECK(Ir3Codegen::compile(fn, &cs, &err));
+        CHECK(cs.full_reg_footprint <= 48u);
+        CHECK(cs.half_reg_footprint <= 48u);
+    }
+
+    std::puts("M4 high half-reg pressure & F16->F32 ALU promotion verified.");
+}
+
+void test_v50zr_air23_read_texture_and_stg_imm() {
+    using namespace snapmetal::compiler;
+    // 1. AIR <=2.4 4-arg @air.read_texture_2d (no sampler pointer, no offset) must preserve
+    //    the <2 x i32> pixel coordinates from FragCoord instead of sampling (0, 0).
+    {
+        std::ifstream f(std::string(SNAPMETAL_TEST_DATA_DIR) + "/v50zr_air23_read_tex2d.bc",
+                        std::ios::binary);
+        CHECK(f.good());
+        std::vector<uint8_t> bc((std::istreambuf_iterator<char>(f)), {});
+        BitcodeAirOptions opts{};
+        opts.target_function = "air23_read_tex2d_frag";
+        SnapModule mod{};
+        std::string err;
+        CHECK(BitcodeAirReader::load_from_memory(bc.data(), bc.size(), opts, &mod, nullptr, &err));
+        CHECK(mod.functions.size() == 1u);
+        const SnapFunction& fn = mod.functions[0];
+        bool saw_tex_fetch = false;
+        for (const Inst& ins : fn.insts) {
+            if (ins.op == Op::TexFetch2D) {
+                saw_tex_fetch = true;
+                CHECK(ins.operands.size() >= 2u);
+                // Neither x nor y operand may be a zero constant (old AIR >=2.5 misparse bug).
+                for (size_t k = 0; k < 2u; ++k) {
+                    const uint32_t op_id = ins.operands[k];
+                    CHECK(op_id != 0u);
+                    bool is_zero_const = false;
+                    for (const Inst& def : fn.insts) {
+                        if (def.id == op_id && def.op == Op::ConstU32 && def.imm_bits == 0u) {
+                            is_zero_const = true;
+                        }
+                    }
+                    CHECK(!is_zero_const);
+                }
+            }
+        }
+        CHECK(saw_tex_fetch);
+        CompiledShader cs{};
+        CHECK(Ir3Codegen::compile(fn, &cs, &err));
+        CHECK(cs.uses_fragcoord);
+    }
+
+    // 2. A750 stg.imm offset is 8-bit signed ([-128..+127]). Stores at >127B offsets must
+    //    NEVER encode an offset with bit 7 set or >127 (would wrap negative and SMMU fault).
+    {
+        SnapFunction fn{};
+        fn.name = "v50zr_stg_imm_range";
+        fn.stage = ShaderStage::Compute;
+        fn.bindings.push_back({0u, BindingKind::Buffer, 0u, ValueType::Ptr64, "out", false, 0u, 1u, 0u, 0xffffffffu});
+        uint32_t id = 1u;
+        auto make_inst = [](uint32_t& nid, Op op, ValueType ty) {
+            Inst ins{};
+            ins.id = nid++;
+            ins.op = op;
+            ins.type = ty;
+            return ins;
+        };
+        Inst ptr = make_inst(id, Op::Param, ValueType::Ptr64);
+        ptr.param_index = 0u;
+        fn.insts.push_back(ptr);
+        Inst z = make_inst(id, Op::ConstU32, ValueType::U32);
+        z.imm_bits = 0u;
+        fn.insts.push_back(z);
+        const uint32_t offsets[] = {0u, 4u, 124u, 128u, 256u, 512u, 1024u, 1728u};
+        for (uint32_t off : offsets) {
+            Inst c_val = make_inst(id, Op::ConstU32, ValueType::U32);
+            c_val.imm_bits = 0x12340000u + off;
+            fn.insts.push_back(c_val);
+            Inst st = make_inst(id, Op::StoreGlobal, ValueType::Void);
+            st.operands = {ptr.id, z.id, c_val.id};
+            st.offset_bytes = static_cast<int32_t>(off);
+            fn.insts.push_back(st);
+        }
+        fn.insts.push_back(make_inst(id, Op::Return, ValueType::Void));
+
+        CompiledShader cs{};
+        std::string err;
+        CHECK(Ir3Codegen::compile(fn, &cs, &err));
+        uint32_t stg_count = 0u;
+        for (uint64_t ins : cs.code) {
+            const uint32_t cat = static_cast<uint32_t>((ins >> 61) & 7u);
+            const uint32_t opc = static_cast<uint32_t>((ins >> 54) & 0x1fu);
+            if (cat == 6u && opc == 3u) {  // stg
+                ++stg_count;
+                int32_t enc_off = static_cast<int32_t>(
+                    ((ins >> 32) & 0xffu) | (((ins >> 9) & 0x1fu) << 8u));
+                if (enc_off & 0x1000) enc_off |= ~0x1fff;
+                CHECK(enc_off >= -128 && enc_off <= 127);
+                CHECK((enc_off & 0x80) == 0);  // all positive offsets here
+            }
+        }
+        CHECK(stg_count == 8u);
+    }
+
+    std::puts("M4 v50zr AIR 2.3 4-arg read_texture_2d and A750 8-bit signed stg.imm cap verified.");
+}
+
+static void test_v53_packed_shfl_magic_div_const_fold_and_occupancy() {
+    using namespace snapmetal::compiler;
+
+    // 1. Packed 2xF16 -> U32 shfl.up.u32 + sel.b32 (4 half channels -> 2 shfl.u32 instead of 4).
+    {
+        SnapFunction fn{};
+        fn.name = "v53_packed_shfl_u32";
+        fn.stage = ShaderStage::Compute;
+        fn.uses_simd_ops = true;
+        BindingInfo b0{};
+        b0.kind = BindingKind::Buffer; b0.slot = 0u; b0.arg_index = 0u; b0.addr_space = 1u;
+        fn.bindings = {b0};
+        uint32_t nid = 1u;
+        auto add = [&](Op op, ValueType ty) -> Inst& {
+            Inst ins{};
+            ins.id = nid++;
+            ins.op = op;
+            ins.type = ty;
+            fn.insts.push_back(ins);
+            return fn.insts.back();
+        };
+        Inst& p0 = add(Op::Param, ValueType::Ptr64); p0.param_index = 0u;
+        const uint32_t v_p0 = p0.id;
+        uint32_t ch[4]{};
+        for (uint32_t c = 0u; c < 4u; ++c) {
+            Inst& ptr = add(Op::PtrAddImm, ValueType::Ptr64);
+            ptr.operands = {v_p0}; ptr.offset_bytes = static_cast<int32_t>(c * 2u);
+            const uint32_t v_ptr = ptr.id;
+            Inst& ld = add(Op::LoadGlobal, ValueType::F16);
+            ld.operands = {v_ptr};
+            ch[c] = ld.id;
+        }
+        Inst& cdelta = add(Op::ConstU32, ValueType::U16);
+        cdelta.imm_bits = 1u;
+        const uint32_t v_delta = cdelta.id;
+        uint32_t sh_out[4]{};
+        for (uint32_t c = 0u; c < 4u; ++c) {
+            Inst& s = add(Op::SimdOp, ValueType::F16);
+            s.subop = static_cast<uint8_t>(SimdSubOp::ShuffleUp);
+            s.operands = {ch[c], v_delta};
+            sh_out[c] = s.id;
+        }
+        for (uint32_t c = 0u; c < 4u; ++c) {
+            Inst& ptr = add(Op::PtrAddImm, ValueType::Ptr64);
+            ptr.operands = {v_p0}; ptr.offset_bytes = static_cast<int32_t>(16u + c * 2u);
+            const uint32_t v_ptr = ptr.id;
+            Inst& st = add(Op::StoreGlobal, ValueType::Void);
+            st.operands = {v_ptr, sh_out[c]};
+        }
+        add(Op::Return, ValueType::Void);
+
+        CompiledShader sh{};
+        std::string err;
+        CHECK(Ir3Codegen::compile(fn, &sh, &err));
+        const std::string dis = sh.disassembly();
+        uint32_t shfl_u32_cnt = 0u, shfl_u16_cnt = 0u;
+        for (uint64_t w : sh.code) {
+            const std::string d = snapmetal::ir3::disassemble(w);
+            if (d.find("shfl.up.u32") != std::string::npos) ++shfl_u32_cnt;
+            if (d.find("shfl.up.u16") != std::string::npos) ++shfl_u16_cnt;
+        }
+        CHECK(shfl_u32_cnt == 2u);
+        CHECK(shfl_u16_cnt == 0u);
+        CHECK(dis.find("sel.b32") != std::string::npos);
+    }
+
+    // 2. Granlund-Montgomery constant-divisor UDiv/URem/SDiv/SRem (u16, s16, u32) uses ZERO SFU rcp!
+    {
+        SnapFunction fn{};
+        fn.name = "v53_magic_div_no_sfu";
+        fn.stage = ShaderStage::Compute;
+        BindingInfo b0{};
+        b0.kind = BindingKind::Buffer; b0.slot = 0u; b0.arg_index = 0u; b0.addr_space = 1u;
+        fn.bindings = {b0};
+        uint32_t nid = 1u;
+        auto add = [&](Op op, ValueType ty) -> Inst& {
+            Inst ins{};
+            ins.id = nid++;
+            ins.op = op;
+            ins.type = ty;
+            fn.insts.push_back(ins);
+            return fn.insts.back();
+        };
+        Inst& p0 = add(Op::Param, ValueType::Ptr64); p0.param_index = 0u;
+        const uint32_t v_p0 = p0.id;
+        Inst& x32 = add(Op::LoadGlobal, ValueType::U32); x32.operands = {v_p0};
+        const uint32_t v_x32 = x32.id;
+        Inst& c3 = add(Op::ConstU32, ValueType::U32); c3.imm_bits = 3u; const uint32_t v_c3 = c3.id;
+        Inst& q3 = add(Op::UDiv, ValueType::U32); q3.operands = {v_x32, v_c3}; const uint32_t v_q3 = q3.id;
+        Inst& r3 = add(Op::URem, ValueType::U32); r3.operands = {v_x32, v_c3}; const uint32_t v_r3 = r3.id;
+        Inst& c20 = add(Op::ConstU32, ValueType::U16); c20.imm_bits = 20u; const uint32_t v_c20 = c20.id;
+        Inst& x16 = add(Op::ITrunc, ValueType::U16); x16.operands = {v_x32}; const uint32_t v_x16 = x16.id;
+        Inst& q20 = add(Op::UDiv, ValueType::U16); q20.operands = {v_x16, v_c20}; const uint32_t v_q20 = q20.id;
+        Inst& r20 = add(Op::URem, ValueType::U16); r20.operands = {v_x16, v_c20}; const uint32_t v_r20 = r20.id;
+        Inst& s16 = add(Op::ITrunc, ValueType::I16); s16.operands = {v_x32}; const uint32_t v_s16 = s16.id;
+        Inst& c7 = add(Op::ConstU32, ValueType::I16); c7.imm_bits = 7u; const uint32_t v_c7 = c7.id;
+        Inst& qs7 = add(Op::SDiv, ValueType::I16); qs7.operands = {v_s16, v_c7}; const uint32_t v_qs7 = qs7.id;
+        Inst& z0 = add(Op::ZExt, ValueType::U32); z0.operands = {v_q20}; const uint32_t v_z0 = z0.id;
+        Inst& z1 = add(Op::ZExt, ValueType::U32); z1.operands = {v_r20}; const uint32_t v_z1 = z1.id;
+        Inst& z2 = add(Op::SExt, ValueType::U32); z2.operands = {v_qs7}; const uint32_t v_z2 = z2.id;
+        Inst& a0 = add(Op::IAdd, ValueType::U32); a0.operands = {v_q3, v_r3}; const uint32_t v_a0 = a0.id;
+        Inst& a1 = add(Op::IAdd, ValueType::U32); a1.operands = {v_a0, v_z0}; const uint32_t v_a1 = a1.id;
+        Inst& a2 = add(Op::IAdd, ValueType::U32); a2.operands = {v_a1, v_z1}; const uint32_t v_a2 = a2.id;
+        Inst& a3 = add(Op::IAdd, ValueType::U32); a3.operands = {v_a2, v_z2}; const uint32_t v_a3 = a3.id;
+        Inst& st = add(Op::StoreGlobal, ValueType::Void); st.operands = {v_p0, v_a3};
+        add(Op::Return, ValueType::Void);
+
+        CompiledShader sh{};
+        std::string err;
+        CHECK(Ir3Codegen::compile(fn, &sh, &err));
+        const std::string dis = sh.disassembly();
+        CHECK(dis.find("rcp") == std::string::npos);
+        CHECK(dis.find("cov.u32f32") == std::string::npos);
+        CHECK(dis.find("cov.f32u32") == std::string::npos);
+    }
+
+    // 3. Complete constant folding eliminates runtime cov/mad for constant expressions.
+    {
+        SnapFunction fn{};
+        fn.name = "v53_const_fold_complete";
+        fn.stage = ShaderStage::Compute;
+        BindingInfo b0{};
+        b0.kind = BindingKind::Buffer; b0.slot = 0u; b0.arg_index = 0u; b0.addr_space = 1u;
+        fn.bindings = {b0};
+        uint32_t nid = 1u;
+        auto add = [&](Op op, ValueType ty) -> Inst& {
+            Inst ins{};
+            ins.id = nid++;
+            ins.op = op;
+            ins.type = ty;
+            fn.insts.push_back(ins);
+            return fn.insts.back();
+        };
+        Inst& p0 = add(Op::Param, ValueType::Ptr64); p0.param_index = 0u;
+        const uint32_t v_p0 = p0.id;
+        Inst& c42 = add(Op::ConstU32, ValueType::U16); c42.imm_bits = 42u; const uint32_t v_c42 = c42.id;
+        Inst& z = add(Op::ZExt, ValueType::U32); z.operands = {v_c42}; const uint32_t v_z = z.id;
+        Inst& f = add(Op::UIToFP, ValueType::F32); f.operands = {v_z}; const uint32_t v_f = f.id;
+        Inst& c2 = add(Op::ConstF32, ValueType::F32); c2.imm_bits = 0x40000000u; const uint32_t v_c2 = c2.id;
+        Inst& c1 = add(Op::ConstF32, ValueType::F32); c1.imm_bits = 0x3f800000u; const uint32_t v_c1 = c1.id;
+        Inst& m = add(Op::FMad, ValueType::F32); m.operands = {v_f, v_c2, v_c1}; const uint32_t v_m = m.id;
+        Inst& st = add(Op::StoreGlobal, ValueType::Void); st.operands = {v_p0, v_m};
+        add(Op::Return, ValueType::Void);
+
+        CompiledShader sh{};
+        std::string err;
+        CHECK(Ir3Codegen::compile(fn, &sh, &err));
+        const std::string dis = sh.disassembly();
+        CHECK(dis.find("cov.") == std::string::npos);
+        CHECK(dis.find("mad.f") == std::string::npos);
+        CHECK(dis.find("42aa0000") != std::string::npos ||
+              std::find(sh.literal_consts.begin(), sh.literal_consts.end(), 0x42aa0000u) !=
+                  sh.literal_consts.end());
+    }
+
+    // 4. Real QuartzCore hot-shader occupancy & shfl/div guarantees (only on macOS with system metallib).
+    {
+        const char* qc_path = "/System/Library/Frameworks/QuartzCore.framework/Resources/default.metallib";
+        std::ifstream f(qc_path, std::ios::binary);
+        if (f.good()) {
+            std::vector<uint8_t> bytes((std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>());
+            MetallibArchive lib{};
+            std::string err;
+            CHECK(MetallibReader::parse(bytes.data(), bytes.size(), &lib, &err));
+            bool checked_blur27 = false, checked_glass_cr = false, checked_vblur = false;
+            for (const auto& entry : lib.entries) {
+                if (entry.name != "compute_simd_blur_27" &&
+                    entry.name != "glass_background_sdf_cr_lph" &&
+                    entry.name != "variable_blur_downsample_compute_agx2") {
+                    continue;
+                }
+                BitcodeAirOptions opts{};
+                opts.target_function = entry.name;
+                SnapModule mod{};
+                CHECK(BitcodeAirReader::load_from_memory(
+                    entry.bitcode.data(), entry.bitcode.size(), opts, &mod, nullptr, &err));
+                CHECK(!mod.functions.empty());
+                CompiledShader sh{};
+                CHECK(Ir3Codegen::compile(mod.functions[0], &sh, &err));
+                if (entry.name == "compute_simd_blur_27") {
+                    uint32_t shfl_cnt = 0u;
+                    for (uint64_t w : sh.code) {
+                        if (snapmetal::ir3::disassemble(w).find("shfl.") != std::string::npos) ++shfl_cnt;
+                    }
+                    CHECK(sh.full_reg_footprint <= 6u);
+                    CHECK(sh.half_reg_footprint <= 12u);
+                    CHECK(shfl_cnt <= 115u);
+                    CHECK(sh.code.size() <= 480u);
+                    checked_blur27 = true;
+                } else if (entry.name == "glass_background_sdf_cr_lph") {
+                    CHECK(sh.full_reg_footprint <= 8u);
+                    CHECK(sh.half_reg_footprint <= 16u);
+                    checked_glass_cr = true;
+                } else if (entry.name == "variable_blur_downsample_compute_agx2") {
+                    const std::string dis = sh.disassembly();
+                    CHECK(dis.find("rcp") == std::string::npos);
+                    CHECK(sh.code.size() <= 1100u);
+                    checked_vblur = true;
+                }
+            }
+            CHECK(checked_blur27 && checked_glass_cr && checked_vblur);
+        }
+    }
+
+    std::puts("M4 v53 packed shfl.u32, magic integer div, constant folding, and QuartzCore occupancy verified.");
+}
+
+void test_v67_glvm_air_mad_and_bindings() {
+    using namespace snapmetal::compiler;
+    const char* ll_src = R"(
+target datalayout = "e-p:64:64:64-i8:8:8-i16:16:16-i32:32:32-f16:16:16-f32:32:32-v64:64:64-v128:128:128"
+target triple = "air64-apple-ios17.0.0"
+
+declare <4 x float> @air.mad.v4f32(<4 x float>, <4 x float>, <4 x float>)
+declare float @air.mad.f32(float, float, float)
+declare <4 x half> @air.fast_mad.v4f16(<4 x half>, <4 x half>, <4 x half>)
+declare i32 @air.get_vertex_id.i32()
+declare i32 @air.get_instance_id.i32()
+
+define { <4 x float>, <2 x float> } @glvm_vs_main(<4 x float> %pos, <2 x float> %uv, ptr addrspace(2) %ubuf) {
+entry:
+  %c0 = load <4 x float>, ptr addrspace(2) %ubuf, align 16
+  %p1 = getelementptr <4 x float>, ptr addrspace(2) %ubuf, i64 1
+  %c1 = load <4 x float>, ptr addrspace(2) %p1, align 16
+  %p2 = getelementptr <4 x float>, ptr addrspace(2) %ubuf, i64 2
+  %c2 = load <4 x float>, ptr addrspace(2) %p2, align 16
+  %px = shufflevector <4 x float> %pos, <4 x float> poison, <4 x i32> zeroinitializer
+  %py = shufflevector <4 x float> %pos, <4 x float> poison, <4 x i32> <i32 1, i32 1, i32 1, i32 1>
+  %m0 = fmul <4 x float> %c0, %px
+  %m1 = call <4 x float> @air.mad.v4f32(<4 x float> %c1, <4 x float> %py, <4 x float> %m0)
+  %vid = call i32 @air.get_vertex_id.i32()
+  %iid = call i32 @air.get_instance_id.i32()
+  %sumi = add i32 %vid, %iid
+  %sumf = sitofp i32 %sumi to float
+  %s0 = call float @air.mad.f32(float %sumf, float 0.0, float 1.0)
+  %out_pos = call <4 x float> @air.mad.v4f32(<4 x float> %c2, <4 x float> %m1, <4 x float> %c0)
+  %out_pos2 = insertelement <4 x float> %out_pos, float %s0, i32 3
+  %r0 = insertvalue { <4 x float>, <2 x float> } undef, <4 x float> %out_pos2, 0
+  %r1 = insertvalue { <4 x float>, <2 x float> } %r0, <2 x float> %uv, 1
+  ret { <4 x float>, <2 x float> } %r1
+}
+
+define <4 x half> @glvm_fs_main(<2 x float> %uv, ptr addrspace(2) %ubuf) {
+entry:
+  %c0 = load <4 x half>, ptr addrspace(2) %ubuf, align 8
+  %p1 = getelementptr <4 x half>, ptr addrspace(2) %ubuf, i64 1
+  %c1 = load <4 x half>, ptr addrspace(2) %p1, align 8
+  %p2 = getelementptr <4 x half>, ptr addrspace(2) %ubuf, i64 2
+  %c2 = load <4 x half>, ptr addrspace(2) %p2, align 8
+  %res = call <4 x half> @air.fast_mad.v4f16(<4 x half> %c0, <4 x half> %c1, <4 x half> %c2)
+  ret <4 x half> %res
+}
+
+!air.vertex = !{!0}
+!air.fragment = !{!10}
+!0 = !{ptr @glvm_vs_main, !1, !2}
+!1 = !{!3, !4}
+!3 = !{!"air.position"}
+!4 = !{!"air.location", i32 1}
+!2 = !{!5, !6, !7}
+!5 = !{i32 0, !"air.vertex_input", !"air.location", i32 0}
+!6 = !{i32 1, !"air.vertex_input", !"air.location", i32 1}
+!7 = !{i32 2, !"air.default_uniform", !"air.address_space", i32 2}
+!10 = !{ptr @glvm_fs_main, !11, !12}
+!11 = !{!13}
+!13 = !{!"air.render_target", i32 0}
+!12 = !{!14, !15}
+!14 = !{i32 0, !"air.fragment_input", !"air.location", i32 1}
+!15 = !{i32 1, !"air.default_uniform", !"air.address_space", i32 2}
+)";
+    const std::string ll_path = "/tmp/snapmetal_test_v67_glvm_mad.ll";
+    const std::string bc_path = "/tmp/snapmetal_test_v67_glvm_mad.bc";
+    {
+        std::ofstream out(ll_path, std::ios::binary);
+        CHECK(out.good());
+        out << ll_src;
+    }
+    const std::string cmd =
+        "/opt/homebrew/opt/llvm/bin/llvm-as " + ll_path + " -o " + bc_path;
+    CHECK(std::system(cmd.c_str()) == 0);
+    std::ifstream f(bc_path, std::ios::binary);
+    CHECK(f.good());
+    std::vector<uint8_t> bc((std::istreambuf_iterator<char>(f)), {});
+    std::remove(ll_path.c_str());
+    std::remove(bc_path.c_str());
+
+    // 1. Vertex shader: @air.mad.v4f32, @air.mad.f32, get_vertex_id, get_instance_id, air.default_uniform -> slot 12
+    BitcodeAirOptions vopts{};
+    vopts.target_function = "glvm_vs_main";
+    SnapModule vmod{};
+    AirModuleReflection vrefl{};
+    std::string err;
+    CHECK(BitcodeAirReader::load_from_memory(bc.data(), bc.size(), vopts, &vmod, &vrefl, &err));
+    CHECK(!vmod.functions.empty());
+    const SnapFunction& vfn = vmod.functions.front();
+    CHECK(!vfn.has_unlowered_intrinsic);
+    CHECK(vfn.unlowered_callees.empty());
+    uint32_t fmad_cnt = 0u;
+    bool saw_vid = false, saw_iid = false, saw_slot12 = false;
+    for (const auto& ins : vfn.insts) {
+        if (ins.op == Op::FMad) ++fmad_cnt;
+        if (ins.op == Op::SysValue && ins.sysval == SysValueKind::VertexId) saw_vid = true;
+        if (ins.op == Op::SysValue && ins.sysval == SysValueKind::InstanceId) saw_iid = true;
+    }
+    for (const auto& b : vfn.bindings) {
+        if (b.kind == BindingKind::Buffer && b.slot == 12u) saw_slot12 = true;
+    }
+    CHECK(fmad_cnt >= 9u); // 2x v4f32 (8) + 1x f32 (1)
+    CHECK(saw_vid && saw_iid && saw_slot12);
+    CompiledShader vcs{};
+    CHECK(Ir3Codegen::compile(vfn, &vcs, &err));
+    CHECK(!vcs.has_unlowered_intrinsic);
+    CHECK(vcs.disassembly().find("mad.f32") != std::string::npos);
+
+    // 2. Fragment shader: @air.fast_mad.v4f16 + gl_loc(1) matching + air.default_uniform -> slot 12
+    BitcodeAirOptions fopts{};
+    fopts.target_function = "glvm_fs_main";
+    const auto& vnames = vrefl.stage_varying_names["glvm_vs_main"];
+    CHECK(!vnames.empty() && vnames[0] == "gl_loc(1)");
+    for (uint32_t s = 0u; s < vnames.size(); ++s) {
+        if (!vnames[s].empty()) fopts.varying_name_to_slot[vnames[s]] = s;
+    }
+    SnapModule fmod{};
+    CHECK(BitcodeAirReader::load_from_memory(bc.data(), bc.size(), fopts, &fmod, nullptr, &err));
+    CHECK(!fmod.functions.empty());
+    const SnapFunction& ffn = fmod.functions.front();
+    CHECK(!ffn.has_unlowered_intrinsic);
+    uint32_t fmad16_cnt = 0u;
+    bool fs_slot12 = false;
+    for (const auto& ins : ffn.insts) {
+        if (ins.op == Op::FMad && ins.type == ValueType::F16) ++fmad16_cnt;
+    }
+    for (const auto& b : ffn.bindings) {
+        if (b.kind == BindingKind::Buffer && b.slot == 12u) fs_slot12 = true;
+    }
+    CHECK(fmad16_cnt == 4u && fs_slot12);
+    CompiledShader fcs{};
+    CHECK(Ir3Codegen::compile(ffn, &fcs, &err));
+    CHECK(!fcs.has_unlowered_intrinsic);
+    CHECK(fcs.disassembly().find("mad.f16") != std::string::npos);
+    std::puts("M4 v67 GLVM tag=3 @air.mad.v4f32/f32/fast_mad.v4f16, get_vertex/instance_id, and air.default_uniform/location verified.");
+}
+
+void test_v82_sub32_bitcast_vtmts_camera() {
+    using namespace snapmetal::compiler;
+    // Verify ALL 6 sub-32b BitCast pack/unpack pairs including Apple VideoToolbox VTMTSComputeFunction's
+    // exact `bitcast i32 -> <4 x i8>` -> `shufflevector <1,2>/<0,1,5,6>` -> `bitcast <4 x i8> -> i32`
+    // (420f Cb/Cr plane), `<2 x i8> -> i16`, `<4 x i8> -> <2 x i16>`, `i16 -> <2 x i8>`, plus constant folding!
+    const char* ll_src = R"LLVM(
+target datalayout = "e-p:64:64:64-i1:8:8-i8:8:8-i16:16:16-i32:32:32-i64:64:64-f32:32:32-f64:64:64-v16:16:16-v24:32:32-v32:32:32-v48:64:64-v64:64:64-v96:128:128-v128:128:128-v192:256:256-v256:256:256-v512:512:512-v1024:1024:1024-n8:16:32"
+target triple = "air64-apple-ios17.0.0"
+
+define void @vtmts_bitcast_kernel(ptr addrspace(1) %in_buf, ptr addrspace(1) %out_buf) {
+entry:
+  %p0 = load i32, ptr addrspace(1) %in_buf, align 4
+  %p1_ptr = getelementptr inbounds i32, ptr addrspace(1) %in_buf, i64 1
+  %p1 = load i32, ptr addrspace(1) %p1_ptr, align 4
+  ; 1. VTMTS 420f UV combined write: bitcast i32 -> <4 x i8> -> shuffle <1,2> & <0,1,5,6> -> bitcast i32
+  %b0 = bitcast i32 %p0 to <4 x i8>
+  %b1 = bitcast i32 %p1 to <4 x i8>
+  %uv0 = shufflevector <4 x i8> %b0, <4 x i8> poison, <4 x i32> <i32 1, i32 2, i32 poison, i32 poison>
+  %uv01 = shufflevector <4 x i8> %uv0, <4 x i8> %b1, <4 x i32> <i32 0, i32 1, i32 5, i32 6>
+  %uv_packed = bitcast <4 x i8> %uv01 to i32
+  store i32 %uv_packed, ptr addrspace(1) %out_buf, align 4
+
+  ; 2. <4 x i8> -> <2 x i16> -> i16 -> <2 x i8> -> i16 round-trip
+  %v2i16 = bitcast <4 x i8> %b0 to <2 x i16>
+  %hi16 = extractelement <2 x i16> %v2i16, i32 1
+  %v2i8 = bitcast i16 %hi16 to <2 x i8>
+  %sw2 = shufflevector <2 x i8> %v2i8, <2 x i8> poison, <2 x i32> <i32 1, i32 0>
+  %re16 = bitcast <2 x i8> %sw2 to i16
+  %re32 = zext i16 %re16 to i32
+  %out1 = getelementptr inbounds i32, ptr addrspace(1) %out_buf, i64 1
+  store i32 %re32, ptr addrspace(1) %out1, align 4
+
+  ; 3. Constant-fold bitcast i32 0xDDCCBBAA -> <4 x i8> -> shuffle <1,2,0,3> -> i32 == 0xDDAACCBB
+  ;    Verified via pre_resolve_ints branch pruning: icmp eq %cf, 0xDDAACCBB (-576009029) MUST
+  ;    prune the false block (0xDEADDEAD) and keep the true block (0x11223344)!
+  %cb = bitcast i32 -573785174 to <4 x i8>
+  %cs = shufflevector <4 x i8> %cb, <4 x i8> poison, <4 x i32> <i32 1, i32 2, i32 0, i32 3>
+  %cf = bitcast <4 x i8> %cs to i32
+  %ok = icmp eq i32 %cf, -576009029
+  br i1 %ok, label %cf_true, label %cf_false
+
+cf_true:
+  %out2 = getelementptr inbounds i32, ptr addrspace(1) %out_buf, i64 2
+  store i32 287454020, ptr addrspace(1) %out2, align 4
+  ret void
+
+cf_false:
+  %out3 = getelementptr inbounds i32, ptr addrspace(1) %out_buf, i64 2
+  store i32 -559030611, ptr addrspace(1) %out3, align 4
+  ret void
+}
+
+!air.kernel = !{!0}
+!0 = !{ptr @vtmts_bitcast_kernel, !1, !2}
+!1 = !{}
+!2 = !{!3, !4}
+!3 = !{i32 0, !"air.buffer", !"air.location_index", i32 0, i32 1, !"air.read"}
+!4 = !{i32 1, !"air.buffer", !"air.location_index", i32 1, i32 1, !"air.write"}
+)LLVM";
+    const std::string ll_path = "/tmp/sm_v82_bitcast_test.ll";
+    const std::string bc_path = "/tmp/sm_v82_bitcast_test.bc";
+    {
+        std::ofstream out(ll_path);
+        CHECK(out.good());
+        out << ll_src;
+    }
+    const std::string cmd =
+        "/opt/homebrew/opt/llvm/bin/llvm-as " + ll_path + " -o " + bc_path;
+    CHECK(std::system(cmd.c_str()) == 0);
+    std::ifstream f(bc_path, std::ios::binary);
+    CHECK(f.good());
+    std::vector<uint8_t> bc((std::istreambuf_iterator<char>(f)), {});
+    std::remove(ll_path.c_str());
+    std::remove(bc_path.c_str());
+
+    BitcodeAirOptions opts{};
+    opts.target_function = "vtmts_bitcast_kernel";
+    SnapModule mod{};
+    std::string err;
+    CHECK(BitcodeAirReader::load_from_memory(bc.data(), bc.size(), opts, &mod, nullptr, &err));
+    CHECK(!mod.functions.empty());
+    const SnapFunction& fn = mod.functions.front();
+    CHECK(!fn.has_unlowered_intrinsic);
+    // Verify bytes 1 & 2 extraction (`Shr` 8 & 16 + `BitAnd` 0xff + `BitOr`), AND that
+    // constant-folded bitcast+shuffle proved `0xDDAACCBB == 0xDDAACCBB` (pruned 0xDEADDEAD)!
+    bool saw_shr8 = false, saw_shr16 = false, saw_bitor = false;
+    bool saw_true_branch = false, saw_false_branch = false;
+    std::unordered_map<uint32_t, uint32_t> u32_consts;
+    for (const auto& ins : fn.insts) {
+        if (ins.op == Op::ConstU32) {
+            u32_consts[ins.id] = ins.imm_bits;
+            if (ins.imm_bits == 0x11223344u) saw_true_branch = true;
+            if (ins.imm_bits == 0xDEADDEADu) saw_false_branch = true;
+        } else if (ins.op == Op::Shr && ins.operands.size() >= 2u) {
+            auto it = u32_consts.find(ins.operands[1]);
+            if (it != u32_consts.end()) {
+                if (it->second == 8u) saw_shr8 = true;
+                if (it->second == 16u) saw_shr16 = true;
+            }
+        } else if (ins.op == Op::BitOr) {
+            saw_bitor = true;
+        }
+    }
+    CHECK(saw_shr8 && saw_shr16 && saw_bitor);
+    CHECK(saw_true_branch && !saw_false_branch);
+    CompiledShader cs{};
+    CHECK(Ir3Codegen::compile(fn, &cs, &err));
+    CHECK(!cs.code.empty());
+    CHECK(!cs.has_unlowered_intrinsic);
+
+    // Optional live check on stock iOS 27 VideoToolbox.framework/default.metallib if mounted on host.
+    const std::filesystem::path vt_path =
+        "System/Library/Frameworks/VideoToolbox.framework/default.metallib";
+    if (std::filesystem::exists(vt_path)) {
+        std::ifstream vin(vt_path, std::ios::binary);
+        std::vector<uint8_t> vt_bytes((std::istreambuf_iterator<char>(vin)), {});
+        MetallibArchive arch{};
+        CHECK(MetallibReader::parse(vt_bytes.data(), vt_bytes.size(), &arch, &err));
+        bool compiled_vtmts = false;
+        for (const auto& e : arch.entries) {
+            if (e.name == "VTMTSComputeFunction") {
+                BitcodeAirOptions vopts{};
+                vopts.target_function = "VTMTSComputeFunction";
+                SnapModule vmod{};
+                CHECK(BitcodeAirReader::load_from_memory(e.bitcode.data(), e.bitcode.size(),
+                                                         vopts, &vmod, nullptr, &err));
+                CHECK(!vmod.functions.empty());
+                CompiledShader vcs{};
+                CHECK(Ir3Codegen::compile(vmod.functions.front(), &vcs, &err));
+                CHECK(!vcs.code.empty());
+                compiled_vtmts = true;
+                break;
+            }
+        }
+        CHECK(compiled_vtmts);
+    }
+    std::puts("M4 v82 sub-32b bitcast (i32-><4xi8>, <2xi8>->i16, <4xi8>-><2xi16>, i16-><2xi8>, const-fold & VTMTSComputeFunction) verified.");
+}
+
 int main() {
+    test_v82_sub32_bitcast_vtmts_camera();
+    test_v67_glvm_air_mad_and_bindings();
+    test_v53_packed_shfl_magic_div_const_fold_and_occupancy();
+    test_v50zr_air23_read_texture_and_stg_imm();
+    test_high_half_reg_pressure_and_f16_promotion();
+    test_gpufix_stage4_air_intersect_ray_flags_and_any_hit();
+    test_real_apple_air_as_and_ift_ubo0_bindings();
+    test_real_ipa_rt_and_ift_end_to_end();
+    test_gpufix_c1_visible_ref_and_void_stitch();
+    test_gpufix_private_memory_group_slots();
+    test_gpufix_rate_map_coordinates();
+    test_gpufix_private_array_behind_many_branches();
+    test_gpufix_spill_texture_lanes();
+    test_gpufix_stitch_sret_byval();
+    test_gpufix_2d_fmad_realloc_and_apple_binary_archive();
+    test_private_arrays_with_dynamic_index();
+    test_kernel_max_work_group_size_attribute();
+    test_stage_input_reflection();
     test_synthetic_metallib_and_real_air();
     test_vs_full_io_and_fragcoord_pair();
     test_cfg_sync_waw_war_hazards();

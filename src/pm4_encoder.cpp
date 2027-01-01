@@ -74,7 +74,11 @@ bool Pm4Stream::emit_nop(uint16_t payload_dwords) noexcept {
 }
 
 bool Pm4Stream::emit_wait_for_idle() noexcept {
-    return emit_pkt7(a750::Pm4Opcode::CP_WAIT_FOR_IDLE, 0);
+    if (emit_pkt7(a750::Pm4Opcode::CP_WAIT_FOR_IDLE, 0)) {
+        ++wfi_count_;
+        return true;
+    }
+    return false;
 }
 
 bool Pm4Stream::emit_wait_for_me() noexcept {
@@ -97,6 +101,22 @@ bool Pm4Stream::emit_thread_control(a750::CpThread thread,
         (concurrent_bin_disable ? (1u << 27) : 0u) |
         (sync_threads ? (1u << 31) : 0u);
     emit_raw(word0);
+    return true;
+}
+
+bool Pm4Stream::emit_bv_br_count_ops(a750::PipeCountOp op, uint32_t br_offset) noexcept {
+    // Per Mesa Turnip tu_cmd_buffer.cc & adreno_pm4.xml: PIPE_SET_BR_OFFSET takes 2 payload
+    // dwords (op, br_offset); ClearBvBr / BrWaitForBv / BvWaitForBr take 1 payload dword.
+    const bool has_offset = (op == a750::PipeCountOp::SetBrOffset);
+    const uint16_t cnt = has_offset ? 2u : 1u;
+    if (!ensure_space(1u + cnt)) {
+        return false;
+    }
+    emit_pkt7(a750::Pm4Opcode::CP_BV_BR_COUNT_OPS, cnt);
+    emit_raw(static_cast<uint32_t>(op) & 0xfu);
+    if (has_offset) {
+        emit_raw(br_offset & 0xffffu);
+    }
     return true;
 }
 
@@ -195,6 +215,21 @@ bool Pm4Stream::emit_event_write7(a750::A7xxEvent event,
     if (write_enabled) {
         emit_u64(addr);
         emit_raw(payload);
+    }
+    if (event == a750::A7xxEvent::CacheInvalidate7) {
+        ++uche_inval_count_;
+    }
+    return true;
+}
+
+bool Pm4Stream::emit_event_write7_flags(a750::A7xxEvent event, uint32_t extra_w0_bits) noexcept {
+    if (!ensure_space(2u)) {
+        return false;
+    }
+    emit_pkt7(a750::Pm4Opcode::CP_EVENT_WRITE7, 1u);
+    emit_raw((static_cast<uint32_t>(event) & 0xffu) | extra_w0_bits);
+    if (event == a750::A7xxEvent::CacheInvalidate7) {
+        ++uche_inval_count_;
     }
     return true;
 }

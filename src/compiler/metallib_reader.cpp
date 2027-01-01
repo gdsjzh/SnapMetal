@@ -422,7 +422,11 @@ bool parse_impl(const uint8_t* data,
                               &out_archive->entries, out_error,
                               &out_archive->library_type, &out_archive->install_name)) {
         if (out_archive->entries.empty() && out_error && out_error->empty()) {
-            *out_error = "MTLB archive contains no decodable AIR functions";
+            if (out_archive->library_type == 128u) {
+                *out_error = "MTLB archive contains Apple-GPU-only binary (library_type=128, no AIR bitcode)";
+            } else {
+                *out_error = "MTLB archive contains no decodable AIR functions";
+            }
         }
         out_archive->backing_blob.reset();
         return false;

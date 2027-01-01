@@ -1,16 +1,16 @@
-# SnapMetal (`v0.2.1-alpha` — Branch: `adreno750`)
+# SnapMetal (`v0.3.0-alpha` — Branch: `adreno750`)
 
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
-[![Release](https://img.shields.io/badge/version-v0.2.1--alpha-orange.svg)](#)
+[![Release](https://img.shields.io/badge/version-v0.3.0--alpha-orange.svg)](#)
 [![Primary Branch](https://img.shields.io/badge/branch-adreno750-green.svg)](#branch-strategy--porting-to-other-gpus)
-[![Metal Family](https://img.shields.io/badge/Metal-Apple8%20(Complete)-purple.svg)](#complete-apple-8-mtlgpufamilyapple8-capabilities)
+[![Metal Family](https://img.shields.io/badge/Metal-Apple8%20%2F%20Apple9%20%2B%20Metal4-purple.svg)](#complete-apple-8-and-apple-9--metal-4-capabilities)
 
 **SnapMetal** is a single-layer, from-scratch native **Metal** GPU driver and shader compiler with **zero translation layers** — **no Vulkan, no Turnip, no SPIR-V, no NIR, no `metal2vulkan`, and no `AdrenoMetal`**.
 
-The primary reference branch (**`adreno750`**) targets **Qualcomm Adreno 750 (`FD750`, `a7xx_gen3`, chip ID `0x43051401`)** (e.g., Xiaomi 14 / SM8650 running native iOS 27 `24A446` `arm64e`), delivering **complete Apple 8 (`MTLGPUFamilyApple8`) GPU capabilities**, native `AIR → SnapIR → A750 IR3` single-pass compilation, hardware GMEM + VSC binning, and 120 Hz desktop/UI rendering.
+The primary reference branch (**`adreno750`**) targets **Qualcomm Adreno 750 (`FD750`, `a7xx_gen3`, chip ID `0x43051401`)** (e.g., Xiaomi 14 / SM8650 running native iOS 27 `24A446` `arm64e`), delivering **complete Apple 8 (`MTLGPUFamilyApple8`) GPU capabilities by default** plus **near-complete Apple 9 (`MTLGPUFamilyApple9`) & Metal 4 (`MTLGPUFamilyMetal4`, opt-in via `SNAPMETAL_MAX_APPLE_FAMILY=9`)** support, native `AIR → SnapIR → A750 IR3` single-pass compilation, hardware GMEM + VSC/BV-BR concurrent binning, and 120 Hz desktop/UI rendering.
 
 > **SnapMetal** 是一个从零构建、单层直连、零中间转译层的原生 **Metal** GPU 驱动与着色器编译器（**零 Vulkan / 零 Turnip / 零 SPIR-V / 零 NIR / 零 metal2vulkan / 零 AdrenoMetal**）。
-> 当前主分支 **`adreno750`**（当前版本 **`v0.2.1-alpha`**，首发 `v0.1-alpha`）完整适配高通 **Adreno 750 (`FD750`, SM8650)**，提供**完备的 Apple 8 (`MTLGPUFamilyApple8`) 能力**；同时开放其他 GPU/SoC 适配分支，欢迎社区与 AI Agent 协同移植。
+> 当前主分支 **`adreno750`**（当前版本 **`v0.3.0-alpha`**，首发 `v0.1-alpha`）完整适配高通 **Adreno 750 (`FD750`, SM8650)**，默认提供**完备的 Apple 8 (`MTLGPUFamilyApple8`) 能力**，并内置**基本完备的 Apple 9 + Metal 4 (`MTL4*` 队列/编码器/参数表/编译器/`MTLTensor`/Mesh Shaders/`bfloat16`/GPU BVH8 光追，可通过 `SNAPMETAL_MAX_APPLE_FAMILY=9` 开启暴露；不含 Placement Sparse 与 MTL4 ML Command Encoder)**，含 BV/BR 并发分箱、硬件 LRZ Early-Z、分层 UBWC 4.0、旋转表面物理管线与 `v86` LRZ/SplashBoard 稳定性修复；同时开放其他 GPU/SoC 适配分支，欢迎社区与 AI Agent 协同移植。
 
 ---
 
@@ -48,26 +48,27 @@ CoreAnimation / QuartzCore / RenderBox / SwiftUI / Metal Apps
 
 ---
 
-## Complete Apple 8 (`MTLGPUFamilyApple8`) Capabilities
+## Complete Apple 8 and Apple 9 / Metal 4 Capabilities
 
-SnapMetal on the **`adreno750`** branch implements **complete Apple 8 (`MTLGPUFamilyApple8`)** functionality required by modern iOS system compositors (`backboardd`, `SpringBoard`, `QuartzCore`, `RenderBox`, `CoreUI`, `PaperBoardUI`, `SwiftUI`) and Metal applications:
+SnapMetal on the **`adreno750`** branch implements **complete Apple 8 (`MTLGPUFamilyApple8`, default)** and **near-complete Apple 9 (`MTLGPUFamilyApple9`) + Metal 4 (`MTLGPUFamilyMetal4`, opt-in via `SNAPMETAL_MAX_APPLE_FAMILY=9`)** functionality required by modern iOS system compositors (`backboardd`, `SpringBoard`, `QuartzCore`, `RenderBox`, `CoreUI`, `PaperBoardUI`, `SwiftUI`) and Metal applications:
 
-| Capability Area | Implemented Support in `v0.2-alpha` (`adreno750`) |
+| Capability Area | Implemented Support in `v0.3.0-alpha` (`adreno750`) |
 | --- | --- |
-| **Shader Compiler** | Zero-dependency in-process `MTLB` / LLVM AIR bitcode decoder → `SnapIR` → Adreno 750 `IR3` (`cat0–cat6`), helper-function inlining, native FP16 (`hrN`) without redundant casts, FMA fusion (`mad.f16`/`mad.f32`), `(ss)`/`(sy)` hazard barriers, persistent versioned disk IR3 cache (`v3515`) |
+| **Shader Compiler** | Zero-dependency in-process `MTLB` / LLVM AIR bitcode decoder + `MTL DAG` parser → `SnapIR` → Adreno 750 `IR3` (`cat0–cat6`), stitched functions, helper-function inlining, native FP16 (`hrN`), **`bfloat16`** lowering, FMA fusion (`mad.f16`/`mad.f32`), `(ss)`/`(sy)` hazard barriers, dynamic content-fingerprinted disk IR3 cache |
 | **Apple 8 Tile & Imageblock** | Native `MTLTileRenderPipelineDescriptor` + `dispatchThreadsPerTile`, `imageblock_data` / `imageblock_slice` with runtime bounds clamping, tile barrier compaction (`start_compact_barrier`), `MTLStorageModeMemoryless` zero-split GMEM passes |
-| **Programmable Blending (`fb_fetch`)** | Native in-pass GMEM `[[color(n)]]` framebuffer fetch (`TILE6_2`, 48 KiB 6-CCU alignment), multi-target blending, sRGB/linear/XR10 color spaces |
-| **SIMD & Quadgroup Ops** | `simd_shuffle`, `simd_shuffle_xor`, `simd_shuffle_down/up`, `simd_broadcast`, `quad_shuffle`, `quadgroup_index_in_threadgroup` (`tiled` & compute/fragment paths) |
-| **Hardware VSC Binning** | Adreno 750 HW Visibility Stream Compression (`CP_SET_VISIBILITY_OVERRIDE`, `CP_BIN_DATA5_OFFSET`, `RM6_BIN_END_OF_DRAWS`), 2-slot VSC ping-pong, adaptive GMEM/VSC vs Sysmem planner |
-| **System UI & Liquid Glass** | Full QuartzCore / CoreAnimation / RenderBox / PaperBoardUI shaders: variable Gaussian blur, Liquid Glass refraction/tint, masked/SDF text, wide-gamut XR10 (`BGRA10_XR`, `BGR10_XR`, `BGRA10_XR_sRGB`), `IOSurface` zero-copy RO/RW import LRU + async BO reaper |
-| **Synchronization & Engines** | `MTLSharedEvent` / `MTLEvent` cross-process sync, `MTLComputeCommandEncoder` (bindless textures/samplers/UAVs/threadgroup memory), `MTLBlitCommandEncoder` (A2D / compute copy, mipmap gen, buffer/texture fills), GPU timestamps |
-| **Verification Status** | Host `ctest` **8/8 (100%)** passing; **292/293** real iOS 27 system shaders pixel-verified against Apple M1 Pro reference; **64/64** on-device `SnapMetalDiag` hardware tests; 120 Hz desktop + `SnapMetalPerf` validated on Xiaomi 14 (SM8650 / Adreno 750) |
+| **Programmable Blending (`fb_fetch`)** | Native in-pass GMEM `[[color(n)]]` framebuffer fetch (`TILE6_2`, 48 KiB 6-CCU alignment), A750 `SubpassFence` + 8×8 cell-level dirty tracking + `BLIT_EVENT_CLEAR` one-time CCU flush, multi-target blending, sRGB/linear/XR10 color spaces |
+| **Apple 9 & Metal 4 Suite** | **Mesh & Object Shaders** (incl. ICB mesh, function pointers, dynamic libraries), pure-GPU compute **BVH8 builder/refitter/compactor** (`gpu_bvh8_builder`) + HW-RT + Primitive Motion Blur, `MTLResidencySet`, `MTLTensor`, and full **`MTL4*`** suite (`MTL4CommandQueue`, `MTL4CommandBuffer`, `MTL4CommandAllocator`, `MTL4RenderCommandEncoder`, `MTL4ComputeCommandEncoder`, `MTL4ArgumentTable`, `MTL4CounterHeap`, `MTL4TextureViewPool`, `MTL4Compiler`/`Task`/`BinaryFunction`/`Archive`/`PipelineDataSetSerializer`). *Conservative default exposes up to Apple 8; set `SNAPMETAL_MAX_APPLE_FAMILY=9` to advertise `Apple9` + `Metal4`. Explicitly unsupported (`NO`): Placement Sparse & `MTL4MachineLearningCommandEncoder`.* |
+| **SIMD & Software Decode** | `simd_shuffle*` / `simd_broadcast` / `quad_shuffle`, PVRTC & 4:2:2 software texture decode (`tex_sw_decode`) |
+| **Hardware VSC, BV/BR & LRZ** | Adreno 750 HW VSC Binning + **BV/BR Concurrent Binning** (`PIPE_BV`/`PIPE_BR` register isolation) + **Concurrent Resolve** + **Hardware LRZ Early-Z** (Phase-2 per-draw + `Depth32Float_Stencil8` UBWC 4.0 + `v86` post-zeroing multi-bin non-VSC IB2 staging fix eliminating `far=0x8c0/0x800` SMMU faults) |
+| **System UI & Liquid Glass** | Full QuartzCore / CoreAnimation / RenderBox / PaperBoardUI / Apple Maps shaders, rotated IOSurface physical RT/sample pipeline, SplashBoard snapshot cache coherency (`v86`), tiered UBWC 4.0, wide-gamut XR10 (`BGRA10_XR`, `BGR10_XR`, `BGRA10_XR_sRGB`), `IOSurface` zero-copy RO/RW import LRU + delayed quarantine BO reaper |
+| **Synchronization & Engines** | `MTLSharedEvent` / `MTLEvent` cross-process sync, `MTLComputeCommandEncoder` (bindless textures/samplers/UAVs/threadgroup/private memory), `MTLBlitCommandEncoder` (A2D / compute copy, GPU mipmap gen, buffer/texture fills), GPU timestamps |
+| **Verification Status** | Host `ctest` **9/9 (100%)** passing on macOS (7/7 zero-LLVM; incl. ObjC++ `snapmetal_bundle_host_tests`, MPS/CoreImage host harness, and `5d` multi-bin non-VSC LRZ regression); standalone iOS `arm64e` `--bundle-only` + `scripts/build-ios27.sh` (`snapmetal-probe`) verified; 120 Hz desktop + Maps + Camera + Honkai: Star Rail validated on Xiaomi 14 (SM8650 / Adreno 750) |
 
 ---
 
 ## Branch Strategy & Porting to Other GPUs
 
-- **`adreno750` (Current Primary Branch, tagged `v0.2.1-alpha`)**: Complete reference implementation for Qualcomm Adreno 750 (`FD750`, `a7xx_gen3`, SM8650).
+- **`adreno750` (Current Primary Branch, tagged `v0.3.0-alpha`)**: Complete reference implementation for Qualcomm Adreno 750 (`FD750`, `a7xx_gen3`, SM8650).
 - **Open Porting Branches (Community & AI-Agent Contributions Welcome!)**:
   We are actively preparing to open dedicated branches for other GPUs and SoCs:
   - `adreno740` / `adreno730` / `adreno725` (Qualcomm A7xx Gen1/Gen2)
@@ -84,7 +85,7 @@ SnapMetal cleanly separates its **GPU-agnostic Metal/AIR frontend** (`MetallibRe
 
 | Build | Host | Tools |
 | --- | --- | --- |
-| Host library + 8 test suites | macOS or Linux | **CMake** >= 3.20, **C++20 Clang** (Apple Clang 15+ / Clang 15+), **LLVM 23+** with `llvm-config` (verified: Homebrew LLVM 23.1.5; LLVM 18 lacks `llvm::UncondBrInst`/`CondBrInst` and fails; only for `snapmetal-airc` and 2 of the 8 suites — `-DSNAPMETAL_BUILD_COMPILER=OFF` builds the rest with **zero LLVM dependency**) |
+| Host library + 9 test suites (8 on Linux) | macOS or Linux | **CMake** >= 3.20, **C++20 Clang** (Apple Clang 15+ / Clang 15+), **LLVM 23+** with `llvm-config` (verified: Homebrew LLVM 23.1.5; LLVM 18 lacks `llvm::UncondBrInst`/`CondBrInst` and fails; only for `snapmetal-airc` and 2 of the 9 suites — `-DSNAPMETAL_BUILD_COMPILER=OFF` builds the rest with **zero LLVM dependency**) |
 | iOS `arm64e` bundle, probe, `SnapMetalDiag`, `SnapMetalPerf` | **macOS only** (Xcode) | **Xcode 27 or newer with the iPhoneOS 27.0 SDK** (verified: Xcode 27.0 `27A5228h` on macOS 27.2, Apple Silicon). The bundle implements the iOS 27 `MTLDevice` protocol surface and compiles with `-Werror`, so older SDKs fail. Command Line Tools alone have no iPhoneOS SDK. The two test apps compile `shaders.metal` with the host Metal framework. |
 | Full runtime-assets package (`owner-trust.bundle`) | macOS | the above plus two inputs that are **not** in this repository: Apple's trust caches from the iOS IPSW and two UniXNU helper scripts — see [External inputs](#external-inputs-not-in-this-repository) |
 
@@ -97,14 +98,14 @@ python3 scripts/preflight.py --full   # + full runtime-assets package
 
 The scripts find Xcode via `--developer-dir`, `$DEVELOPER_DIR`, `xcode-select -p`, then `/Applications/Xcode-beta.app` and `/Applications/Xcode.app`, and stop with a clear message if no iPhoneOS SDK >= 27.0 is found.
 
-### 2. Configure, Build & Run All 8 Host Test Suites
+### 2. Configure, Build & Run All Host Test Suites
 ```bash
 cmake -S . -B build
 cmake --build build -j
 ctest --test-dir build --output-on-failure
 ```
 
-Expected result: **8/8 tests passed (100%)** (`snapmetal_m0_tests`, `snapmetal_m1_tests`, `snapmetal_m4_bitcode_tests`, `snapmetal_m5_runtime_tests`, `snapmetal_apple8_tests`, `snapmetal_probe_mock`, `snapmetal_m2_tests`, `snapmetal_m3_3d_tests`).
+Expected result: **9/9 tests passed (100%)** on macOS (`snapmetal_m0_tests`, `snapmetal_m1_tests`, `snapmetal_m4_bitcode_tests`, `snapmetal_m5_runtime_tests`, `snapmetal_apple8_tests`, `snapmetal_probe_mock`, `snapmetal_bundle_host_tests`, `snapmetal_m2_tests`, `snapmetal_m3_3d_tests`; 8/8 on Linux).
 
 > **Zero-LLVM Host Build**:
 > ```bash
@@ -128,7 +129,7 @@ Compiles `libsnapmetal.dylib`, `libhouji_display.dylib` + `NativeAdrenoMetal.bun
 python3 scripts/build-and-package-snapmetal.py --bundle-only --output ./out/snapmetal-bundle
 # optional: --developer-dir /Applications/Xcode.app/Contents/Developer
 ```
-The printed CDHashes are `1e973fa8…c85a`, `4ac2fecb…bf1a`, `6e5df505…78f7` — byte-identical to the bundle on the reference device.
+The script prints a JSON summary containing the exact 40-hex SHA-1 `cdhashes` of the three signed `arm64e` binaries (`NativeAdrenoMetal`, `libsnapmetal.dylib`, `libhouji_display.dylib`) and the packed `gpuaddon.bin` byte size.
 
 ### Option B — Full Runtime-Assets Package (`owner-trust.bundle` + `runtime-assets.json`)
 Appends the three CDHashes to Apple's IPSW trust caches (`owner-trust.bundle`) and writes `runtime-assets.json`. This needs the external inputs below; no kernel workspace is required any more:

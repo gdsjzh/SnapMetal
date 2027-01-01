@@ -7,13 +7,52 @@
 #import <dispatch/dispatch.h>
 #import <objc/message.h>
 #import <objc/runtime.h>
+#import <os/log.h>
+#include <CommonCrypto/CommonDigest.h>
 
 #include "snapmetal/runtime.hpp"
+#include "snapmetal/bitcode_air_reader.hpp"
+#include "snapmetal/dag_parser.hpp"
+#include "snapmetal/tex_sw_decode.hpp"
+#include "snapmetal/mtl4_helpers.hpp"
 #include "houji_display_hooks.h"
+#if defined(SNAPMETAL_HOST_HARNESS) && !defined(SNAPMETAL_WITH_IOKIT)
+// Host harness build (macOS, mock KMD): there is no IOKit service to send markers to.
+namespace snapmetal::kmd {
+inline void emit_iokit_marker(uint32_t, uint16_t) noexcept {}
+} // namespace snapmetal::kmd
+#endif
 
 namespace {
 __attribute__((constructor)) void snapmetal_install_houji_display_hooks_fallback(void) {
-    houji_install_display_hooks();
+    // Never invoke ObjC/dyld APIs synchronously inside dlopen() constructor (avoids holding the
+    // dyld global lock against UIKit/CoreServices locks — fixes iconservicesagent AB-BA deadlock).
+    const char *prog = getprogname();
+    if (prog && prog[0] != '\0') {
+        static const char *const kHeadlessDaemons[] = {
+            "iconservicesagent",
+            "iconservicesd",
+            "MTLAssetUpgraderD",
+            "coresymbolicationd",
+            "ReportCrash",
+            "mediaserverd",
+            "audiomxd",
+            "com.apple.WebKit.GPU",
+            "com.apple.WebKit.Networking",
+            "launchd",
+            "logd",
+            "notifyd",
+            "cfprefsd",
+            "dasd",
+            "watchdogd",
+        };
+        for (const char *name : kHeadlessDaemons) {
+            if (std::strcmp(prog, name) == 0) return;
+        }
+    }
+    dispatch_async(dispatch_get_main_queue(), ^{
+        houji_install_display_hooks();
+    });
 }
 } // namespace
 
@@ -32,9 +71,11 @@ __attribute__((constructor)) void snapmetal_install_houji_display_hooks_fallback
 #include <memory>
 #include <mutex>
 #include <pthread.h>
+#include <queue>
 #include <sys/stat.h>
 #include <unistd.h>
 #include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 #if defined(__aarch64__) || defined(__arm64__)
@@ -94,6 +135,7 @@ static_assert(sizeof(SnapMTL4BufferRange) == 16u,
 @interface _MTLDevice : NSObject
 - (void)initLimits;
 - (void)initFeatureQueries;
+- (void)initGPUFamilySupport;
 @end
 
 @interface MTLFunctionConstantValues (SnapMetalPrivateSPI)
@@ -284,6 +326,12 @@ bool is_listed_client() noexcept {
 }
 
 NSError* make_mtl_error(NSString* msg) {
+    static std::atomic<uint32_t> sErrLogCount{0u};
+    if (sErrLogCount.fetch_add(1u, std::memory_order_relaxed) < 40u) {
+        const char* prog = getprogname();
+        os_log(OS_LOG_DEFAULT, "H27-MTL-ERR: proc=%{public}s msg=%{public}s",
+               prog ? prog : "?", msg ? msg.UTF8String : "(null)");
+    }
     return [NSError errorWithDomain:@"org.snapmetal.NativeAdrenoMetal"
                                code:1
                            userInfo:@{NSLocalizedDescriptionKey : msg ?: @"SnapMetal error"}];
@@ -433,7 +481,7 @@ void populate_device_limits(id device_obj) {
             } else if (t == 'I' || t == 'Q' || t == 'i' || t == 'q') {
                 uint64_t v = 0ull;
                 bool matched_u = true;
-                if (match("maxFramebufferStorageBits")) v = 256ull;
+                if (match("maxFramebufferStorageBits")) v = 512ull;
                 else if (match("linearTextureArrayAlignmentBytes")) v = 4096ull;
                 else if (match("linearTextureArrayAlignmentSlice")) v = 4096ull;
                 else if (match("maxTileBuffers")) v = 31ull;
@@ -462,7 +510,7 @@ void populate_device_limits(id device_obj) {
                 else if (match("maxVisibilityQueryOffset")) v = 65536ull;
                 else if (match("padmaxBufferLength")) v = 0ull;
                 else if (match("minConstantBufferAlignmentBytes")) v = 64ull;
-                else if (match("minBufferNoCopyAlignmentBytes")) v = 4096ull;
+                else if (match("minBufferNoCopyAlignmentBytes")) v = static_cast<uint64_t>(getpagesize());
                 else if (match("maxTextureWidth1D")) v = 16384ull;
                 else if (match("maxTextureWidth2D")) v = 16384ull;
                 else if (match("maxTextureHeight2D")) v = 16384ull;
@@ -636,11 +684,13 @@ static inline MTLResourceID make_mtl_resource_id(uint64_t raw) noexcept {
 
 static inline snapmetal::a750::PrimitiveTopology map_mtl_primitive_type(MTLPrimitiveType t) noexcept {
     using PT = snapmetal::a750::PrimitiveTopology;
-    switch (t) {
+    switch (static_cast<NSUInteger>(t)) {
     case MTLPrimitiveTypePoint: return PT::PointList;
     case MTLPrimitiveTypeLine: return PT::LineList;
     case MTLPrimitiveTypeLineStrip: return PT::LineStrip;
     case MTLPrimitiveTypeTriangleStrip: return PT::TriangleStrip;
+    case 5u: return PT::LineStrip;   // AppleMetalGLRenderer private openGLMode GL_LINE_LOOP (A750 dropped DI_PT_LINELOOP)
+    case 6u: return PT::TriangleFan; // AppleMetalGLRenderer private openGLMode GL_TRIANGLE_FAN (DI_PT_TRIFAN=5)
     case MTLPrimitiveTypeTriangle:
     default: return PT::TriangleList;
     }
@@ -688,16 +738,7 @@ static inline uint32_t blas_vertex_format_default_stride(snapmetal::apple8::Blas
 }
 
 uint32_t snap_function_handle_id(const std::string& name) {
-    static std::mutex mu;
-    static std::unordered_map<std::string, uint32_t> table;
-    static uint32_t next_id = 1u;
-    std::lock_guard<std::mutex> lock(mu);
-    auto it = table.find(name);
-    if (it != table.end()) return it->second;
-    const uint32_t assigned = next_id++;
-    if (next_id == 0u || next_id >= 0xfffffff0u) next_id = 1u;
-    table.emplace(name, assigned);
-    return assigned;
+    return snapmetal::apple8::function_handle_id(name);
 }
 
 std::shared_ptr<snapmetal::runtime::SnapBuffer> snap_make_bo_buffer_view(
@@ -855,6 +896,8 @@ constexpr cpu_subtype_t kSnapArchCpuSubtype = 0x162;
     NSUInteger _bufAlign;
     NSUInteger _bufSize;
     MTLDataType _bufDataType;
+    MTLStructType* _bufStructType;
+    MTLPointerType* _bufPointerType;
     MTLTextureType _texType;
     MTLDataType _texDataType;
     BOOL _isDepthTex;
@@ -872,8 +915,8 @@ constexpr cpu_subtype_t kSnapArchCpuSubtype = 0x162;
 - (NSUInteger)bufferAlignment { return _bufAlign ? _bufAlign : 16u; }
 - (NSUInteger)bufferDataSize { return _bufSize; }
 - (MTLDataType)bufferDataType { return _bufDataType; }
-- (MTLStructType*)bufferStructType { return nil; }
-- (MTLPointerType*)bufferPointerType { return nil; }
+- (MTLStructType*)bufferStructType { return _bufStructType; }
+- (MTLPointerType*)bufferPointerType { return _bufPointerType; }
 - (NSUInteger)threadgroupMemoryAlignment { return _bufAlign ? _bufAlign : 16u; }
 - (NSUInteger)threadgroupMemoryDataSize { return _bufSize; }
 - (MTLTextureType)textureType { return _texType; }
@@ -894,6 +937,8 @@ constexpr cpu_subtype_t kSnapArchCpuSubtype = 0x162;
     NSUInteger _bufAlign;
     NSUInteger _bufSize;
     MTLDataType _bufDataType;
+    MTLStructType* _bufStructType;
+    MTLPointerType* _bufPointerType;
     MTLTextureType _texType;
     MTLDataType _texDataType;
     BOOL _isDepthTex;
@@ -910,8 +955,8 @@ constexpr cpu_subtype_t kSnapArchCpuSubtype = 0x162;
 - (NSUInteger)bufferAlignment { return _bufAlign ? _bufAlign : 16u; }
 - (NSUInteger)bufferDataSize { return _bufSize; }
 - (MTLDataType)bufferDataType { return _bufDataType; }
-- (MTLStructType*)bufferStructType { return nil; }
-- (MTLPointerType*)bufferPointerType { return nil; }
+- (MTLStructType*)bufferStructType { return _bufStructType; }
+- (MTLPointerType*)bufferPointerType { return _bufPointerType; }
 - (NSUInteger)threadgroupMemoryAlignment { return _bufAlign ? _bufAlign : 16u; }
 - (NSUInteger)threadgroupMemoryDataSize { return _bufSize; }
 - (MTLTextureType)textureType { return _texType; }
@@ -930,6 +975,9 @@ constexpr cpu_subtype_t kSnapArchCpuSubtype = 0x162;
     NSArray<MTLArgument*>* _vertexArguments;
     NSArray<MTLArgument*>* _fragmentArguments;
     NSArray<MTLArgument*>* _tileArguments;
+    NSArray<MTLArgument*>* _objectArguments;
+    NSArray<MTLArgument*>* _meshArguments;
+    NSUInteger _usageFlags;
 }
 @end
 
@@ -942,18 +990,61 @@ constexpr cpu_subtype_t kSnapArchCpuSubtype = 0x162;
 - (NSArray<MTLArgument*>*)vertexArguments { return _vertexArguments ?: @[]; }
 - (NSArray<MTLArgument*>*)fragmentArguments { return _fragmentArguments ?: @[]; }
 - (NSArray<MTLArgument*>*)tileArguments { return _tileArguments ?: @[]; }
+- (NSArray<MTLArgument*>*)objectArguments { return _objectArguments ?: @[]; }
+- (NSArray<MTLArgument*>*)meshArguments { return _meshArguments ?: @[]; }
+- (NSArray*)vertexBuiltInArguments { return @[]; }
+- (NSArray*)objectBuiltInArguments { return @[]; }
+- (NSArray*)meshBuiltInArguments { return @[]; }
+- (NSUInteger)usageFlags { return _usageFlags; }
+- (NSDictionary*)performanceStatistics { return @{}; }
+- (unsigned)traceBufferIndex { return 0u; }
+- (NSArray*)constantSamplerDescriptors { return @[]; }
+- (NSArray*)constantSamplerUniqueIdentifiers { return @[]; }
+- (NSArray*)postVertexDumpOutputs { return @[]; }
+- (NSUInteger)postVertexDumpStride { return 0u; }
+- (id)imageBlockDataReturn { return nil; }
+- (NSData*)vertexPluginReturnData { return nil; }
+- (NSData*)fragmentPluginReturnData { return nil; }
+- (NSData*)objectPluginReturnData { return nil; }
+- (NSData*)meshPluginReturnData { return nil; }
+- (NSString*)formattedDescription:(NSUInteger)indent {
+    (void)indent;
+    return [self description];
+}
+- (void)doesNotRecognizeSelector:(SEL)selector {
+    if (gDevice) gDevice->probe().record_unrecognized_selector(sel_getName(selector));
+    abort_missing_selector(object_getClassName(self), selector);
+    [super doesNotRecognizeSelector:selector];
+}
 @end
 
 @interface SnapMTLComputePipelineReflection : MTLComputePipelineReflection {
 @public
     NSArray<id<MTLBinding>>* _bindings;
     NSArray<MTLArgument*>* _arguments;
+    NSUInteger _usageFlags;
 }
 @end
 
 @implementation SnapMTLComputePipelineReflection
 - (NSArray<id<MTLBinding>>*)bindings { return _bindings ?: @[]; }
 - (NSArray<MTLArgument*>*)arguments { return _arguments ?: @[]; }
+- (NSArray*)builtInArguments { return @[]; }
+- (NSUInteger)usageFlags { return _usageFlags; }
+- (NSDictionary*)performanceStatistics { return @{}; }
+- (unsigned)traceBufferIndex { return 0u; }
+- (NSArray*)constantSamplerDescriptors { return @[]; }
+- (NSArray*)constantSamplerUniqueIdentifiers { return @[]; }
+- (NSData*)pluginReturnData { return nil; }
+- (NSString*)formattedDescription:(NSUInteger)indent {
+    (void)indent;
+    return [self description];
+}
+- (void)doesNotRecognizeSelector:(SEL)selector {
+    if (gDevice) gDevice->probe().record_unrecognized_selector(sel_getName(selector));
+    abort_missing_selector(object_getClassName(self), selector);
+    [super doesNotRecognizeSelector:selector];
+}
 @end
 
 namespace {
@@ -973,6 +1064,8 @@ NSArray<id<MTLBinding>>* build_bindings_from_compiled_shader(
         a->_bufAlign = b->_bufAlign;
         a->_bufSize = b->_bufSize;
         a->_bufDataType = b->_bufDataType;
+        a->_bufStructType = b->_bufStructType;
+        a->_bufPointerType = b->_bufPointerType;
         a->_texType = b->_texType;
         a->_texDataType = b->_texDataType;
         a->_isDepthTex = b->_isDepthTex;
@@ -1087,6 +1180,8 @@ NSArray<id<MTLBinding>>* build_bindings_from_compiled_shader(
 - (void)makeAliasable;
 - (BOOL)isAliasable;
 - (kern_return_t)setOwnerWithIdentity:(task_id_token_t)task_id_token;
+/// BO this resource owns outright (nil for views and non-resources), for the H27-SM-VO accounting.
+- (snapmetal::runtime::GpuBo*)_snapRootBo;
 @end
 
 @implementation SnapMTLObject
@@ -1133,8 +1228,13 @@ NSArray<id<MTLBinding>>* build_bindings_from_compiled_shader(
 - (void)setResponsibleProcess:(int)pid { (void)pid; }
 - (uint64_t)unacceleratedGPUTime { return 0; }
 - (BOOL)isAliasable { return _aliasable ? YES : NO; }
+- (snapmetal::runtime::GpuBo*)_snapRootBo { return nullptr; }
 - (void)makeAliasable {
     [self _releaseHeapAccounting];
+    // Accounting only: the BO stays allocated (H27-SM-VO heap_alias shows how much that is).
+    if (_parentHeap && gDevice) {
+        gDevice->set_bo_origin([self _snapRootBo], snapmetal::runtime::BoOrigin::HeapAliased);
+    }
 }
 - (kern_return_t)setOwnerWithIdentity:(task_id_token_t)identity {
     (void)identity;
@@ -1187,6 +1287,10 @@ NSArray<id<MTLBinding>>* build_bindings_from_compiled_shader(
 }
 - (void)finalizeTextureMemory:(void*)textureMemory {
     if (textureMemory && _size > 0) {
+        if (_size >= 16u) {
+            const SnapMTLTextureLayoutWatermark wm = [self watermark];
+            std::memcpy(static_cast<uint8_t*>(textureMemory) + (_size - 16u), &wm, sizeof(wm));
+        }
         snapmetal::runtime::SnapDevice::force_dcache_flush(textureMemory, _size);
     }
 }
@@ -1224,11 +1328,12 @@ NSArray<id<MTLBinding>>* build_bindings_from_compiled_shader(
         const uint64_t dst_plane_off =
             _is3D ? (lvl_off + static_cast<uint64_t>(r.origin.z + zi) * slice_stride)
                   : (static_cast<uint64_t>(textureSlice) * slice_stride + lvl_off);
+        const uint64_t data_limit = (_size >= 16u) ? static_cast<uint64_t>(_size - 16u) : static_cast<uint64_t>(_size);
         for (size_t row = 0; row < bh_cnt; ++row) {
             const uint64_t dst_off =
                 dst_plane_off + static_cast<uint64_t>(by + row) * dst_pitch +
                 static_cast<uint64_t>(bx) * _bpp;
-            if (dst_off + row_bytes > _size) continue;
+            if (dst_off + row_bytes > data_limit) continue;
             std::memcpy(dst_base + dst_off,
                         src_base + zi * src_img + row * src_row,
                         row_bytes);
@@ -1301,6 +1406,7 @@ NSArray<id<MTLBinding>>* build_bindings_from_compiled_shader(
 @class SnapMTLVisibleFunctionTable;
 @class SnapMTLIntersectionFunctionTable;
 @class SnapMTLAccelerationStructure;
+static std::shared_ptr<snapmetal::runtime::GpuBo> snap_accel_struct_bo(id obj);
 @class SnapMTLIndirectCommandBuffer;
 @class SnapMTLArgumentEncoder;
 @class SnapMTLBinaryArchive;
@@ -1424,11 +1530,11 @@ bool resolve_accel_struct_by_rid(uint64_t rid,
             if (blas_va != 0u) {
                 if (out_gpu_va) *out_gpu_va = blas_va;
                 if (auto bo = gDevice->lookup_bo_containing_va(blas_va)) {
-                    if (bo->cpu_ptr && blas_va >= bo->gpu_va &&
+                    if (bo->cpu() && blas_va >= bo->gpu_va &&
                         (blas_va - bo->gpu_va) + sizeof(snapmetal::apple8::AccelStructHeader) <= bo->bytes) {
                         if (out_cpu_hdr) {
                             *out_cpu_hdr = reinterpret_cast<const snapmetal::apple8::AccelStructHeader*>(
-                                static_cast<const uint8_t*>(bo->cpu_ptr) + (blas_va - bo->gpu_va));
+                                static_cast<const uint8_t*>(bo->cpu()) + (blas_va - bo->gpu_va));
                         }
                     }
                 }
@@ -1456,6 +1562,7 @@ bool resolve_accel_struct_by_rid(uint64_t rid,
     uint32_t _textureType;
     uint32_t _usage;
     uint32_t _swizzlePacked;
+    uint32_t _rotation;
 }
 @end
 
@@ -1509,6 +1616,7 @@ bool resolve_accel_struct_by_rid(uint64_t rid,
     [coder encodeInt64:_textureType forKey:@"snap_tt"];
     [coder encodeInt64:_usage forKey:@"snap_u"];
     [coder encodeInt64:_swizzlePacked forKey:@"snap_sw"];
+    [coder encodeInt64:_rotation forKey:@"snap_rot"];
 }
 - (instancetype)initWithCoder:(NSCoder*)coder {
     self = [super init];
@@ -1525,6 +1633,7 @@ bool resolve_accel_struct_by_rid(uint64_t rid,
         _textureType = static_cast<uint32_t>([coder decodeInt64ForKey:@"snap_tt"]);
         _usage = static_cast<uint32_t>([coder decodeInt64ForKey:@"snap_u"]);
         _swizzlePacked = static_cast<uint32_t>([coder decodeInt64ForKey:@"snap_sw"]);
+        _rotation = static_cast<uint32_t>([coder decodeInt64ForKey:@"snap_rot"]);
         if (_iosurfaceId != 0u) {
             _iosurface = IOSurfaceLookup(_iosurfaceId);
         }
@@ -1602,19 +1711,49 @@ bool resolve_accel_struct_by_rid(uint64_t rid,
     std::shared_ptr<std::atomic<uint64_t>> _usedSizePtr;
     std::atomic<NSUInteger> _offsetCursor;
     std::mutex _heapMu;
+    std::vector<std::weak_ptr<snapmetal::runtime::GpuBo>> _childBos;
     MTLResourceOptions _opts;
     MTLHeapType _heapType;
 }
+- (void)snapRegisterChildBo:(const std::shared_ptr<snapmetal::runtime::GpuBo>&)bo;
+- (void)snapTrackAllBosInto:(const std::shared_ptr<snapmetal::runtime::SnapCommandBuffer>&)cb;
 @end
 
 // ---- MTLBuffer / MTLTexture / MTLSamplerState / MTLDepthStencilState ----
 
 @class SnapMTLTexture;
 
+// Forward declarations for buffer-backed MTLTensor helpers defined below.
+@class SnapMTLBuffer;
+static id<MTLTensor> snap_create_tensor_on_buffer(SnapMTLBuffer* buffer,
+                                                  MTLTensorDescriptor* descriptor,
+                                                  NSUInteger offset,
+                                                  NSError* __autoreleasing* error);
+static void snap_copy_tensor_cpu(id<MTLTensor> srcTensor,
+                                 MTLTensorExtents* srcOrigin,
+                                 MTLTensorExtents* srcDims,
+                                 id<MTLTensor> dstTensor,
+                                 MTLTensorExtents* dstOrigin,
+                                 MTLTensorExtents* dstDims);
+
+static inline int snapmetal_max_apple_family() noexcept {
+    static const int max_apple = []() noexcept -> int {
+        const char* v = std::getenv("SNAPMETAL_MAX_APPLE_FAMILY");
+        if (!v || !v[0]) v = std::getenv("SNAPMETAL_MAX_FAMILY");
+        if (v && v[0] >= '1' && v[0] <= '9') {
+            const int n = std::atoi(v);
+            if (n >= 1 && n <= 10) return n;
+        }
+        return 8; // Conservative default; set SNAPMETAL_MAX_APPLE_FAMILY=9 to expose Apple9 + Metal4.
+    }();
+    return max_apple;
+}
+
 @interface SnapMTLBuffer : SnapMTLObject <MTLBuffer> {
 @public
     std::shared_ptr<snapmetal::runtime::SnapBuffer> _buf;
     MTLResourceOptions _opts;
+    IOSurfaceRef _surface;
 }
 - (void)snapDidModifyRange:(NSRange)range;
 @end
@@ -1633,8 +1772,31 @@ bool resolve_accel_struct_by_rid(uint64_t rid,
 @end
 
 @implementation SnapMTLBuffer
+- (instancetype)init {
+    self = [super init];
+    if (self && gDevice) gDevice->stat_obj_buffers_live.fetch_add(1u, std::memory_order_relaxed);
+    return self;
+}
+- (void)dealloc {
+    if (gDevice) {
+        gDevice->stat_obj_buffers_live.fetch_sub(1u, std::memory_order_relaxed);
+        // If this was the last reference the BO leaves the accounting right after; otherwise it
+        // shows up as `released`: the client let go, a command buffer or view still holds it.
+        gDevice->set_bo_origin([self _snapRootBo], snapmetal::runtime::BoOrigin::Released);
+    }
+    if (_surface) {
+        CFRelease(_surface);
+        _surface = nullptr;
+    }
+}
+- (snapmetal::runtime::GpuBo*)_snapRootBo { return (_buf && _buf->bo) ? _buf->bo.get() : nullptr; }
 - (NSUInteger)length { return _buf ? static_cast<NSUInteger>(_buf->length) : 0; }
-- (void*)contents { return _buf ? _buf->external_contents() : nullptr; }
+- (void*)contents {
+    // MTLStorageModePrivate has no CPU contents (Metal returns NULL). Its BO may also have no
+    // CPU view at all, or one that is not Normal memory, so it is never handed to a client.
+    if (!_buf || ((_buf->resource_options >> 4u) & 0xfu) == 2u) return nullptr;
+    return _buf->external_contents();
+}
 - (uint64_t)gpuAddress { return _buf ? _buf->gpu_address() : 0; }
 - (MTLResourceID)gpuResourceID {
     return make_mtl_resource_id(_buf ? _buf->gpu_resource_id() : 0ull);
@@ -1643,10 +1805,7 @@ bool resolve_accel_struct_by_rid(uint64_t rid,
 - (nullable id<MTLTensor>)newTensorWithDescriptor:(MTLTensorDescriptor*)descriptor
                                            offset:(NSUInteger)offset
                                             error:(__autoreleasing NSError**)error {
-    (void)descriptor;
-    (void)offset;
-    if (error) *error = make_mtl_error(@"MTLTensor is not supported on this device");
-    return nil;
+    return snap_create_tensor_on_buffer(self, descriptor, offset, error);
 }
 - (NSUInteger)allocatedSize { return _buf && _buf->bo ? static_cast<NSUInteger>(_buf->bo->bytes) : 0; }
 - (NSUInteger)currentAllocatedSize { return [self allocatedSize]; }
@@ -1667,22 +1826,27 @@ bool resolve_accel_struct_by_rid(uint64_t rid,
            _buf->bo->active_gpu_uses.load(std::memory_order_acquire) == 0u;
 }
 - (void)snapDidModifyRange:(NSRange)range {
-    if (_buf && _buf->bo && _buf->bo->cpu_ptr && range.length > 0 &&
+    // Nothing was modified through a mapping that does not exist: do not create one here.
+    if (_buf && _buf->bo && _buf->bo->cpu_if_mapped() && range.length > 0 &&
         range.location <= _buf->length && range.length <= _buf->length - range.location) {
-        void* ptr = static_cast<uint8_t*>(_buf->bo->cpu_ptr) + _buf->offset + range.location;
+        void* ptr = static_cast<uint8_t*>(_buf->bo->cpu_if_mapped()) + _buf->offset + range.location;
         if (_buf->device && _buf->bo->needs_cpu_cache_maint()) {
             if (_buf->device->flush_noncoherent_range(_buf->bo.get(), ptr, range.length,
                                                       /*invalidate=*/false)) {
-                if (range.location == 0 && range.length == _buf->length && _buf->offset == 0) {
+                if (!_buf->bo->cpu_writable_noncoherent &&
+                    range.location == 0 && range.length == _buf->length && _buf->offset == 0) {
                     _buf->bo->cpu_dirtied = false;
+                    _buf->bo->nc_flags |= 4u; // did_modify_cleared
                 }
             } else {
                 _buf->bo->cpu_dirtied = true;
             }
         } else if (_buf->bo->needs_cpu_cache_maint()) {
             snapmetal::runtime::SnapDevice::dcache_clean_poc(ptr, range.length);
-            if (range.location == 0 && range.length == _buf->length && _buf->offset == 0) {
+            if (!_buf->bo->cpu_writable_noncoherent &&
+                range.location == 0 && range.length == _buf->length && _buf->offset == 0) {
                 _buf->bo->cpu_dirtied = false;
+                _buf->bo->nc_flags |= 4u; // did_modify_cleared
             }
         } else {
             snapmetal::runtime::SnapDevice::dcache_flush(ptr, range.length);
@@ -1692,7 +1856,7 @@ bool resolve_accel_struct_by_rid(uint64_t rid,
 - (MTLPurgeableState)setPurgeableState:(MTLPurgeableState)state {
     return (state == MTLPurgeableStateKeepCurrent) ? MTLPurgeableStateNonVolatile : state;
 }
-- (IOSurfaceRef)iosurface { return nullptr; }
+- (IOSurfaceRef)iosurface { return _surface; }
 - (id<MTLTexture>)newTextureWithDescriptor:(MTLTextureDescriptor*)d
                                       offset:(NSUInteger)offset
                                  bytesPerRow:(NSUInteger)bytesPerRow {
@@ -1722,7 +1886,38 @@ bool resolve_accel_struct_by_rid(uint64_t rid,
     // XR10 buffers as RGBA16Float; SnapCommandBuffer unpacks/packs XR10 inline on the GPU.
     const bool mapped =
         snapmetal::runtime::SnapDevice::map_mtl_pixel_format(td.pixel_format, &pf, &srgb, &bpp);
-    if (!mapped) {
+    if (!mapped || !_buf->bo || td.width == 0u || td.height == 0u) {
+        return nil;
+    }
+    uint32_t bw = 1u, bh = 1u;
+    if (snapmetal::gmem::is_compressed_format(pf)) {
+        snapmetal::runtime::SnapDevice::compressed_block_dims(pf, &bw, &bh);
+    }
+    const uint64_t eff_w_units = (static_cast<uint64_t>(td.width) + bw - 1u) / bw;
+    const uint64_t eff_h_units = (static_cast<uint64_t>(td.height) + bh - 1u) / bh;
+    const uint64_t min_row = eff_w_units * static_cast<uint64_t>(bpp);
+    const uint64_t bpr_u64 = static_cast<uint64_t>(bytesPerRow);
+    const bool off_ovf = (static_cast<uint64_t>(offset) > UINT64_MAX - _buf->offset);
+    const uint64_t full_off = off_ovf ? UINT64_MAX : (_buf->offset + static_cast<uint64_t>(offset));
+    const bool mul_ovf = (bpr_u64 != 0u && eff_h_units > UINT64_MAX / bpr_u64);
+    const uint64_t span = mul_ovf ? UINT64_MAX : (bpr_u64 * eff_h_units);
+    const bool end_ovf = off_ovf || mul_ovf || (full_off > UINT64_MAX - span);
+    const uint64_t bo_bytes = _buf->bo->bytes;
+    if (bpr_u64 < min_row || end_ovf || (full_off + span) > bo_bytes) {
+        if (gDevice) {
+            gDevice->xray_log("BBI-OOB b%llu o%llu p%llu h%llu m%llu z%llu",
+                              static_cast<unsigned long long>(_buf->bo->handle),
+                              static_cast<unsigned long long>(full_off),
+                              static_cast<unsigned long long>(bpr_u64),
+                              static_cast<unsigned long long>(eff_h_units),
+                              static_cast<unsigned long long>(min_row),
+                              static_cast<unsigned long long>(bo_bytes));
+            gDevice->record_error(snapmetal::runtime::SnapErrorCode::IosurfaceTex, 0,
+                                  "buftex OOB bpr=" + std::to_string(bpr_u64) +
+                                      " min=" + std::to_string(min_row) +
+                                      " off=" + std::to_string(full_off) +
+                                      " sz=" + std::to_string(bo_bytes));
+        }
         return nil;
     }
     auto tex = std::make_shared<snapmetal::runtime::SnapTexture>();
@@ -1730,12 +1925,25 @@ bool resolve_accel_struct_by_rid(uint64_t rid,
     tex->bo = _buf->bo;
     tex->parent_buffer = _buf;
     tex->desc = td;
+    // A texture over a buffer has the buffer's (the client's) layout: nothing is stored turned.
+    tex->declared_rotation = td.rotation;
+    tex->desc.rotation = 0u;
     tex->snap_format = pf;
     tex->srgb = srgb;
     tex->force_opaque_alpha = (td.pixel_format == 554u || td.pixel_format == 555u);
-    tex->bytes_per_row = static_cast<uint32_t>(bytesPerRow);
-    tex->base_offset = static_cast<uint32_t>(_buf->offset + offset);
+    tex->bytes_per_row = static_cast<uint32_t>(bpr_u64);
+    tex->base_offset = static_cast<uint32_t>(full_off);
     tex->init_mip_layout(tex->bytes_per_row);
+    if (gDevice) {
+        tex->xray_id = gDevice->alloc_xray_tex_id();
+    }
+    if (_surface != nullptr) {
+        tex->iosurface_id = IOSurfaceGetID(_surface);
+        tex->iosurface_4cc = IOSurfaceGetPixelFormat(_surface);
+    }
+    if (gDevice) {
+        gDevice->xray_log_bb_buffer_texture(tex, tex->iosurface_id, tex->iosurface_4cc);
+    }
 
     SnapMTLTexture* out = [SnapMTLTexture new];
     out->_tex = tex;
@@ -1766,8 +1974,25 @@ bool resolve_accel_struct_by_rid(uint64_t rid,
 @end
 
 @implementation SnapMTLTexture
+- (instancetype)init {
+    self = [super init];
+    if (self && gDevice) gDevice->stat_obj_textures_live.fetch_add(1u, std::memory_order_relaxed);
+    return self;
+}
 - (void)dealloc {
+    if (gDevice) {
+        gDevice->stat_obj_textures_live.fetch_sub(1u, std::memory_order_relaxed);
+        gDevice->set_bo_origin([self _snapRootBo], snapmetal::runtime::BoOrigin::Released);
+    }
     if (_surface) CFRelease(_surface);
+}
+- (snapmetal::runtime::GpuBo*)_snapRootBo {
+    // Views (of a texture or a buffer) share their parent's BO and do not own it.
+    if (!_tex || !_tex->bo || _parentTexture || _parentBuffer || _tex->parent_texture ||
+        _tex->parent_buffer) {
+        return nullptr;
+    }
+    return _tex->bo.get();
 }
 - (MTLTextureType)textureType { return _tex ? (MTLTextureType)_tex->desc.texture_type : MTLTextureType2D; }
 - (MTLPixelFormat)pixelFormat { return _tex ? (MTLPixelFormat)_tex->desc.pixel_format : MTLPixelFormatInvalid; }
@@ -1791,7 +2016,7 @@ bool resolve_accel_struct_by_rid(uint64_t rid,
     return (MTLHazardTrackingMode)(([self resourceOptions] & MTLResourceHazardTrackingModeMask) >>
                                    MTLResourceHazardTrackingModeShift);
 }
-- (BOOL)allowGPUOptimizedContents { return (_tex && _tex->ubwc) ? YES : NO; }
+- (BOOL)allowGPUOptimizedContents { return (_tex && _tex->is_tile3()) ? YES : NO; }
 - (MTLTextureSwizzleChannels)swizzle {
     return unpack_mtl_swizzle(_tex ? _tex->desc.swizzle_packed : 0u);
 }
@@ -1808,7 +2033,7 @@ bool resolve_accel_struct_by_rid(uint64_t rid,
 - (id<MTLTexture>)parentTexture { return (id<MTLTexture>)_parentTexture; }
 - (NSUInteger)parentRelativeLevel { return _parentRelativeLevel; }
 - (NSUInteger)parentRelativeSlice { return _parentRelativeSlice; }
-- (NSUInteger)rotation { return _tex ? _tex->desc.rotation : 0; }
+- (NSUInteger)rotation { return _tex ? _tex->declared_rotation : 0; }
 - (MTLPurgeableState)setPurgeableState:(MTLPurgeableState)state {
     return (state == MTLPurgeableStateKeepCurrent) ? MTLPurgeableStateNonVolatile : state;
 }
@@ -1923,6 +2148,11 @@ bool resolve_accel_struct_by_rid(uint64_t rid,
                                        swizzle:d.swizzle];
 }
 - (MTLResourceID)gpuResourceID {
+    // A shader that reaches a rotated surface through its resource ID (argument buffer) reads the
+    // stored image: there is no draw-time binding to redirect to the upright shadow.
+    if (_tex && gDevice && snapmetal::runtime::texture_is_rotated(_tex->desc)) {
+        gDevice->report_rot_bypass("gpuResourceID", *_tex);
+    }
     return make_mtl_resource_id(_tex ? _tex->gpu_resource_id() : 0ull);
 }
 - (NSUInteger)allocatedSize {
@@ -1950,10 +2180,15 @@ bool resolve_accel_struct_by_rid(uint64_t rid,
     h->_textureType = _tex->desc.texture_type;
     h->_usage = _tex->desc.usage;
     h->_swizzlePacked = _tex->desc.swizzle_packed;
+    h->_rotation = _tex->desc.rotation; // the shared surface's stored pixels are turned for every wrapper
     return h;
 }
 - (BOOL)isCompressed {
-    return (_tex && snapmetal::runtime::SnapDevice::is_compressed_format(_tex->snap_format)) ? YES : NO;
+    return (_tex &&
+            (snapmetal::runtime::SnapDevice::is_compressed_format(_tex->snap_format) ||
+             snapmetal::runtime::is_pvrtc_mtl_format(_tex->desc.pixel_format)))
+               ? YES
+               : NO;
 }
 - (MTLTextureCompressionType)compressionType { return _compressionType; }
 - (NSUInteger)compressionFootprint { return 0; }
@@ -1980,6 +2215,38 @@ bool resolve_accel_struct_by_rid(uint64_t rid,
     return !_tex || !_tex->bo ||
            _tex->bo->active_gpu_uses.load(std::memory_order_acquire) == 0u;
 }
+- (BOOL)canGenerateMipmapLevels {
+    if (!_tex) return NO;
+    return (_tex->desc.mip_levels > 1u &&
+            !snapmetal::runtime::SnapDevice::is_compressed_format(_tex->snap_format) &&
+            !snapmetal::runtime::is_pvrtc_mtl_format(_tex->desc.pixel_format))
+               ? YES
+               : NO;
+}
+- (void)generateMipmapLevel:(NSUInteger)level slice:(NSUInteger)slice {
+    (void)level;
+    (void)slice;
+    // Software CPU mipmap generation fallback matching blit encoder semantics.
+    if (!_tex || !gDevice || _tex->desc.mip_levels <= 1u) return;
+    if (auto q = gDevice->new_command_queue()) {
+        if (auto cb = q->create_command_buffer()) {
+            if (cb->begin_blit_pass()) {
+                cb->blit_generate_mipmaps(_tex);
+                (void)cb->end_blit_pass();
+            }
+            (void)cb->commit();
+        }
+    }
+}
+- (id<MTLTexture>)newCompressedTextureViewWithPixelFormat:(MTLPixelFormat)pf
+                                              textureType:(MTLTextureType)tt
+                                                    level:(NSUInteger)level
+                                                    slice:(NSUInteger)slice {
+    return [self newTextureViewWithPixelFormat:pf
+                                   textureType:tt
+                                        levels:NSMakeRange(level, 1u)
+                                        slices:NSMakeRange(slice, 1u)];
+}
 - (NSUInteger)numFaces {
     if (!_tex) return 1u;
     return (_tex->desc.texture_type == MTLTextureTypeCube ||
@@ -1988,7 +2255,17 @@ bool resolve_accel_struct_by_rid(uint64_t rid,
                : 1u;
 }
 - (uint64_t)gpuHandle { return [self gpuResourceID]._impl; }
-- (uint32_t)swizzleKey { return _tex ? _tex->desc.swizzle_packed : 0u; }
+- (MTLTextureUsage)usageFlags { return [self usage]; }
+- (uint32_t)swizzleKey {
+    // Match Apple -[MTLIOAccelTexture swizzleKey] exact 4-byte encoding:
+    // r | (g<<8) | (b<<16) | (a<<24) (identity = 0x05040302) so AppleMetalGLRenderer
+    // never double-swizzles GL_LUMINANCE_ALPHA / GL_ALPHA video textures!
+    const MTLTextureSwizzleChannels c = unpack_mtl_swizzle(_tex ? _tex->desc.swizzle_packed : 0u);
+    return static_cast<uint32_t>(c.red) |
+           (static_cast<uint32_t>(c.green) << 8u) |
+           (static_cast<uint32_t>(c.blue) << 16u) |
+           (static_cast<uint32_t>(c.alpha) << 24u);
+}
 - (NSUInteger)sparseSurfaceDefaultValue { return 0u; }
 - (NSUInteger)colorSpaceConversionMatrix { return 0u; }
 - (NSInteger)compressionFeedback { return 0; }
@@ -1997,6 +2274,12 @@ bool resolve_accel_struct_by_rid(uint64_t rid,
 @end
 
 @implementation SnapMTLHeap
+- (void)dealloc {
+    if (gDevice && _usedSizePtr) {
+        gDevice->stat_heaps_live.fetch_sub(1u, std::memory_order_relaxed);
+        gDevice->stat_heaps_declared_bytes.fetch_sub(_size, std::memory_order_relaxed);
+    }
+}
 - (NSUInteger)size { return _size; }
 - (NSUInteger)usedSize {
     return _usedSizePtr ? static_cast<NSUInteger>(_usedSizePtr->load(std::memory_order_relaxed)) : 0u;
@@ -2059,6 +2342,39 @@ bool resolve_accel_struct_by_rid(uint64_t rid,
         if (_usedSizePtr->compare_exchange_weak(cur, clamped, std::memory_order_relaxed)) break;
     }
 }
+- (void)snapRegisterChildBo:(const std::shared_ptr<snapmetal::runtime::GpuBo>&)bo {
+    if (!bo) return;
+    std::lock_guard<std::mutex> lock(_heapMu);
+    if (_childBos.size() >= 64u) {
+        _childBos.erase(std::remove_if(_childBos.begin(), _childBos.end(),
+                                       [](const std::weak_ptr<snapmetal::runtime::GpuBo>& w) {
+                                           return w.expired();
+                                       }),
+                        _childBos.end());
+    }
+    _childBos.push_back(bo);
+}
+- (void)snapTrackAllBosInto:(const std::shared_ptr<snapmetal::runtime::SnapCommandBuffer>&)cb {
+    if (!cb) return;
+    std::vector<std::shared_ptr<snapmetal::runtime::GpuBo>> live;
+    {
+        std::lock_guard<std::mutex> lock(_heapMu);
+        live.reserve(_childBos.size());
+        auto it = _childBos.begin();
+        while (it != _childBos.end()) {
+            if (auto sp = it->lock()) {
+                live.push_back(std::move(sp));
+                ++it;
+            } else {
+                it = _childBos.erase(it);
+            }
+        }
+    }
+    for (const auto& bo : live) {
+        cb->track_bo(bo);
+        cb->note_use_resource_bo(bo, /*is_read=*/true, /*is_write=*/false, /*is_compute=*/false);
+    }
+}
 - (id<MTLBuffer>)_allocBufferWithLength:(NSUInteger)length
                                 options:(MTLResourceOptions)options
                                  offset:(NSUInteger)offset {
@@ -2067,6 +2383,12 @@ bool resolve_accel_struct_by_rid(uint64_t rid,
     if ([(id)b isKindOfClass:[SnapMTLObject class]]) {
         ((SnapMTLObject*)b)->_parentHeap = (id<MTLHeap>)self;
         ((SnapMTLObject*)b)->_heapOffset = offset;
+        if (gDevice) {
+            gDevice->set_bo_origin([(SnapMTLObject*)b _snapRootBo], snapmetal::runtime::BoOrigin::HeapRes);
+        }
+        if (snap_is_cls((id)b, gClsSnapBuffer) && ((SnapMTLBuffer*)b)->_buf) {
+            [self snapRegisterChildBo:((SnapMTLBuffer*)b)->_buf->bo];
+        }
     }
     return b;
 }
@@ -2137,6 +2459,12 @@ bool resolve_accel_struct_by_rid(uint64_t rid,
     if ([(id)t isKindOfClass:[SnapMTLObject class]]) {
         ((SnapMTLObject*)t)->_parentHeap = (id<MTLHeap>)self;
         ((SnapMTLObject*)t)->_heapOffset = offset;
+        if (gDevice) {
+            gDevice->set_bo_origin([(SnapMTLObject*)t _snapRootBo], snapmetal::runtime::BoOrigin::HeapRes);
+        }
+        if (snap_is_cls((id)t, gClsSnapTexture) && ((SnapMTLTexture*)t)->_tex) {
+            [self snapRegisterChildBo:((SnapMTLTexture*)t)->_tex->bo];
+        }
     }
     return t;
 }
@@ -2176,6 +2504,9 @@ bool resolve_accel_struct_by_rid(uint64_t rid,
     if (as && [(id)as isKindOfClass:[SnapMTLObject class]]) {
         ((SnapMTLObject*)as)->_parentHeap = (id<MTLHeap>)self;
         ((SnapMTLObject*)as)->_heapOffset = offset;
+        if (auto bo = snap_accel_struct_bo((id)as)) {
+            [self snapRegisterChildBo:bo];
+        }
     }
     return as;
 }
@@ -2219,6 +2550,9 @@ bool resolve_accel_struct_by_rid(uint64_t rid,
     if (as && [(id)as isKindOfClass:[SnapMTLObject class]]) {
         ((SnapMTLObject*)as)->_parentHeap = (id<MTLHeap>)self;
         ((SnapMTLObject*)as)->_heapOffset = offset;
+        if (auto bo = snap_accel_struct_bo((id)as)) {
+            [self snapRegisterChildBo:bo];
+        }
     }
     return as;
 }
@@ -2299,6 +2633,21 @@ bool resolve_accel_struct_by_rid(uint64_t rid,
 - (MTLResourceID)gpuResourceID {
     return make_mtl_resource_id(_traceId);
 }
+- (BOOL)readsDepth {
+    return (_ds && _ds->depth_compare != snapmetal::a750::CompareFunc::Always) ? YES : NO;
+}
+- (BOOL)writesDepth {
+    return (_ds && _ds->depth_write) ? YES : NO;
+}
+- (BOOL)readsStencil {
+    return (_ds && _ds->stencil_enable) ? YES : NO;
+}
+- (BOOL)writesStencil {
+    return (_ds && _ds->stencil_enable &&
+            (_ds->front_stencil.write_mask != 0u || _ds->back_stencil.write_mask != 0u))
+               ? YES
+               : NO;
+}
 @end
 
 // ---- Ray Tracing Function Handles, Tables & Acceleration Structures ----
@@ -2333,6 +2682,7 @@ bool resolve_accel_struct_by_rid(uint64_t rid,
 - (NSUInteger)allocatedSize {
     return (_vft && _vft->table_bo) ? static_cast<NSUInteger>(_vft->table_bo->bytes) : 0u;
 }
+- (IOSurfaceRef)_aneIOSurface { return nullptr; }
 - (void)setFunction:(id<MTLFunctionHandle>)function atIndex:(NSUInteger)index {
     if (!_vft) return;
     uint32_t hid = 0u;
@@ -2460,6 +2810,13 @@ bool resolve_accel_struct_by_rid(uint64_t rid,
 @end
 
 @implementation SnapMTLAccelerationStructure
+static std::shared_ptr<snapmetal::runtime::GpuBo> snap_accel_struct_bo(id obj) {
+    if (snap_is_cls(obj, gClsSnapAccelerationStructure) &&
+        ((SnapMTLAccelerationStructure*)obj)->_as) {
+        return ((SnapMTLAccelerationStructure*)obj)->_as->bo;
+    }
+    return nullptr;
+}
 - (NSUInteger)size { return _as ? static_cast<NSUInteger>(_as->size) : 0u; }
 - (NSUInteger)allocatedSize {
     return (_as && _as->bo) ? static_cast<NSUInteger>(_as->bo->bytes) : [self size];
@@ -2514,14 +2871,58 @@ bool resolve_accel_struct_by_rid(uint64_t rid,
 - (BOOL)required { return _fcRequired; }
 @end
 
+@interface SnapMTLVertexAttribute : MTLVertexAttribute {
+@public
+    NSString* _vaName;
+    NSUInteger _vaIndex;
+    MTLDataType _vaType;
+    BOOL _vaActive;
+    BOOL _vaPatchData;
+    BOOL _vaPatchControlPointData;
+}
+@end
+
+@implementation SnapMTLVertexAttribute
+- (NSString*)name { return _vaName ?: @""; }
+- (NSUInteger)attributeIndex { return _vaIndex; }
+- (MTLDataType)attributeType { return _vaType; }
+- (BOOL)isActive { return _vaActive; }
+- (BOOL)isPatchData { return _vaPatchData; }
+- (BOOL)isPatchControlPointData { return _vaPatchControlPointData; }
+@end
+
+@interface SnapMTLAttribute : MTLAttribute {
+@public
+    NSString* _atName;
+    NSUInteger _atIndex;
+    MTLDataType _atType;
+    BOOL _atActive;
+    BOOL _atPatchData;
+    BOOL _atPatchControlPointData;
+}
+@end
+
+@implementation SnapMTLAttribute
+- (NSString*)name { return _atName ?: @""; }
+- (NSUInteger)attributeIndex { return _atIndex; }
+- (MTLDataType)attributeType { return _atType; }
+- (BOOL)isActive { return _atActive; }
+- (BOOL)isPatchData { return _atPatchData; }
+- (BOOL)isPatchControlPointData { return _atPatchControlPointData; }
+@end
+
 @interface SnapMTLFunction : SnapMTLObject <MTLFunction> {
 @public
+    NSArray<MTLVertexAttribute*>* _vertexAttrs;
+    NSArray<MTLAttribute*>* _stageInAttrs;
+    BOOL _stageInputsLoaded;
     std::shared_ptr<snapmetal::runtime::SnapFunction> _fn;
     MTLFunctionType _ftype;
     MTLPatchType _patchType;
     NSInteger _patchControlPointCount;
     MTLFunctionOptions _fnOptions;
     NSDictionary<NSString*, MTLFunctionConstant*>* _fcDict;
+    NSArray<MTLFunctionConstant*>* _functionConstantsOverride;
 }
 @end
 
@@ -2544,44 +2945,211 @@ bool resolve_accel_struct_by_rid(uint64_t rid,
     return [NSString stringWithUTF8String:n.c_str()];
 }
 - (MTLFunctionOptions)options { return _fnOptions; }
-- (NSArray<MTLVertexAttribute*>*)vertexAttributes { return @[]; }
-- (NSArray<MTLAttribute*>*)stageInputAttributes { return @[]; }
-- (NSDictionary<NSString*, MTLFunctionConstant*>*)functionConstantsDictionary {
-    if (_fcDict) return _fcDict;
-    if (!_fn) return @{};
-    const uint8_t* bc_data = nullptr;
-    size_t bc_size = 0u;
-    if (_fn->bitcode_ref && _fn->bitcode_len > 0u &&
-        _fn->bitcode_offset + _fn->bitcode_len <= _fn->bitcode_ref->size()) {
-        bc_data = _fn->bitcode_ref->data() + _fn->bitcode_offset;
-        bc_size = _fn->bitcode_len;
-    } else if (!_fn->bitcode.empty()) {
-        bc_data = _fn->bitcode.data();
-        bc_size = _fn->bitcode.size();
+// Reflects the function's `[[stage_in]]` inputs from its AIR entry metadata. Metal returns nil for
+// both properties when a function has no stage-in inputs (fragment, visible, stitched functions).
+- (void)loadStageInputs {
+    @synchronized(self) {
+        if (_stageInputsLoaded) return;
+        _stageInputsLoaded = YES;
+        if (!_fn) return;
+        const uint8_t* bc_data = nullptr;
+        size_t bc_size = 0u;
+        if (_fn->bitcode_ref && _fn->bitcode_len > 0u &&
+            _fn->bitcode_offset + _fn->bitcode_len <= _fn->bitcode_ref->size()) {
+            bc_data = _fn->bitcode_ref->data() + _fn->bitcode_offset;
+            bc_size = _fn->bitcode_len;
+        } else if (!_fn->bitcode.empty()) {
+            bc_data = _fn->bitcode.data();
+            bc_size = _fn->bitcode.size();
+        }
+        if (!bc_data || bc_size < 4u) return;
+        std::vector<snapmetal::compiler::StageInputInfo> ins;
+        if (!snapmetal::compiler::BitcodeAirReader::inspect_stage_inputs(bc_data, bc_size, _fn->name, &ins) ||
+            ins.empty()) {
+            return;
+        }
+        NSMutableArray<MTLAttribute*>* attrs = [NSMutableArray arrayWithCapacity:ins.size()];
+        NSMutableArray<MTLVertexAttribute*>* vattrs = [NSMutableArray arrayWithCapacity:ins.size()];
+        for (const auto& info : ins) {
+            NSString* nm = [NSString stringWithUTF8String:info.name.c_str()] ?: @"";
+            SnapMTLAttribute* a = [SnapMTLAttribute new];
+            a->_atName = nm;
+            a->_atIndex = info.attribute_index;
+            a->_atType = static_cast<MTLDataType>(info.mtl_data_type);
+            a->_atActive = info.active ? YES : NO;
+            a->_atPatchData = info.patch_data ? YES : NO;
+            a->_atPatchControlPointData = info.patch_control_point_data ? YES : NO;
+            [attrs addObject:a];
+            SnapMTLVertexAttribute* v = [SnapMTLVertexAttribute new];
+            v->_vaName = nm;
+            v->_vaIndex = info.attribute_index;
+            v->_vaType = static_cast<MTLDataType>(info.mtl_data_type);
+            v->_vaActive = info.active ? YES : NO;
+            v->_vaPatchData = info.patch_data ? YES : NO;
+            v->_vaPatchControlPointData = info.patch_control_point_data ? YES : NO;
+            [vattrs addObject:v];
+        }
+        _stageInAttrs = [attrs copy];
+        // vertexAttributes is defined for vertex functions only; kernels with stage-in expose
+        // stageInputAttributes alone.
+        if (_ftype == MTLFunctionTypeVertex) _vertexAttrs = [vattrs copy];
     }
-    NSMutableDictionary<NSString*, MTLFunctionConstant*>* dict = [NSMutableDictionary dictionary];
-    if (bc_data && bc_size >= 4u) {
-        std::vector<snapmetal::compiler::FunctionConstantInfo> fcs;
-        if (snapmetal::compiler::BitcodeAirReader::inspect_function_constants(bc_data, bc_size, &fcs)) {
-            for (const auto& info : fcs) {
-                SnapMTLFunctionConstant* fc = [SnapMTLFunctionConstant new];
-                fc->_fcName = [NSString stringWithUTF8String:info.name.c_str()];
-                fc->_fcType = static_cast<MTLDataType>(info.mtl_data_type);
-                fc->_fcIndex = static_cast<NSUInteger>(info.index);
-                fc->_fcRequired = info.required ? YES : NO;
-                if (fc->_fcName) dict[fc->_fcName] = fc;
+}
+- (NSArray<MTLVertexAttribute*>*)vertexAttributes {
+    [self loadStageInputs];
+    return _vertexAttrs;
+}
+- (NSArray<MTLAttribute*>*)stageInputAttributes {
+    [self loadStageInputs];
+    return _stageInAttrs;
+}
+- (NSDictionary<NSString*, MTLFunctionConstant*>*)functionConstantsDictionary {
+    @synchronized(self) {
+        if (_fcDict) return _fcDict;
+        if (!_fn) return @{};
+        const uint8_t* bc_data = nullptr;
+        size_t bc_size = 0u;
+        if (_fn->bitcode_ref && _fn->bitcode_len > 0u &&
+            _fn->bitcode_offset + _fn->bitcode_len <= _fn->bitcode_ref->size()) {
+            bc_data = _fn->bitcode_ref->data() + _fn->bitcode_offset;
+            bc_size = _fn->bitcode_len;
+        } else if (!_fn->bitcode.empty()) {
+            bc_data = _fn->bitcode.data();
+            bc_size = _fn->bitcode.size();
+        }
+        NSMutableDictionary<NSString*, MTLFunctionConstant*>* dict = [NSMutableDictionary dictionary];
+        if (bc_data && bc_size >= 4u) {
+            std::vector<snapmetal::compiler::FunctionConstantInfo> fcs;
+            if (snapmetal::compiler::BitcodeAirReader::inspect_function_constants(bc_data, bc_size, &fcs)) {
+                for (const auto& info : fcs) {
+                    SnapMTLFunctionConstant* fc = [SnapMTLFunctionConstant new];
+                    fc->_fcName = [NSString stringWithUTF8String:info.name.c_str()];
+                    fc->_fcType = static_cast<MTLDataType>(info.mtl_data_type);
+                    fc->_fcIndex = static_cast<NSUInteger>(info.index);
+                    fc->_fcRequired = info.required ? YES : NO;
+                    if (fc->_fcName) dict[fc->_fcName] = fc;
+                }
+            }
+        }
+        _fcDict = [dict copy];
+        return _fcDict;
+    }
+}
+- (NSArray<MTLFunctionConstant*>*)functionConstants {
+    if (_functionConstantsOverride) return _functionConstantsOverride;
+    return [self functionConstantsDictionary].allValues;
+}
+- (void)setFunctionConstants:(NSArray<MTLFunctionConstant*>*)constants {
+    _functionConstantsOverride = [constants copy];
+}
+- (NSData*)bitcodeData {
+    if (!_fn) return nil;
+    const uint8_t* ptr = _fn->bitcode_data();
+    const size_t sz = _fn->bitcode_size();
+    if (!ptr || sz == 0u) return nil;
+    return [NSData dataWithBytes:ptr length:sz];
+}
+- (const uint8_t*)bitCodeHash {
+    if (!_fn) return nullptr;
+    if (!_fn->cached_bitcode_hash.sha256_valid.load(std::memory_order_acquire)) {
+        uint8_t digest[CC_SHA256_DIGEST_LENGTH]{};
+        bool got_entry_hash = false;
+        if (_fn->library) {
+            const auto* e = _fn->library->archive.find(_fn->name);
+            if (!e && _fn->library->archive.entries.size() == 1u) {
+                e = &_fn->library->archive.entries[0];
+            }
+            if (e) {
+                uint8_t acc = 0u;
+                for (uint8_t b : e->hash) acc |= b;
+                if (acc != 0u) {
+                    std::memcpy(digest, e->hash.data(), sizeof(digest));
+                    got_entry_hash = true;
+                }
+            }
+        }
+        if (!got_entry_hash) {
+            const uint8_t* ptr = _fn->bitcode_data();
+            const size_t sz = _fn->bitcode_size();
+            if (ptr && sz > 0u) {
+                CC_SHA256(ptr, static_cast<CC_LONG>(sz), digest);
+            }
+        }
+        while (_fn->cached_bitcode_hash.sha256_lock.test_and_set(std::memory_order_acquire)) {}
+        if (!_fn->cached_bitcode_hash.sha256_valid.load(std::memory_order_relaxed)) {
+            std::memcpy(_fn->cached_bitcode_hash.sha256, digest, sizeof(digest));
+            _fn->cached_bitcode_hash.sha256_valid.store(true, std::memory_order_release);
+        }
+        _fn->cached_bitcode_hash.sha256_lock.clear(std::memory_order_release);
+    }
+    return _fn->cached_bitcode_hash.sha256;
+}
+- (id)reflectionWithOptions:(NSUInteger)options {
+    (void)options;
+    if (!_fn) return nil;
+    return @{};
+}
+// MTLFunctionSPI reflection & metadata accessors (required by CoreImage / PhotosPosterProvider).
+- (id)returnType { return nil; }
+- (NSArray*)arguments { return @[]; }
+- (NSString*)filePath { return nil; }
+- (NSInteger)lineNumber { return 0; }
+- (NSString*)unpackedFilePath { return nil; }
+- (NSArray*)relocations { return nil; }
+- (void)setRelocations:(NSArray*)relocations { (void)relocations; }
+- (id)precompiledOutput { return nil; }
+- (NSUInteger)renderTargetArrayIndexType { return 0u; }
+- (NSUInteger)bitCodeOffset { return 0u; }
+- (NSUInteger)bitcodeType { return 0u; }
+- (id)reflectionWithOptions:(NSUInteger)options binaryArchives:(NSArray*)archives {
+    (void)archives;
+    return [self reflectionWithOptions:options];
+}
+- (id)reflectionWithOptions:(NSUInteger)options pipelineLibrary:(id)pipelineLibrary {
+    (void)pipelineLibrary;
+    return [self reflectionWithOptions:options];
+}
+- (void)reflectionWithOptions:(NSUInteger)options completionHandler:(void (^)(id))handler {
+    id r = [self reflectionWithOptions:options];
+    if (handler) handler(r);
+}
+- (id<MTLArgumentEncoder>)newArgumentEncoderWithBufferIndex:(NSUInteger)bufferIndex {
+    if (gDevice && _fn) {
+        const uint8_t* bc_data = _fn->bitcode_data();
+        const size_t bc_size = _fn->bitcode_size();
+        if (bc_data && bc_size >= 4u) {
+            std::vector<snapmetal::compiler::ArgBufferFieldInfo> air_fields;
+            uint64_t ssz = 0u, sal = 8u;
+            if (snapmetal::compiler::BitcodeAirReader::inspect_argument_buffer_fields(
+                    bc_data, bc_size, _fn->name, static_cast<uint32_t>(bufferIndex),
+                    &air_fields, &ssz, &sal) &&
+                !air_fields.empty()) {
+                std::vector<snapmetal::apple8::ArgumentFieldDesc> descs;
+                descs.reserve(air_fields.size());
+                for (const auto& af : air_fields) {
+                    snapmetal::apple8::ArgumentFieldDesc fd{};
+                    fd.index = af.index;
+                    fd.data_type = static_cast<snapmetal::apple8::MetalDataType>(af.mtl_data_type);
+                    fd.array_length = af.array_length;
+                    fd.constant_block_alignment = af.alignment;
+                    fd.explicit_byte_offset = af.byte_offset;
+                    fd.explicit_element_size = af.element_size;
+                    fd.explicit_element_stride = af.element_stride;
+                    descs.push_back(fd);
+                }
+                if (auto enc = gDevice->new_argument_encoder(descs)) {
+                    SnapMTLArgumentEncoder* out = [SnapMTLArgumentEncoder new];
+                    out->_enc = std::move(enc);
+                    return (id<MTLArgumentEncoder>)out;
+                }
             }
         }
     }
-    _fcDict = [dict copy];
-    return _fcDict;
-}
-- (id<MTLArgumentEncoder>)newArgumentEncoderWithBufferIndex:(NSUInteger)bufferIndex {
-    (void)bufferIndex;
     return (id<MTLArgumentEncoder>)[SnapMTLArgumentEncoder newGenericEncoder];
 }
 - (id<MTLArgumentEncoder>)newArgumentEncoderWithBufferIndex:(NSUInteger)bufferIndex
                                                  reflection:(MTLAutoreleasedArgument*)reflection {
+    id<MTLArgumentEncoder> enc = [self newArgumentEncoderWithBufferIndex:bufferIndex];
     if (reflection) {
         SnapMTLArgument* a = [SnapMTLArgument new];
         a->_argName = [NSString stringWithFormat:@"argument_buffer_%lu",
@@ -2590,13 +3158,25 @@ bool resolve_accel_struct_by_rid(uint64_t rid,
         a->_bindingAccess = MTLBindingAccessReadOnly;
         a->_argIndex = bufferIndex;
         a->_isActive = YES;
-        a->_bufAlign = 8u;
-        a->_bufSize = 64u * 8u;
+        a->_bufAlign = enc ? enc.alignment : 8u;
+        a->_bufSize = enc ? enc.encodedLength : (64u * 8u);
         a->_bufDataType = MTLDataTypeStruct;
         *reflection = a;
     }
-    return [self newArgumentEncoderWithBufferIndex:bufferIndex];
+    return enc;
 }
+@end
+
+@interface SnapMTLFunctionReflection : MTLFunctionReflection {
+@public
+    NSArray<id<MTLBinding>>* _bindings;
+    NSString* _userAnnotation;
+}
+@end
+
+@implementation SnapMTLFunctionReflection
+- (NSArray<id<MTLBinding>>*)bindings { return _bindings ?: @[]; }
+- (NSString*)userAnnotation { return _userAnnotation; }
 @end
 
 @implementation SnapMTLLibrary
@@ -2613,8 +3193,44 @@ bool resolve_accel_struct_by_rid(uint64_t rid,
     return nil;
 }
 - (nullable MTLFunctionReflection*)reflectionForFunctionWithName:(NSString*)functionName {
-    (void)functionName;
-    return nil;
+    if (!functionName) return nil;
+    if (_stitchedFunctions && _stitchedFunctions[functionName]) {
+        SnapMTLFunctionReflection* r = [SnapMTLFunctionReflection new];
+        r->_bindings = @[];
+        r->_userAnnotation = nil;
+        return r;
+    }
+    if (!_lib) return nil;
+    const char* cname = functionName.UTF8String;
+    if (!cname) return nil;
+    const snapmetal::compiler::MetallibEntry* found = _lib->archive.find(cname);
+    if (!found) return nil;
+    SnapMTLFunctionReflection* r = [SnapMTLFunctionReflection new];
+    r->_bindings = @[];
+    r->_userAnnotation = nil;
+    return r;
+}
+- (NSData*)bitcodeData {
+    if (!_lib || !_lib->archive.backing_blob || _lib->archive.backing_blob->empty()) return nil;
+    return [NSData dataWithBytes:_lib->archive.backing_blob->data()
+                          length:_lib->archive.backing_blob->size()];
+}
+- (nullable id<MTLFunction>)newExternFunctionWithName:(NSString*)name {
+    return [self _snapNewFunctionWithName:name constantValues:nil error:nil];
+}
+- (nullable id<MTLFunction>)newFunctionWithName:(NSString*)name
+                                 constantValues:(MTLFunctionConstantValues*)values
+                                pipelineLibrary:(id)pipelineLibrary
+                                          error:(NSError**)error {
+    (void)pipelineLibrary;
+    return [self _snapNewFunctionWithName:name constantValues:values error:error];
+}
+- (void)newFunctionWithName:(NSString*)name
+             constantValues:(MTLFunctionConstantValues*)values
+            pipelineLibrary:(id)pipelineLibrary
+          completionHandler:(void (^)(id<MTLFunction>, NSError*))handler {
+    (void)pipelineLibrary;
+    [self newFunctionWithName:name constantValues:values completionHandler:handler];
 }
 - (NSArray<NSString*>*)externFunctionNames {
     NSMutableArray<NSString*>* arr = [NSMutableArray array];
@@ -2624,6 +3240,14 @@ bool resolve_accel_struct_by_rid(uint64_t rid,
                 (e.raw_type == 3u || e.raw_type == 4u || e.raw_type == 5u)) {
                 NSString* s = [NSString stringWithUTF8String:e.name.c_str()];
                 if (s) [arr addObject:s];
+            }
+        }
+    }
+    if (_stitchedFunctions) {
+        for (NSString* key in _stitchedFunctions) {
+            SnapMTLFunction* sf = _stitchedFunctions[key];
+            if (sf && sf->_ftype == MTLFunctionTypeVisible && ![arr containsObject:key]) {
+                [arr addObject:key];
             }
         }
     }
@@ -2751,8 +3375,11 @@ bool resolve_accel_struct_by_rid(uint64_t rid,
     }
 
     if (!_lib) {
-        if (gDevice) gDevice->record_error(snapmetal::runtime::SnapErrorCode::FuncMissing, 0,
-                                           name.UTF8String ? name.UTF8String : "stitched");
+        if (gDevice) {
+            const char* miss = name.UTF8String ? name.UTF8String : "stitched";
+            gDevice->record_error(snapmetal::runtime::SnapErrorCode::FuncMissing, 0, miss);
+            gDevice->note_maps_stutter(9u, 0u, 0u, 0u, 0u, 0u, 0u, miss);
+        }
         if (error) *error = make_mtl_error([NSString stringWithFormat:@"function '%@' not found", name]);
         return nil;
     }
@@ -2764,8 +3391,14 @@ bool resolve_accel_struct_by_rid(uint64_t rid,
     }
     if (!found) {
         if (gDevice) {
-            gDevice->record_error(snapmetal::runtime::SnapErrorCode::FuncMissing, 0,
-                                  cname ? cname : "unknown");
+            // Which library was asked: its origin, size and first few entries.
+            std::string what = std::string(cname ? cname : "unknown") + " lib=" + _lib->origin +
+                               " n=" + std::to_string(_lib->archive.entries.size()) + " has=";
+            for (size_t i = 0u; i < _lib->archive.entries.size() && i < 4u; ++i) {
+                what += (i ? "," : "") + _lib->archive.entries[i].name.substr(0u, 40u);
+            }
+            gDevice->record_error(snapmetal::runtime::SnapErrorCode::FuncMissing, 0, what);
+            gDevice->note_maps_stutter(9u, 0u, 0u, 0u, 0u, 0u, 0u, cname ? cname : "unknown");
         }
         if (error) *error = make_mtl_error([NSString stringWithFormat:@"function '%@' not found", name]);
         return nil;
@@ -2898,12 +3531,88 @@ static dispatch_queue_t snapmetal_compile_queue() {
     h->_handleId = snap_function_handle_id(nm.UTF8String ? nm.UTF8String : "");
     return (id<MTLFunctionHandle>)h;
 }
+static void snap_append_mtl4_binary_functions(
+    NSArray<id<MTL4BinaryFunction>>* arr,
+    std::vector<std::pair<std::string, std::shared_ptr<snapmetal::runtime::SnapFunction>>>& dst);
+
 - (nullable id<MTLRenderPipelineState>)newRenderPipelineStateWithBinaryFunctions:
                                            (MTL4RenderPipelineBinaryFunctionsDescriptor*)binaryFunctionsDescriptor
                                                                            error:(NSError**)error {
-    (void)binaryFunctionsDescriptor;
-    if (error) *error = make_mtl_error(@"MTL4 binary function specialization not supported");
-    return nil;
+    if (!gDevice) {
+        if (error) *error = make_mtl_error(@"device unavailable");
+        return nil;
+    }
+    if (_meshPipe) {
+        if (!_hasOrigMeshDesc) {
+            SnapMTLRenderPipeline* clone = [SnapMTLRenderPipeline new];
+            clone->_pipe = _pipe;
+            clone->_meshPipe = _meshPipe;
+            clone->_supportICB = _supportICB;
+            clone->_maxMeshGrid = _maxMeshGrid;
+            clone->_shaderValidation = _shaderValidation;
+            if (error) *error = nil;
+            return (id<MTLRenderPipelineState>)clone;
+        }
+        snapmetal::runtime::SnapMeshPipelineDesc md = _origMeshDesc;
+        if (binaryFunctionsDescriptor) {
+            snap_append_mtl4_binary_functions(binaryFunctionsDescriptor.objectAdditionalBinaryFunctions,
+                                              md.linked_object_functions);
+            snap_append_mtl4_binary_functions(binaryFunctionsDescriptor.vertexAdditionalBinaryFunctions,
+                                              md.linked_object_functions);
+            snap_append_mtl4_binary_functions(binaryFunctionsDescriptor.meshAdditionalBinaryFunctions,
+                                              md.linked_mesh_functions);
+            snap_append_mtl4_binary_functions(binaryFunctionsDescriptor.vertexAdditionalBinaryFunctions,
+                                              md.linked_mesh_functions);
+            snap_append_mtl4_binary_functions(binaryFunctionsDescriptor.fragmentAdditionalBinaryFunctions,
+                                              md.linked_fragment_functions);
+        }
+        std::string err;
+        auto nmp = gDevice->new_mesh_render_pipeline(md, &err);
+        if (!nmp) {
+            if (error) *error = make_mtl_error([NSString stringWithUTF8String:err.c_str()]);
+            return nil;
+        }
+        SnapMTLRenderPipeline* out = [SnapMTLRenderPipeline new];
+        out->_meshPipe = nmp;
+        out->_pipe = nmp->raster_rpipe;
+        out->_origMeshDesc = std::move(md);
+        out->_hasOrigMeshDesc = YES;
+        out->_supportICB = _supportICB;
+        out->_maxMeshGrid = _maxMeshGrid;
+        out->_shaderValidation = _shaderValidation;
+        if (error) *error = nil;
+        return (id<MTLRenderPipelineState>)out;
+    }
+    if (!_hasOrigDesc) {
+        SnapMTLRenderPipeline* clone = [SnapMTLRenderPipeline new];
+        clone->_pipe = _pipe;
+        clone->_supportICB = _supportICB;
+        clone->_maxMeshGrid = _maxMeshGrid;
+        clone->_shaderValidation = _shaderValidation;
+        if (error) *error = nil;
+        return (id<MTLRenderPipelineState>)clone;
+    }
+    snapmetal::runtime::SnapRenderPipelineDesc pd = _origDesc;
+    if (binaryFunctionsDescriptor) {
+        snap_append_mtl4_binary_functions(binaryFunctionsDescriptor.vertexAdditionalBinaryFunctions,
+                                          pd.linked_vertex_functions);
+        snap_append_mtl4_binary_functions(binaryFunctionsDescriptor.fragmentAdditionalBinaryFunctions,
+                                          pd.linked_fragment_functions);
+    }
+    std::string err;
+    auto np = gDevice->new_render_pipeline(pd, &err);
+    if (!np) {
+        if (error) *error = make_mtl_error([NSString stringWithUTF8String:err.c_str()]);
+        return nil;
+    }
+    SnapMTLRenderPipeline* out = [SnapMTLRenderPipeline new];
+    out->_pipe = std::move(np);
+    out->_origDesc = std::move(pd);
+    out->_hasOrigDesc = YES;
+    out->_supportICB = _supportICB;
+    out->_shaderValidation = _shaderValidation;
+    if (error) *error = nil;
+    return (id<MTLRenderPipelineState>)out;
 }
 - (MTL4PipelineDescriptor*)newRenderPipelineDescriptorForSpecialization {
     return [MTL4RenderPipelineDescriptor new];
@@ -2974,7 +3683,13 @@ static dispatch_queue_t snapmetal_compile_queue() {
     SnapMTLFunctionHandle* h = [SnapMTLFunctionHandle new];
     h->_ftype = function.functionType;
     h->_fnName = [function.name copy] ?: @"";
-    h->_handleId = snap_function_handle_id(h->_fnName.UTF8String ? h->_fnName.UTF8String : "");
+    std::string hkey = h->_fnName.UTF8String ? h->_fnName.UTF8String : "";
+    if ([(id)function isKindOfClass:[SnapMTLFunction class]] && ((SnapMTLFunction*)function)->_fn) {
+        const auto& sf = ((SnapMTLFunction*)function)->_fn;
+        if (!sf->specialized_name.empty()) hkey = sf->specialized_name;
+        else if (!sf->name.empty()) hkey = sf->name;
+    }
+    h->_handleId = snap_function_handle_id(hkey);
     return (id<MTLFunctionHandle>)h;
 }
 - (id<MTLFunctionHandle>)functionHandleWithName:(NSString*)name stage:(MTLRenderStages)stage {
@@ -3110,6 +3825,7 @@ static dispatch_queue_t snapmetal_compile_queue() {
 - (id)meshDebugInstrumentationData { return nil; }
 - (id)newVertexShaderDebugInfo { return nil; }
 - (id)newFragmentShaderDebugInfo { return nil; }
+- (id)getShaderCacheKeys { return nil; }
 - (id)reflectionForFunctionDescriptor:(id)d { (void)d; return nil; }
 - (id)functionReflectionWithFunctionDescriptor:(id)d stage:(MTLRenderStages)st { (void)d; (void)st; return nil; }
 - (id<MTLFunctionHandle>)vertexFunctionHandleWithFunction:(id<MTLFunction>)f {
@@ -3216,9 +3932,31 @@ static dispatch_queue_t snapmetal_compile_queue() {
 - (nullable id<MTLRenderPipelineState>)newRenderPipelineStateWithBinaryFunctions:
                                            (MTL4RenderPipelineBinaryFunctionsDescriptor*)binaryFunctionsDescriptor
                                                                            error:(NSError**)error {
-    (void)binaryFunctionsDescriptor;
-    if (error) *error = make_mtl_error(@"MTL4 binary function specialization not supported");
-    return nil;
+    if (!gDevice || !_hasOrigDesc) {
+        SnapMTLTilePipeline* clone = [SnapMTLTilePipeline new];
+        clone->_pipe = _pipe;
+        clone->_shaderValidation = _shaderValidation;
+        if (error) *error = nil;
+        return (id<MTLRenderPipelineState>)clone;
+    }
+    snapmetal::runtime::SnapTilePipelineDesc td = _origDesc;
+    if (binaryFunctionsDescriptor && binaryFunctionsDescriptor.tileAdditionalBinaryFunctions) {
+        snap_append_mtl4_binary_functions(binaryFunctionsDescriptor.tileAdditionalBinaryFunctions,
+                                          td.linked_functions);
+    }
+    std::string err;
+    auto np = gDevice->new_tile_pipeline(td, &err);
+    if (!np) {
+        if (error) *error = make_mtl_error([NSString stringWithUTF8String:err.c_str()]);
+        return nil;
+    }
+    SnapMTLTilePipeline* out = [SnapMTLTilePipeline new];
+    out->_pipe = std::move(np);
+    out->_origDesc = std::move(td);
+    out->_hasOrigDesc = YES;
+    out->_shaderValidation = _shaderValidation;
+    if (error) *error = nil;
+    return (id<MTLRenderPipelineState>)out;
 }
 - (MTL4PipelineDescriptor*)newRenderPipelineDescriptorForSpecialization {
     return [MTL4TileRenderPipelineDescriptor new];
@@ -3256,7 +3994,13 @@ static dispatch_queue_t snapmetal_compile_queue() {
     SnapMTLFunctionHandle* h = [SnapMTLFunctionHandle new];
     h->_ftype = function.functionType;
     h->_fnName = [function.name copy] ?: @"";
-    h->_handleId = snap_function_handle_id(h->_fnName.UTF8String ? h->_fnName.UTF8String : "");
+    std::string hkey = h->_fnName.UTF8String ? h->_fnName.UTF8String : "";
+    if ([(id)function isKindOfClass:[SnapMTLFunction class]] && ((SnapMTLFunction*)function)->_fn) {
+        const auto& sf = ((SnapMTLFunction*)function)->_fn;
+        if (!sf->specialized_name.empty()) hkey = sf->specialized_name;
+        else if (!sf->name.empty()) hkey = sf->name;
+    }
+    h->_handleId = snap_function_handle_id(hkey);
     return (id<MTLFunctionHandle>)h;
 }
 - (id<MTLFunctionHandle>)functionHandleWithName:(NSString*)name stage:(MTLRenderStages)stage {
@@ -3350,9 +4094,34 @@ static dispatch_queue_t snapmetal_compile_queue() {
 - (nullable id<MTLComputePipelineState>)newComputePipelineStateWithBinaryFunctions:
                                             (NSArray<id<MTL4BinaryFunction>>*)additionalBinaryFunctions
                                                                              error:(NSError**)error {
-    (void)additionalBinaryFunctions;
-    if (error) *error = make_mtl_error(@"MTL4 binary function specialization not supported");
-    return nil;
+    if (!gDevice || !_origFn) {
+        SnapMTLComputePipeline* clone = [SnapMTLComputePipeline new];
+        clone->_pipe = _pipe;
+        clone->_shaderValidation = _shaderValidation;
+        if (error) *error = nil;
+        return (id<MTLComputePipelineState>)clone;
+    }
+    auto linked = _origLinked;
+    snap_append_mtl4_binary_functions(additionalBinaryFunctions, linked);
+    const bool support_icb = _pipe ? _pipe->support_indirect_command_buffers : false;
+    const uint32_t max_threads = _pipe ? _pipe->max_total_threads_per_threadgroup : 0u;
+    std::string err;
+    auto np = gDevice->new_compute_pipeline(_origFn, &err, linked, _origArchives, _origDylibs,
+                                            /*fail_on_binary_archive_miss=*/false, support_icb,
+                                            max_threads);
+    if (!np) {
+        if (error) *error = make_mtl_error([NSString stringWithUTF8String:err.c_str()]);
+        return nil;
+    }
+    SnapMTLComputePipeline* out = [SnapMTLComputePipeline new];
+    out->_pipe = std::move(np);
+    out->_origFn = _origFn;
+    out->_origLinked = std::move(linked);
+    out->_origArchives = _origArchives;
+    out->_origDylibs = _origDylibs;
+    out->_shaderValidation = _shaderValidation;
+    if (error) *error = nil;
+    return (id<MTLComputePipelineState>)out;
 }
 - (NSUInteger)maxTotalThreadsPerThreadgroup {
     return (_pipe && _pipe->max_total_threads_per_threadgroup > 0u)
@@ -3384,7 +4153,13 @@ static dispatch_queue_t snapmetal_compile_queue() {
     SnapMTLFunctionHandle* h = [SnapMTLFunctionHandle new];
     h->_ftype = function.functionType;
     h->_fnName = [function.name copy] ?: @"";
-    h->_handleId = snap_function_handle_id(h->_fnName.UTF8String ? h->_fnName.UTF8String : "");
+    std::string hkey = h->_fnName.UTF8String ? h->_fnName.UTF8String : "";
+    if ([(id)function isKindOfClass:[SnapMTLFunction class]] && ((SnapMTLFunction*)function)->_fn) {
+        const auto& sf = ((SnapMTLFunction*)function)->_fn;
+        if (!sf->specialized_name.empty()) hkey = sf->specialized_name;
+        else if (!sf->name.empty()) hkey = sf->name;
+    }
+    h->_handleId = snap_function_handle_id(hkey);
     return (id<MTLFunctionHandle>)h;
 }
 - (id<MTLFunctionHandle>)functionHandleWithName:(NSString*)name {
@@ -3504,15 +4279,19 @@ void run_shared_event_waiter_loop(std::shared_ptr<SharedEventDispatcher> disp) {
         }
         if (!ready.empty()) {
             lock.unlock();
-            for (auto& w : ready) {
-                SnapMTLSharedEvent* evObj = w.strong_event;
-                MTLSharedEventNotificationBlock blk = w.block;
-                dispatch_queue_t q = w.queue;
-                dispatch_async(q, ^{
-                    blk((id<MTLSharedEvent>)evObj, cur_val);
-                });
+            @autoreleasepool {
+                for (auto& w : ready) {
+                    SnapMTLSharedEvent* evObj = w.strong_event;
+                    MTLSharedEventNotificationBlock blk = w.block;
+                    dispatch_queue_t q = w.queue;
+                    dispatch_async(q, ^{
+                        @autoreleasepool {
+                            blk((id<MTLSharedEvent>)evObj, cur_val);
+                        }
+                    });
+                }
+                ready.clear();
             }
-            ready.clear();
             lock.lock();
             continue;
         }
@@ -3578,14 +4357,20 @@ void run_shared_event_waiter_loop(std::shared_ptr<SharedEventDispatcher> disp) {
             if (initial > _ev->signaled_value) _ev->signaled_value = initial;
             _ev->origin = origin;
             _ev->on_signal = [ise](uint64_t v) {
-                SnapIOSurfaceSharedEventSPI* s = (SnapIOSurfaceSharedEventSPI*)ise;
-                if (s.signaledValue < v) s.signaledValue = v;
+                @autoreleasepool {
+                    SnapIOSurfaceSharedEventSPI* s = (SnapIOSurfaceSharedEventSPI*)ise;
+                    if (s.signaledValue < v) s.signaledValue = v;
+                }
             };
             _ev->external_value = [ise]() -> uint64_t {
-                return [(SnapIOSurfaceSharedEventSPI*)ise signaledValue];
+                @autoreleasepool {
+                    return [(SnapIOSurfaceSharedEventSPI*)ise signaledValue];
+                }
             };
             _ev->external_wait = [ise](uint64_t v, uint64_t ms) -> bool {
-                return [(SnapIOSurfaceSharedEventSPI*)ise waitUntilSignaledValue:v timeoutMS:ms] ? true : false;
+                @autoreleasepool {
+                    return [(SnapIOSurfaceSharedEventSPI*)ise waitUntilSignaledValue:v timeoutMS:ms] ? true : false;
+                }
             };
         }
         if (ep != MACH_PORT_NULL) {
@@ -3981,6 +4766,7 @@ std::shared_ptr<snapmetal::runtime::SnapSharedEvent> snap_shared_event_from_objc
     cmd.index_type = (indexType == MTLIndexTypeUInt32) ? 1u : 0u;
     cmd.index_buffer_va = ib ? ib->gpu_address() : 0ull;
     cmd.index_buffer_offset = static_cast<uint64_t>(indexBufferOffset);
+    cmd.index_buf_pin = (ib && ib->bo) ? std::static_pointer_cast<void>(ib->bo) : nullptr;
     cmd.instance_count = static_cast<uint32_t>(instanceCount);
     cmd.base_vertex = static_cast<int32_t>(baseVertex);
     cmd.base_instance = static_cast<uint32_t>(baseInstance);
@@ -4116,16 +4902,75 @@ threadsPerObjectThreadgroup:(MTLSize)threadsPerObjectThreadgroup
     cmd.mesh_tg_z = static_cast<uint32_t>(threadsPerMeshThreadgroup.depth);
     (void)_icb->_icb->set_render_command(_index, cmd);
 }
-- (void)setBarrier {}
-- (void)clearBarrier {}
-- (void)setDepthStencilState:(id<MTLDepthStencilState>)depthStencilState { (void)depthStencilState; }
-- (void)setDepthBias:(float)depthBias slopeScale:(float)slopeScale clamp:(float)clamp {
-    (void)depthBias; (void)slopeScale; (void)clamp;
+- (void)setBarrier {
+    if (!_icb || !_icb->_icb) return;
+    snapmetal::apple8::IndirectRenderCmd cmd{};
+    (void)_icb->_icb->get_render_command(_index, &cmd);
+    cmd.barrier = true;
+    (void)_icb->_icb->set_render_command(_index, cmd);
 }
-- (void)setDepthClipMode:(MTLDepthClipMode)depthClipMode { (void)depthClipMode; }
-- (void)setCullMode:(MTLCullMode)cullMode { (void)cullMode; }
-- (void)setFrontFacingWinding:(MTLWinding)frontFacingWinding { (void)frontFacingWinding; }
-- (void)setTriangleFillMode:(MTLTriangleFillMode)fillMode { (void)fillMode; }
+- (void)clearBarrier {
+    if (!_icb || !_icb->_icb) return;
+    snapmetal::apple8::IndirectRenderCmd cmd{};
+    (void)_icb->_icb->get_render_command(_index, &cmd);
+    cmd.barrier = false;
+    (void)_icb->_icb->set_render_command(_index, cmd);
+}
+- (void)setDepthStencilState:(id<MTLDepthStencilState>)depthStencilState {
+    if (!_icb || !_icb->_icb) return;
+    snapmetal::apple8::IndirectRenderCmd cmd{};
+    (void)_icb->_icb->get_render_command(_index, &cmd);
+    cmd.has_depth_stencil = true;
+    if (snap_is_cls((id)depthStencilState, gClsSnapDepthStencil)) {
+        auto ds = ((SnapMTLDepthStencil*)depthStencilState)->_ds;
+        cmd.depth_stencil_pin = ds ? std::static_pointer_cast<void>(ds) : nullptr;
+    } else {
+        cmd.depth_stencil_pin.reset();
+    }
+    (void)_icb->_icb->set_render_command(_index, cmd);
+}
+- (void)setDepthBias:(float)depthBias slopeScale:(float)slopeScale clamp:(float)clamp {
+    if (!_icb || !_icb->_icb) return;
+    snapmetal::apple8::IndirectRenderCmd cmd{};
+    (void)_icb->_icb->get_render_command(_index, &cmd);
+    cmd.has_depth_bias = true;
+    cmd.depth_bias = depthBias;
+    cmd.depth_slope_scale = slopeScale;
+    cmd.depth_bias_clamp = clamp;
+    (void)_icb->_icb->set_render_command(_index, cmd);
+}
+- (void)setDepthClipMode:(MTLDepthClipMode)depthClipMode {
+    if (!_icb || !_icb->_icb) return;
+    snapmetal::apple8::IndirectRenderCmd cmd{};
+    (void)_icb->_icb->get_render_command(_index, &cmd);
+    cmd.has_depth_clip_mode = true;
+    cmd.depth_clip_clamp = (depthClipMode == MTLDepthClipModeClamp);
+    (void)_icb->_icb->set_render_command(_index, cmd);
+}
+- (void)setCullMode:(MTLCullMode)cullMode {
+    if (!_icb || !_icb->_icb) return;
+    snapmetal::apple8::IndirectRenderCmd cmd{};
+    (void)_icb->_icb->get_render_command(_index, &cmd);
+    cmd.has_cull_mode = true;
+    cmd.cull_mode = static_cast<uint32_t>(cullMode);
+    (void)_icb->_icb->set_render_command(_index, cmd);
+}
+- (void)setFrontFacingWinding:(MTLWinding)frontFacingWinding {
+    if (!_icb || !_icb->_icb) return;
+    snapmetal::apple8::IndirectRenderCmd cmd{};
+    (void)_icb->_icb->get_render_command(_index, &cmd);
+    cmd.has_front_facing = true;
+    cmd.front_facing_cw = (frontFacingWinding == MTLWindingClockwise);
+    (void)_icb->_icb->set_render_command(_index, cmd);
+}
+- (void)setTriangleFillMode:(MTLTriangleFillMode)fillMode {
+    if (!_icb || !_icb->_icb) return;
+    snapmetal::apple8::IndirectRenderCmd cmd{};
+    (void)_icb->_icb->get_render_command(_index, &cmd);
+    cmd.has_fill_mode = true;
+    cmd.fill_mode = (fillMode == MTLTriangleFillModeLines) ? 1u : 0u;
+    (void)_icb->_icb->set_render_command(_index, cmd);
+}
 - (void)reset {
     if (_icb && _icb->_icb) _icb->_icb->reset_range(_index, 1u);
 }
@@ -4209,7 +5054,13 @@ threadsPerObjectThreadgroup:(MTLSize)threadsPerObjectThreadgroup
     (void)_icb->_icb->set_compute_command(_index, cmd);
 }
 - (void)setImageblockWidth:(NSUInteger)width height:(NSUInteger)height {
-    (void)width; (void)height;
+    if (!_icb || !_icb->_icb) return;
+    snapmetal::apple8::IndirectComputeCmd cmd{};
+    (void)_icb->_icb->get_compute_command(_index, &cmd);
+    cmd.has_imageblock = true;
+    cmd.imageblock_width = static_cast<uint32_t>(width);
+    cmd.imageblock_height = static_cast<uint32_t>(height);
+    (void)_icb->_icb->set_compute_command(_index, cmd);
 }
 - (void)setThreadgroupMemoryLength:(NSUInteger)length atIndex:(NSUInteger)index {
     if (!_icb || !_icb->_icb || index >= snapmetal::apple8::kIcbMaxBufferBindings) return;
@@ -4266,7 +5117,7 @@ threadsPerObjectThreadgroup:(MTLSize)threadsPerObjectThreadgroup
 - (uint64_t)gpuHandle { return [self gpuResourceID]._impl; }
 - (uint64_t)uniqueIdentifier { return [self gpuResourceID]._impl; }
 - (void)getHeader:(void**)header headerSize:(NSUInteger*)headerSize {
-    if (header) *header = (_icb && _icb->bo) ? _icb->bo->cpu_ptr : nullptr;
+    if (header) *header = (_icb && _icb->bo) ? _icb->bo->cpu() : nullptr;
     if (headerSize) *headerSize = (_icb && _icb->bo) ? static_cast<NSUInteger>(_icb->bo->bytes) : 0u;
 }
 @end
@@ -4520,6 +5371,9 @@ void extract_linked_functions(
     if (lf.functions) {
         for (id<MTLFunction> f in lf.functions) add_fn("", f);
     }
+    if ([lf respondsToSelector:@selector(binaryFunctions)] && lf.binaryFunctions) {
+        for (id f in lf.binaryFunctions) add_fn("", f);
+    }
 }
 
 void extract_binary_archives(
@@ -4660,6 +5514,21 @@ bool build_render_pipeline_desc(MTLRenderPipelineDescriptor* d,
     pd.tess_control_point_index_type = static_cast<uint32_t>(d.tessellationControlPointIndexType);
     pd.tess_factor_scale_enabled = d.tessellationFactorScaleEnabled ? true : false;
     pd.support_indirect_command_buffers = d.supportIndirectCommandBuffers ? true : false;
+    {
+        static BOOL sHasPipeOpenGLModeEnabled = NO;
+        static dispatch_once_t sPipeGlOnce;
+        dispatch_once(&sPipeGlOnce, ^{
+            sHasPipeOpenGLModeEnabled =
+                [[d class] instancesRespondToSelector:@selector(isOpenGLModeEnabled)] ||
+                [[d class] instancesRespondToSelector:@selector(openGLModeEnabled)];
+        });
+        if (sHasPipeOpenGLModeEnabled) {
+            SEL sel = [d respondsToSelector:@selector(isOpenGLModeEnabled)]
+                          ? @selector(isOpenGLModeEnabled)
+                          : @selector(openGLModeEnabled);
+            pd.opengl_mode = ((BOOL(*)(id, SEL))objc_msgSend)(d, sel) != NO;
+        }
+    }
     extract_binary_archives(d.binaryArchives, pd.binary_archives);
     extract_dynamic_libraries(d.vertexPreloadedLibraries, pd.preloaded_libraries);
     extract_dynamic_libraries(d.fragmentPreloadedLibraries, pd.preloaded_libraries);
@@ -4782,6 +5651,7 @@ snapmetal::apple8::BlasBuildDesc build_blas_desc_from_mtl(
                 auto sb = ((SnapMTLBuffer*)td.vertexBuffer)->_buf;
                 if (sb && sb->contents() && td.vertexBufferOffset <= sb->length) {
                     g.vertex_data = static_cast<const uint8_t*>(sb->contents()) + td.vertexBufferOffset;
+                    g.vertex_gpu_va = sb->gpu_address() ? (sb->gpu_address() + td.vertexBufferOffset) : 0ull;
                     g.vertex_count = g.vertex_stride
                                          ? static_cast<uint32_t>((sb->length - td.vertexBufferOffset) /
                                                                  g.vertex_stride)
@@ -4792,6 +5662,7 @@ snapmetal::apple8::BlasBuildDesc build_blas_desc_from_mtl(
                 auto ib = ((SnapMTLBuffer*)td.indexBuffer)->_buf;
                 if (ib && ib->contents() && td.indexBufferOffset <= ib->length) {
                     g.index_data = static_cast<const uint8_t*>(ib->contents()) + td.indexBufferOffset;
+                    g.index_gpu_va = ib->gpu_address() ? (ib->gpu_address() + td.indexBufferOffset) : 0ull;
                     g.index_type = (td.indexType == MTLIndexTypeUInt32)
                                        ? snapmetal::apple8::BlasIndexType::Uint32
                                        : snapmetal::apple8::BlasIndexType::Uint16;
@@ -4803,6 +5674,9 @@ snapmetal::apple8::BlasBuildDesc build_blas_desc_from_mtl(
                     g.transform_3x4 = reinterpret_cast<const float*>(
                         static_cast<const uint8_t*>(mb->contents()) +
                         td.transformationMatrixBufferOffset);
+                    g.transform_gpu_va = mb->gpu_address()
+                                             ? (mb->gpu_address() + td.transformationMatrixBufferOffset)
+                                             : 0ull;
                     g.transform_column_major =
                         (td.transformationMatrixLayout != MTLMatrixLayoutRowMajor);
                 }
@@ -4818,6 +5692,8 @@ snapmetal::apple8::BlasBuildDesc build_blas_desc_from_mtl(
                 if (sb && sb->contents() && bd.boundingBoxBufferOffset <= sb->length) {
                     g.vertex_data =
                         static_cast<const uint8_t*>(sb->contents()) + bd.boundingBoxBufferOffset;
+                    g.vertex_gpu_va =
+                        sb->gpu_address() ? (sb->gpu_address() + bd.boundingBoxBufferOffset) : 0ull;
                 }
             }
             out.geometries.push_back(g);
@@ -5519,6 +6395,35 @@ snapmetal::apple8::TlasBuildDesc build_indirect_tlas_desc_from_mtl(
                                                 physicalCoordinates.x, physicalCoordinates.y);
     return MTLCoordinate2DMake(s.x, s.y);
 }
+- (void)resetUsingDescriptor:(MTLRasterizationRateMapDescriptor*)descriptor {
+    if (!descriptor || !gDevice) return;
+    snapmetal::apple8::RasterizationRateMapEngine::MapDesc md{};
+    const MTLSize ss = descriptor.screenSize;
+    md.screen_size = {static_cast<uint32_t>(ss.width), static_cast<uint32_t>(ss.height), 1u};
+    if (descriptor.label && descriptor.label.UTF8String) md.label = descriptor.label.UTF8String;
+    const NSUInteger lcnt = descriptor.layerCount;
+    md.layers.resize(static_cast<size_t>(lcnt));
+    for (NSUInteger li = 0; li < lcnt; ++li) {
+        MTLRasterizationRateLayerDescriptor* ld = [descriptor layerAtIndex:li];
+        if (!ld) return;
+        const MTLSize sc = ld.sampleCount;
+        md.layers[li].horizontal.resize(static_cast<size_t>(sc.width), 1.0f);
+        md.layers[li].vertical.resize(static_cast<size_t>(sc.height), 1.0f);
+        if (const float* hp = ld.horizontalSampleStorage) {
+            for (NSUInteger i = 0; i < sc.width; ++i) md.layers[li].horizontal[i] = hp[i];
+        } else if (ld.horizontal) {
+            for (NSUInteger i = 0; i < sc.width; ++i) md.layers[li].horizontal[i] = ld.horizontal[i].floatValue;
+        }
+        if (const float* vp = ld.verticalSampleStorage) {
+            for (NSUInteger i = 0; i < sc.height; ++i) md.layers[li].vertical[i] = vp[i];
+        } else if (ld.vertical) {
+            for (NSUInteger i = 0; i < sc.height; ++i) md.layers[li].vertical[i] = ld.vertical[i].floatValue;
+        }
+    }
+    if (auto nr = gDevice->new_rasterization_rate_map(md)) {
+        _rrm = std::move(nr);
+    }
+}
 @end
 
 // ---- Residency Set & Log State ----
@@ -5529,9 +6434,12 @@ snapmetal::apple8::TlasBuildDesc build_indirect_tlas_desc_from_mtl(
     uint64_t _traceId;
     std::shared_ptr<snapmetal::runtime::SnapResidencySet> _rs;
     NSMutableSet<id<MTLAllocation>>* _allocations;
+    NSMutableArray<SnapMTLHeap*>* _heaps;
+    NSArray<SnapMTLHeap*>* _committedHeaps;
     std::unordered_map<uint64_t, uint32_t> _boRefCounts;
     std::mutex _allocMu;
 }
+- (void)snapTrackCommittedInto:(const std::shared_ptr<snapmetal::runtime::SnapCommandBuffer>&)cb;
 @end
 @implementation SnapMTLResidencySet
 - (instancetype)init {
@@ -5539,6 +6447,7 @@ snapmetal::apple8::TlasBuildDesc build_indirect_tlas_desc_from_mtl(
     if (self) {
         _traceId = gNextTraceId.fetch_add(1u);
         _allocations = [NSMutableSet set];
+        _heaps = [NSMutableArray array];
     }
     return self;
 }
@@ -5560,6 +6469,8 @@ snapmetal::apple8::TlasBuildDesc build_indirect_tlas_desc_from_mtl(
     uint64_t sz = static_cast<uint64_t>(allocation.allocatedSize);
     bool is_buf = false;
     bool is_tex = false;
+    bool is_as = false;
+    bool is_heap = false;
     if (snap_is_cls((id)allocation, gClsSnapBuffer) && ((SnapMTLBuffer*)allocation)->_buf &&
         ((SnapMTLBuffer*)allocation)->_buf->bo) {
         aid = ((SnapMTLBuffer*)allocation)->_buf->bo->handle;
@@ -5568,12 +6479,22 @@ snapmetal::apple8::TlasBuildDesc build_indirect_tlas_desc_from_mtl(
                ((SnapMTLTexture*)allocation)->_tex->bo) {
         aid = ((SnapMTLTexture*)allocation)->_tex->bo->handle;
         is_tex = true;
+    } else if (snap_is_cls((id)allocation, gClsSnapAccelerationStructure) &&
+               ((SnapMTLAccelerationStructure*)allocation)->_as &&
+               ((SnapMTLAccelerationStructure*)allocation)->_as->bo) {
+        aid = ((SnapMTLAccelerationStructure*)allocation)->_as->bo->handle;
+        is_as = true;
+    } else if (snap_is_cls((id)allocation, gClsSnapHeap)) {
+        is_heap = true;
     }
     bool first_ref = false;
     {
         std::lock_guard<std::mutex> lock(_allocMu);
         if ([_allocations containsObject:allocation]) return;
         [_allocations addObject:allocation];
+        if (is_heap && ![_heaps containsObject:(SnapMTLHeap*)allocation]) {
+            [_heaps addObject:(SnapMTLHeap*)allocation];
+        }
         const uint32_t ref_cnt = ++_boRefCounts[aid];
         first_ref = (ref_cnt == 1u);
     }
@@ -5582,6 +6503,9 @@ snapmetal::apple8::TlasBuildDesc build_indirect_tlas_desc_from_mtl(
             _rs->add_buffer(((SnapMTLBuffer*)allocation)->_buf);
         } else if (is_tex) {
             _rs->add_texture(((SnapMTLTexture*)allocation)->_tex);
+        } else if (is_as) {
+            auto sas = ((SnapMTLAccelerationStructure*)allocation)->_as;
+            _rs->add_bo(aid, sas->bo, sz);
         } else {
             _rs->add_allocation(aid, sz);
         }
@@ -5594,18 +6518,28 @@ snapmetal::apple8::TlasBuildDesc build_indirect_tlas_desc_from_mtl(
 - (void)removeAllocation:(id<MTLAllocation>)allocation {
     if (!allocation || !_rs) return;
     uint64_t aid = reinterpret_cast<uintptr_t>((__bridge const void*)allocation);
+    bool is_heap = false;
     if (snap_is_cls((id)allocation, gClsSnapBuffer) && ((SnapMTLBuffer*)allocation)->_buf &&
         ((SnapMTLBuffer*)allocation)->_buf->bo) {
         aid = ((SnapMTLBuffer*)allocation)->_buf->bo->handle;
     } else if (snap_is_cls((id)allocation, gClsSnapTexture) && ((SnapMTLTexture*)allocation)->_tex &&
                ((SnapMTLTexture*)allocation)->_tex->bo) {
         aid = ((SnapMTLTexture*)allocation)->_tex->bo->handle;
+    } else if (snap_is_cls((id)allocation, gClsSnapAccelerationStructure) &&
+               ((SnapMTLAccelerationStructure*)allocation)->_as &&
+               ((SnapMTLAccelerationStructure*)allocation)->_as->bo) {
+        aid = ((SnapMTLAccelerationStructure*)allocation)->_as->bo->handle;
+    } else if (snap_is_cls((id)allocation, gClsSnapHeap)) {
+        is_heap = true;
     }
     bool last_ref = false;
     {
         std::lock_guard<std::mutex> lock(_allocMu);
         if (![_allocations containsObject:allocation]) return;
         [_allocations removeObject:allocation];
+        if (is_heap) {
+            [_heaps removeObject:(SnapMTLHeap*)allocation];
+        }
         auto it = _boRefCounts.find(aid);
         if (it != _boRefCounts.end()) {
             if (it->second <= 1u) {
@@ -5628,6 +6562,7 @@ snapmetal::apple8::TlasBuildDesc build_indirect_tlas_desc_from_mtl(
     {
         std::lock_guard<std::mutex> lock(_allocMu);
         [_allocations removeAllObjects];
+        [_heaps removeAllObjects];
         _boRefCounts.clear();
     }
     if (_rs) _rs->remove_all_allocations();
@@ -5645,7 +6580,25 @@ snapmetal::apple8::TlasBuildDesc build_indirect_tlas_desc_from_mtl(
     std::lock_guard<std::mutex> lock(_allocMu);
     return _allocations.count;
 }
-- (void)commit { if (_rs) _rs->commit(); }
+- (void)commit {
+    {
+        std::lock_guard<std::mutex> lock(_allocMu);
+        _committedHeaps = [_heaps copy];
+    }
+    if (_rs) _rs->commit();
+}
+- (void)snapTrackCommittedInto:(const std::shared_ptr<snapmetal::runtime::SnapCommandBuffer>&)cb {
+    if (!cb) return;
+    if (_rs) cb->use_residency_set(_rs);
+    NSArray<SnapMTLHeap*>* heaps = nil;
+    {
+        std::lock_guard<std::mutex> lock(_allocMu);
+        heaps = _committedHeaps;
+    }
+    for (SnapMTLHeap* h in heaps) {
+        [h snapTrackAllBosInto:cb];
+    }
+}
 @end
 
 @interface SnapMTLLogState : SnapMTLObject <MTLLogState> {
@@ -5750,6 +6703,7 @@ snapmetal::apple8::TlasBuildDesc build_indirect_tlas_desc_from_mtl(
     std::atomic<MTLIOStatus> _status;
     std::atomic<bool> _cancelled;
     std::atomic<bool> _committed;
+    BOOL _enqueued;
     NSError* _ioError;
     dispatch_group_t _group;
     std::mutex _ioMu;
@@ -5847,7 +6801,18 @@ sourceBytesPerImage:(NSUInteger)sourceBytesPerImage
         if (!fh || !st || !st->_tex) return false;
         const size_t depth = size.depth ? static_cast<size_t>(size.depth) : 1u;
         size_t height_rows = std::max<size_t>(1u, static_cast<size_t>(size.height));
-        if (snapmetal::runtime::SnapDevice::is_compressed_format(st->_tex->snap_format)) {
+        uint32_t ext_bw = 1u, ext_bh = 1u, ext_bpb = 0u;
+        size_t eff_row_bytes = static_cast<size_t>(sourceBytesPerRow);
+        if (snapmetal::runtime::sw_decoded_external_layout(
+                st->_tex->desc.pixel_format, &ext_bw, &ext_bh, &ext_bpb)) {
+            const bool is_pvrtc = snapmetal::runtime::is_pvrtc_mtl_format(st->_tex->desc.pixel_format);
+            const size_t bx = (static_cast<size_t>(size.width) + ext_bw - 1u) / ext_bw;
+            const size_t by = (static_cast<size_t>(size.height) + ext_bh - 1u) / ext_bh;
+            height_rows = is_pvrtc ? std::max<size_t>(2u, by) : std::max<size_t>(1u, by);
+            if (eff_row_bytes == 0u) {
+                eff_row_bytes = (is_pvrtc ? std::max<size_t>(2u, bx) : std::max<size_t>(1u, bx)) * ext_bpb;
+            }
+        } else if (snapmetal::runtime::SnapDevice::is_compressed_format(st->_tex->snap_format)) {
             uint32_t bw = 4u, bh = 4u;
             snapmetal::runtime::SnapDevice::compressed_block_dims(st->_tex->snap_format, &bw, &bh);
             height_rows = (static_cast<size_t>(size.height) + bh - 1u) / bh;
@@ -5855,10 +6820,10 @@ sourceBytesPerImage:(NSUInteger)sourceBytesPerImage
         }
         size_t img_bytes = static_cast<size_t>(sourceBytesPerImage);
         if (img_bytes == 0u) {
-            if (sourceBytesPerRow > 0u && height_rows > SIZE_MAX / static_cast<size_t>(sourceBytesPerRow)) {
+            if (eff_row_bytes > 0u && height_rows > SIZE_MAX / eff_row_bytes) {
                 return false;
             }
-            img_bytes = static_cast<size_t>(sourceBytesPerRow) * height_rows;
+            img_bytes = eff_row_bytes * height_rows;
         }
         if (img_bytes > 0u && depth > SIZE_MAX / img_bytes) return false;
         const size_t total = img_bytes * depth;
@@ -5902,7 +6867,10 @@ sourceBytesPerImage:(NSUInteger)sourceBytesPerImage
 - (void)addBarrier {}
 - (void)pushDebugGroup:(NSString*)string { (void)string; }
 - (void)popDebugGroup {}
-- (void)enqueue {}
+- (void)enqueue {
+    std::lock_guard<std::mutex> lock(_ioMu);
+    _enqueued = YES;
+}
 - (void)tryCancel {
     if (_status.load(std::memory_order_acquire) == MTLIOStatusPending) {
         _cancelled.store(true, std::memory_order_release);
@@ -6030,24 +6998,44 @@ std::shared_ptr<snapmetal::runtime::SnapSampler> snap_sampler_with_lod_clamp(
 }
 
 void snap_track_any_resource(const std::shared_ptr<snapmetal::runtime::SnapCommandBuffer>& cb,
-                             id<MTLResource> r) {
+                             id<MTLResource> r,
+                             MTLResourceUsage usage = 0u,
+                             bool is_compute = false) {
     if (!cb || !r) return;
+    const bool is_write = (usage & MTLResourceUsageWrite) != 0u;
+    const bool is_read = (usage == 0u) || ((usage & MTLResourceUsageRead) != 0u);
     if (snap_is_cls((id)r, gClsSnapBuffer)) {
-        cb->track_buffer(((SnapMTLBuffer*)r)->_buf);
+        auto buf = ((SnapMTLBuffer*)r)->_buf;
+        cb->track_buffer(buf);
+        if (buf && buf->bo) cb->note_use_resource_bo(buf->bo, is_read, is_write, is_compute);
     } else if (snap_is_cls((id)r, gClsSnapTexture)) {
-        cb->track_texture(((SnapMTLTexture*)r)->_tex);
+        auto tex = ((SnapMTLTexture*)r)->_tex;
+        cb->track_texture(tex);
+        if (tex && tex->bo) cb->note_use_resource_bo(tex->bo, is_read, is_write, is_compute);
     } else if (snap_is_cls((id)r, gClsSnapAccelerationStructure)) {
         auto as = ((SnapMTLAccelerationStructure*)r)->_as;
-        if (as && as->bo) cb->track_buffer(snap_make_bo_buffer_view(as->bo, as->size));
+        if (as && as->bo) {
+            cb->track_buffer(snap_make_bo_buffer_view(as->bo, as->size));
+            cb->note_use_resource_bo(as->bo, is_read, is_write, is_compute);
+        }
     } else if (snap_is_cls((id)r, gClsSnapIndirectCommandBuffer)) {
         auto icb = ((SnapMTLIndirectCommandBuffer*)r)->_icb;
-        if (icb && icb->bo) cb->track_buffer(snap_make_bo_buffer_view(icb->bo));
+        if (icb && icb->bo) {
+            cb->track_buffer(snap_make_bo_buffer_view(icb->bo));
+            cb->note_use_resource_bo(icb->bo, is_read, is_write, is_compute);
+        }
     } else if (snap_is_cls((id)r, gClsSnapVisibleFunctionTable)) {
         auto vft = ((SnapMTLVisibleFunctionTable*)r)->_vft;
-        if (vft && vft->table_bo) cb->track_buffer(snap_make_bo_buffer_view(vft->table_bo));
+        if (vft && vft->table_bo) {
+            cb->track_buffer(snap_make_bo_buffer_view(vft->table_bo));
+            cb->note_use_resource_bo(vft->table_bo, is_read, is_write, is_compute);
+        }
     } else if (snap_is_cls((id)r, gClsSnapIntersectionFunctionTable)) {
         auto ift = ((SnapMTLIntersectionFunctionTable*)r)->_ift;
-        if (ift && ift->table_bo) cb->track_buffer(snap_make_bo_buffer_view(ift->table_bo));
+        if (ift && ift->table_bo) {
+            cb->track_buffer(snap_make_bo_buffer_view(ift->table_bo));
+            cb->note_use_resource_bo(ift->table_bo, is_read, is_write, is_compute);
+        }
     }
 }
 
@@ -6071,14 +7059,16 @@ std::shared_ptr<snapmetal::runtime::SnapTexture> snap_make_3d_plane_view(
     view->desc.depth = 1u;
     view->desc.mip_levels = 1u;
     view->desc.array_length = 1u;
-    if (tex->ubwc && level == 0u && z_plane == 0u && tex->ubwc_layout.valid) {
-        // Preserve UBWC 4.0 flag-buffer + macro-tile layout for compatible 2D mip-0 slice-0 views.
-        view->ubwc = true;
+    if (tex->is_tile3() && level == 0u && z_plane == 0u && tex->ubwc_layout.valid) {
+        // Preserve UBWC 4.0 / uncompressed TILE6_3 macro-tile layout for compatible 2D mip-0 slice-0 views.
+        view->ubwc = tex->ubwc;
+        view->tile3_macro = tex->tile3_macro;
         view->ubwc_layout = tex->ubwc_layout;
         view->bytes_per_row = tex->ubwc_layout.data_pitch_bytes;
         view->base_offset = tex->base_offset;
     } else {
         view->ubwc = false;
+        view->tile3_macro = false;
         view->bytes_per_row = tex->mip_pitch(level);
         view->base_offset = static_cast<uint32_t>(new_base);
         view->init_mip_layout(view->bytes_per_row);
@@ -6135,6 +7125,32 @@ std::shared_ptr<snapmetal::runtime::SnapTexture> snap_make_3d_plane_view(
 }
 @end
 
+@interface SnapMTLLogContainer : NSObject <MTLLogContainer> {
+@public
+    NSArray<id<MTLFunctionLog>>* _entries;
+}
++ (instancetype)emptyContainer;
+@end
+
+@implementation SnapMTLLogContainer
++ (instancetype)emptyContainer {
+    static SnapMTLLogContainer* sEmpty = nil;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        sEmpty = [SnapMTLLogContainer new];
+        sEmpty->_entries = @[];
+    });
+    return sEmpty;
+}
+- (NSUInteger)count { return _entries ? _entries.count : 0u; }
+- (NSUInteger)countByEnumeratingWithState:(NSFastEnumerationState*)state
+                                  objects:(id __unsafe_unretained _Nullable [_Nonnull])buffer
+                                    count:(NSUInteger)len {
+    NSArray<id<MTLFunctionLog>>* arr = _entries ?: @[];
+    return [arr countByEnumeratingWithState:state objects:buffer count:len];
+}
+@end
+
 @interface SnapMTLCommandQueue : SnapMTLObject <MTLCommandQueue> {
 @public
     std::shared_ptr<snapmetal::runtime::SnapCommandQueue> _q;
@@ -6142,6 +7158,9 @@ std::shared_ptr<snapmetal::runtime::SnapTexture> snap_make_3d_plane_view(
     NSMutableArray<SnapMTLResidencySet*>* _residencySets;
     uint32_t _gpuPriority;
     uint32_t _bgGpuPriority;
+    NSUInteger _statOptions;
+    NSMutableArray* _requestedCounters;
+    BOOL _isOpenGLQueue;
 }
 @property(atomic, strong) dispatch_queue_t completionQueue;
 @end
@@ -6151,14 +7170,29 @@ std::shared_ptr<snapmetal::runtime::SnapTexture> snap_make_3d_plane_view(
     SnapMTLCommandQueue* _queue;
     std::shared_ptr<snapmetal::runtime::SnapCommandBuffer> _cb;
     std::mutex _errMu;
+    std::mutex _rsMu;
     NSError* _err;
     NSMutableDictionary* _userDictionary;
+    NSMutableArray<SnapMTLResidencySet*>* _usedResidencySets;
+    id<MTLLogContainer> _logs;
+    MTLCommandBufferErrorOption _errorOptions;
+    BOOL _enqueued;
+    NSUInteger _privateDataOffset;
+    BOOL _statEnabled;
 }
 @property(nonatomic, strong, readonly) NSMutableDictionary* userDictionary;
 @end
 
 @implementation SnapMTLEncoder
 - (void)endEncoding {}
+- (id)endEncodingAndRetrieveProgramAddressTable {
+    [self endEncoding];
+    return nil;
+}
+- (void)invalidateCompressedTexture:(id<MTLTexture>)t { (void)t; }
+- (void)invalidateCompressedTexture:(id<MTLTexture>)t slice:(NSUInteger)sl level:(NSUInteger)lvl {
+    (void)t; (void)sl; (void)lvl;
+}
 - (void)insertDebugSignpost:(NSString*)s { (void)s; }
 - (void)pushDebugGroup:(NSString*)s { (void)s; }
 - (void)popDebugGroup {}
@@ -6290,8 +7324,9 @@ std::shared_ptr<snapmetal::runtime::SnapTexture> snap_make_3d_plane_view(
     }
 }
 - (void)setDepthTestMinBound:(float)minBound maxBound:(float)maxBound {
-    (void)minBound;
-    (void)maxBound;
+    if (_cb && _cb->_cb) {
+        _cb->_cb->render_set_depth_test_bounds(minBound, maxBound);
+    }
 }
 - (void)setVertexAmplificationCount:(NSUInteger)count
                        viewMappings:(const MTLVertexAmplificationViewMapping*)viewMappings {
@@ -6332,12 +7367,24 @@ std::shared_ptr<snapmetal::runtime::SnapTexture> snap_make_3d_plane_view(
                                                     static_cast<uint64_t>(o));
     }
 }
-- (void)setColorAttachmentMap:(MTLLogicalToPhysicalColorAttachmentMap*)mapping { (void)mapping; }
+- (void)setColorAttachmentMap:(MTLLogicalToPhysicalColorAttachmentMap*)mapping {
+    if (!_cb || !_cb->_cb) return;
+    if (!mapping) {
+        _cb->_cb->render_set_color_attachment_map(nullptr, 0u);
+        return;
+    }
+    uint32_t mapped[8]{};
+    for (uint32_t i = 0u; i < 8u; ++i) {
+        mapped[i] = static_cast<uint32_t>([mapping getPhysicalIndexForLogicalIndex:i]);
+    }
+    _cb->_cb->render_set_color_attachment_map(mapped, 8u);
+}
 - (NSUInteger)tileWidth { return _tileWidth ? _tileWidth : 32u; }
 - (NSUInteger)tileHeight { return _tileHeight ? _tileHeight : 32u; }
 
 - (void)setVertexBuffer:(id<MTLBuffer>)b offset:(NSUInteger)o atIndex:(NSUInteger)i {
-    auto sb = snap_is_cls((id)b, gClsSnapBuffer) ? ((SnapMTLBuffer*)b)->_buf : nullptr;
+    static const std::shared_ptr<snapmetal::runtime::SnapBuffer> kNullBuf;
+    const auto& sb = snap_is_cls((id)b, gClsSnapBuffer) ? ((SnapMTLBuffer*)b)->_buf : kNullBuf;
     if (_cb && _cb->_cb) _cb->_cb->render_set_vertex_buffer(static_cast<uint32_t>(i), sb, o);
 }
 - (void)setVertexBufferOffset:(NSUInteger)o atIndex:(NSUInteger)i {
@@ -6346,8 +7393,11 @@ std::shared_ptr<snapmetal::runtime::SnapTexture> snap_make_3d_plane_view(
 - (void)setVertexBuffers:(const id<MTLBuffer> __unsafe_unretained[])b
                  offsets:(const NSUInteger[])o
                withRange:(NSRange)r {
+    auto* ccb = (_cb && _cb->_cb) ? _cb->_cb.get() : nullptr;
+    if (!ccb) return;
     for (NSUInteger k = 0; k < r.length; ++k) {
-        [self setVertexBuffer:b[k] offset:(o ? o[k] : 0) atIndex:r.location + k];
+        auto sb = snap_is_cls((id)b[k], gClsSnapBuffer) ? ((SnapMTLBuffer*)b[k])->_buf : nullptr;
+        ccb->render_set_vertex_buffer(static_cast<uint32_t>(r.location + k), sb, o ? o[k] : 0u);
     }
 }
 - (void)setVertexBytes:(const void*)p length:(NSUInteger)n atIndex:(NSUInteger)i {
@@ -6368,11 +7418,15 @@ std::shared_ptr<snapmetal::runtime::SnapTexture> snap_make_3d_plane_view(
                  offsets:(const NSUInteger[])o
         attributeStrides:(const NSUInteger[])strides
                withRange:(NSRange)r {
+    auto* ccb = (_cb && _cb->_cb) ? _cb->_cb.get() : nullptr;
+    if (!ccb) return;
     for (NSUInteger k = 0; k < r.length; ++k) {
-        [self setVertexBuffer:b[k]
-                       offset:(o ? o[k] : 0)
-              attributeStride:(strides ? strides[k] : MTLAttributeStrideStatic)
-                      atIndex:r.location + k];
+        auto sb = snap_is_cls((id)b[k], gClsSnapBuffer) ? ((SnapMTLBuffer*)b[k])->_buf : nullptr;
+        const NSUInteger stride = strides ? strides[k] : MTLAttributeStrideStatic;
+        const uint32_t dyn_stride =
+            (stride == MTLAttributeStrideStatic) ? 0u : static_cast<uint32_t>(stride);
+        ccb->render_set_vertex_buffer(static_cast<uint32_t>(r.location + k), sb, o ? o[k] : 0u,
+                                      dyn_stride);
     }
 }
 - (void)setVertexBufferOffset:(NSUInteger)o
@@ -6381,7 +7435,7 @@ std::shared_ptr<snapmetal::runtime::SnapTexture> snap_make_3d_plane_view(
     const uint32_t dyn_stride =
         (stride == MTLAttributeStrideStatic) ? 0u : static_cast<uint32_t>(stride);
     if (_cb && _cb->_cb) {
-        _cb->_cb->render_set_vertex_buffer_offset(static_cast<uint32_t>(i), o, dyn_stride);
+        _cb->_cb->render_set_vertex_buffer_offset(static_cast<uint32_t>(i), o, dyn_stride, true);
     }
 }
 - (void)setVertexBytes:(const void*)p
@@ -6395,7 +7449,8 @@ std::shared_ptr<snapmetal::runtime::SnapTexture> snap_make_3d_plane_view(
     }
 }
 - (void)setFragmentBuffer:(id<MTLBuffer>)b offset:(NSUInteger)o atIndex:(NSUInteger)i {
-    auto sb = snap_is_cls((id)b, gClsSnapBuffer) ? ((SnapMTLBuffer*)b)->_buf : nullptr;
+    static const std::shared_ptr<snapmetal::runtime::SnapBuffer> kNullBuf;
+    const auto& sb = snap_is_cls((id)b, gClsSnapBuffer) ? ((SnapMTLBuffer*)b)->_buf : kNullBuf;
     if (_cb && _cb->_cb) _cb->_cb->render_set_fragment_buffer(static_cast<uint32_t>(i), sb, o);
 }
 - (void)setFragmentBufferOffset:(NSUInteger)o atIndex:(NSUInteger)i {
@@ -6404,19 +7459,24 @@ std::shared_ptr<snapmetal::runtime::SnapTexture> snap_make_3d_plane_view(
 - (void)setFragmentBuffers:(const id<MTLBuffer> __unsafe_unretained[])b
                    offsets:(const NSUInteger[])o
                  withRange:(NSRange)r {
+    auto* ccb = (_cb && _cb->_cb) ? _cb->_cb.get() : nullptr;
+    if (!ccb) return;
     for (NSUInteger k = 0; k < r.length; ++k) {
-        [self setFragmentBuffer:b[k] offset:(o ? o[k] : 0) atIndex:r.location + k];
+        auto sb = snap_is_cls((id)b[k], gClsSnapBuffer) ? ((SnapMTLBuffer*)b[k])->_buf : nullptr;
+        ccb->render_set_fragment_buffer(static_cast<uint32_t>(r.location + k), sb, o ? o[k] : 0u);
     }
 }
 - (void)setFragmentBytes:(const void*)p length:(NSUInteger)n atIndex:(NSUInteger)i {
     if (_cb && _cb->_cb) _cb->_cb->render_set_fragment_bytes(static_cast<uint32_t>(i), p, n);
 }
 - (void)setVertexTexture:(id<MTLTexture>)t atIndex:(NSUInteger)i {
-    auto st = snap_is_cls((id)t, gClsSnapTexture) ? ((SnapMTLTexture*)t)->_tex : nullptr;
+    static const std::shared_ptr<snapmetal::runtime::SnapTexture> kNullTex;
+    const auto& st = snap_is_cls((id)t, gClsSnapTexture) ? ((SnapMTLTexture*)t)->_tex : kNullTex;
     if (_cb && _cb->_cb) _cb->_cb->render_set_vertex_texture(static_cast<uint32_t>(i), st);
 }
 - (void)setVertexSamplerState:(id<MTLSamplerState>)s atIndex:(NSUInteger)i {
-    auto ss = snap_is_cls((id)s, gClsSnapSampler) ? ((SnapMTLSampler*)s)->_samp : nullptr;
+    static const std::shared_ptr<snapmetal::runtime::SnapSampler> kNullSamp;
+    const auto& ss = snap_is_cls((id)s, gClsSnapSampler) ? ((SnapMTLSampler*)s)->_samp : kNullSamp;
     if (_cb && _cb->_cb) _cb->_cb->render_set_vertex_sampler(static_cast<uint32_t>(i), ss);
 }
 - (void)setVertexSamplerState:(id<MTLSamplerState>)s
@@ -6431,11 +7491,13 @@ std::shared_ptr<snapmetal::runtime::SnapTexture> snap_make_3d_plane_view(
                   lodMinClamps:(const float[])lodMins
                   lodMaxClamps:(const float[])lodMaxs
                      withRange:(NSRange)r {
+    auto* ccb = (_cb && _cb->_cb) ? _cb->_cb.get() : nullptr;
+    if (!ccb) return;
     for (NSUInteger k = 0; k < r.length; ++k) {
-        [self setVertexSamplerState:s[k]
-                        lodMinClamp:(lodMins ? lodMins[k] : 0.0f)
-                        lodMaxClamp:(lodMaxs ? lodMaxs[k] : FLT_MAX)
-                            atIndex:r.location + k];
+        ccb->render_set_vertex_sampler(
+            static_cast<uint32_t>(r.location + k),
+            snap_sampler_with_lod_clamp(s[k], lodMins ? lodMins[k] : 0.0f,
+                                        lodMaxs ? lodMaxs[k] : FLT_MAX));
     }
 }
 - (void)setVertexVisibleFunctionTable:(id<MTLVisibleFunctionTable>)ft atBufferIndex:(NSUInteger)i {
@@ -6472,21 +7534,31 @@ std::shared_ptr<snapmetal::runtime::SnapTexture> snap_make_3d_plane_view(
     _cb->_cb->render_set_vertex_acceleration_structure(static_cast<uint32_t>(i), sas);
 }
 - (void)setFragmentTexture:(id<MTLTexture>)t atIndex:(NSUInteger)i {
-    auto st = snap_is_cls((id)t, gClsSnapTexture) ? ((SnapMTLTexture*)t)->_tex : nullptr;
+    static const std::shared_ptr<snapmetal::runtime::SnapTexture> kNullTex;
+    const auto& st = snap_is_cls((id)t, gClsSnapTexture) ? ((SnapMTLTexture*)t)->_tex : kNullTex;
     if (_cb && _cb->_cb) _cb->_cb->render_set_fragment_texture(static_cast<uint32_t>(i), st);
 }
 - (void)setFragmentTextures:(const id<MTLTexture> __unsafe_unretained[])t withRange:(NSRange)r {
+    auto* ccb = (_cb && _cb->_cb) ? _cb->_cb.get() : nullptr;
+    if (!ccb) return;
+    static const std::shared_ptr<snapmetal::runtime::SnapTexture> kNullTex;
     for (NSUInteger k = 0; k < r.length; ++k) {
-        [self setFragmentTexture:t[k] atIndex:r.location + k];
+        const auto& st = snap_is_cls((id)t[k], gClsSnapTexture) ? ((SnapMTLTexture*)t[k])->_tex : kNullTex;
+        ccb->render_set_fragment_texture(static_cast<uint32_t>(r.location + k), st);
     }
 }
 - (void)setFragmentSamplerState:(id<MTLSamplerState>)s atIndex:(NSUInteger)i {
-    auto ss = snap_is_cls((id)s, gClsSnapSampler) ? ((SnapMTLSampler*)s)->_samp : nullptr;
+    static const std::shared_ptr<snapmetal::runtime::SnapSampler> kNullSamp;
+    const auto& ss = snap_is_cls((id)s, gClsSnapSampler) ? ((SnapMTLSampler*)s)->_samp : kNullSamp;
     if (_cb && _cb->_cb) _cb->_cb->render_set_fragment_sampler(static_cast<uint32_t>(i), ss);
 }
 - (void)setFragmentSamplerStates:(const id<MTLSamplerState> __unsafe_unretained[])s withRange:(NSRange)r {
+    auto* ccb = (_cb && _cb->_cb) ? _cb->_cb.get() : nullptr;
+    if (!ccb) return;
+    static const std::shared_ptr<snapmetal::runtime::SnapSampler> kNullSamp;
     for (NSUInteger k = 0; k < r.length; ++k) {
-        [self setFragmentSamplerState:s[k] atIndex:r.location + k];
+        const auto& ss = snap_is_cls((id)s[k], gClsSnapSampler) ? ((SnapMTLSampler*)s[k])->_samp : kNullSamp;
+        ccb->render_set_fragment_sampler(static_cast<uint32_t>(r.location + k), ss);
     }
 }
 - (void)setFragmentSamplerState:(id<MTLSamplerState>)s
@@ -6501,11 +7573,13 @@ std::shared_ptr<snapmetal::runtime::SnapTexture> snap_make_3d_plane_view(
                     lodMinClamps:(const float[])lodMins
                     lodMaxClamps:(const float[])lodMaxs
                        withRange:(NSRange)r {
+    auto* ccb = (_cb && _cb->_cb) ? _cb->_cb.get() : nullptr;
+    if (!ccb) return;
     for (NSUInteger k = 0; k < r.length; ++k) {
-        [self setFragmentSamplerState:s[k]
-                          lodMinClamp:(lodMins ? lodMins[k] : 0.0f)
-                          lodMaxClamp:(lodMaxs ? lodMaxs[k] : FLT_MAX)
-                              atIndex:r.location + k];
+        ccb->render_set_fragment_sampler(
+            static_cast<uint32_t>(r.location + k),
+            snap_sampler_with_lod_clamp(s[k], lodMins ? lodMins[k] : 0.0f,
+                                        lodMaxs ? lodMaxs[k] : FLT_MAX));
     }
 }
 - (void)setFragmentVisibleFunctionTable:(id<MTLVisibleFunctionTable>)ft atBufferIndex:(NSUInteger)i {
@@ -6701,9 +7775,9 @@ threadsPerMeshThreadgroup:(MTLSize)meshTg {
 }
 
 - (void)useResource:(id<MTLResource>)r usage:(MTLResourceUsage)u stages:(MTLRenderStages)s {
-    (void)u; (void)s;
+    (void)s;
     if (!_cb || !_cb->_cb || !r) return;
-    snap_track_any_resource(_cb->_cb, r);
+    snap_track_any_resource(_cb->_cb, r, u, /*is_compute=*/false);
 }
 - (void)useResources:(const id<MTLResource> __unsafe_unretained[])rs
                count:(NSUInteger)c
@@ -7128,11 +8202,21 @@ controlPointIndexBufferOffset:controlPointIndexBufferOffset
                usage:(MTLResourceUsage)u {
     [self useResources:rs count:c usage:u stages:(MTLRenderStageVertex | MTLRenderStageFragment)];
 }
-- (void)useHeap:(id<MTLHeap>)h { (void)h; }
-- (void)useHeap:(id<MTLHeap>)h stages:(MTLRenderStages)s { (void)h; (void)s; }
-- (void)useHeaps:(const id<MTLHeap> __unsafe_unretained[])hs count:(NSUInteger)c { (void)hs; (void)c; }
+- (void)useHeap:(id<MTLHeap>)h {
+    if (!_cb || !_cb->_cb || !snap_is_cls((id)h, gClsSnapHeap)) return;
+    [((SnapMTLHeap*)h) snapTrackAllBosInto:_cb->_cb];
+}
+- (void)useHeap:(id<MTLHeap>)h stages:(MTLRenderStages)s {
+    (void)s;
+    [self useHeap:h];
+}
+- (void)useHeaps:(const id<MTLHeap> __unsafe_unretained[])hs count:(NSUInteger)c {
+    if (!hs) return;
+    for (NSUInteger i = 0; i < c; ++i) [self useHeap:hs[i]];
+}
 - (void)useHeaps:(const id<MTLHeap> __unsafe_unretained[])hs count:(NSUInteger)c stages:(MTLRenderStages)s {
-    (void)hs; (void)c; (void)s;
+    (void)s;
+    [self useHeaps:hs count:c];
 }
 - (void)memoryBarrierWithResources:(const id<MTLResource> __unsafe_unretained[])rs
                              count:(NSUInteger)c
@@ -7143,8 +8227,8 @@ controlPointIndexBufferOffset:controlPointIndexBufferOffset
     if (_cb && _cb->_cb) _cb->_cb->render_memory_barrier();
 }
 - (void)useResidencySet:(id<MTLResidencySet>)rs {
-    if (_cb && _cb->_cb && snap_is_cls((id)rs, gClsSnapResidencySet)) {
-        _cb->_cb->use_residency_set(((SnapMTLResidencySet*)rs)->_rs);
+    if (_cb && snap_is_cls((id)rs, gClsSnapResidencySet)) {
+        [_cb useResidencySet:rs];
     }
 }
 - (void)useResidencySets:(const id<MTLResidencySet> __unsafe_unretained[])rs count:(NSUInteger)c {
@@ -7153,6 +8237,83 @@ controlPointIndexBufferOffset:controlPointIndexBufferOffset
 }
 - (BOOL)isMemorylessRender { return NO; }
 - (void)setDepthClipModeSPI:(MTLDepthClipMode)m { [self setDepthClipMode:m]; }
+- (void)setColorResolveTexture:(id<MTLTexture>)texture
+                         slice:(NSUInteger)slice
+                    depthPlane:(NSUInteger)depthPlane
+                         level:(NSUInteger)level
+                       atIndex:(NSUInteger)attachmentIndex {
+    (void)depthPlane;
+    if (!snap_is_cls((id)texture, gClsSnapTexture) || attachmentIndex >= 8u) return;
+    auto dst = ((SnapMTLTexture*)texture)->_tex;
+    for (auto& r : _resolves) {
+        if (r.color_index == static_cast<uint32_t>(attachmentIndex)) {
+            r.dst = dst;
+            r.dst_slice = static_cast<uint32_t>(slice);
+            r.dst_level = static_cast<uint32_t>(level);
+            return;
+        }
+    }
+    if (dst) {
+        SnapResolveCopy rc{};
+        rc.color_index = static_cast<uint32_t>(attachmentIndex);
+        rc.dst = dst;
+        rc.dst_slice = static_cast<uint32_t>(slice);
+        rc.dst_level = static_cast<uint32_t>(level);
+        rc.width = dst->desc.width;
+        rc.height = dst->desc.height;
+        _resolves.push_back(std::move(rc));
+    }
+}
+- (void)setColorResolveTexture:(id<MTLTexture>)texture
+                         slice:(NSUInteger)slice
+                    depthPlane:(NSUInteger)depthPlane
+                         level:(NSUInteger)level
+                       yInvert:(BOOL)yInvert
+                       atIndex:(NSUInteger)attachmentIndex {
+    (void)yInvert;
+    [self setColorResolveTexture:texture
+                           slice:slice
+                      depthPlane:depthPlane
+                           level:level
+                         atIndex:attachmentIndex];
+}
+- (void)setDepthResolveTexture:(id<MTLTexture>)texture
+                         slice:(NSUInteger)slice
+                    depthPlane:(NSUInteger)depthPlane
+                         level:(NSUInteger)level
+                       yInvert:(BOOL)yInvert {
+    (void)texture;
+    (void)slice;
+    (void)depthPlane;
+    (void)level;
+    (void)yInvert;
+}
+- (void)setStencilResolveTexture:(id<MTLTexture>)texture
+                           slice:(NSUInteger)slice
+                      depthPlane:(NSUInteger)depthPlane
+                           level:(NSUInteger)level
+                         yInvert:(BOOL)yInvert {
+    (void)texture;
+    (void)slice;
+    (void)depthPlane;
+    (void)level;
+    (void)yInvert;
+}
+- (void)setDepthCleared {}
+- (void)setStencilCleared {}
+- (void)setAlphaTestReferenceValue:(float)ref { (void)ref; }
+- (void)setPrimitiveRestartEnabled:(BOOL)enabled { (void)enabled; }
+- (void)setPrimitiveRestartEnabled:(BOOL)enabled index:(NSUInteger)index {
+    (void)enabled;
+    (void)index;
+}
+- (void)setProvokingVertexMode:(NSUInteger)mode { (void)mode; }
+- (void)setViewportTransformEnabled:(BOOL)enabled {
+    if (_cb && _cb->_cb) {
+        _cb->_cb->render_set_viewport_transform_enabled(enabled != NO);
+    }
+}
+- (void)setCommandDataCorruptModeSPI:(NSUInteger)mode { (void)mode; }
 - (void)setVertexAmplificationMode:(NSUInteger)mode value:(NSUInteger)value {
     (void)mode;
     if (value >= 1 && value <= 2) {
@@ -7215,6 +8376,9 @@ controlPointIndexBufferOffset:controlPointIndexBufferOffset
         _cb->_cb->compute_set_pipeline(((SnapMTLComputePipeline*)state)->_pipe);
     }
 }
+- (void)insertCompressedTextureReinterpretationFlush {
+    if (_cb && _cb->_cb) _cb->_cb->compute_memory_barrier();
+}
 - (void)setBuffer:(id<MTLBuffer>)b offset:(NSUInteger)o atIndex:(NSUInteger)i {
     auto sb = snap_is_cls((id)b, gClsSnapBuffer) ? ((SnapMTLBuffer*)b)->_buf : nullptr;
     if (_cb && _cb->_cb) _cb->_cb->compute_set_buffer(static_cast<uint32_t>(i), sb, o);
@@ -7223,7 +8387,12 @@ controlPointIndexBufferOffset:controlPointIndexBufferOffset
     if (_cb && _cb->_cb) _cb->_cb->compute_set_buffer_offset(static_cast<uint32_t>(i), o);
 }
 - (void)setBuffers:(const id<MTLBuffer> __unsafe_unretained[])b offsets:(const NSUInteger[])o withRange:(NSRange)r {
-    for (NSUInteger k = 0; k < r.length; ++k) [self setBuffer:b[k] offset:(o ? o[k] : 0) atIndex:r.location + k];
+    auto* ccb = (_cb && _cb->_cb) ? _cb->_cb.get() : nullptr;
+    if (!ccb) return;
+    for (NSUInteger k = 0; k < r.length; ++k) {
+        auto sb = snap_is_cls((id)b[k], gClsSnapBuffer) ? ((SnapMTLBuffer*)b[k])->_buf : nullptr;
+        ccb->compute_set_buffer(static_cast<uint32_t>(r.location + k), sb, o ? o[k] : 0u);
+    }
 }
 - (void)setBytes:(const void*)p length:(NSUInteger)n atIndex:(NSUInteger)i {
     if (_cb && _cb->_cb) _cb->_cb->compute_set_bytes(static_cast<uint32_t>(i), p, n);
@@ -7293,14 +8462,24 @@ controlPointIndexBufferOffset:controlPointIndexBufferOffset
     if (_cb && _cb->_cb) _cb->_cb->compute_set_texture(static_cast<uint32_t>(i), st);
 }
 - (void)setTextures:(const id<MTLTexture> __unsafe_unretained[])t withRange:(NSRange)r {
-    for (NSUInteger k = 0; k < r.length; ++k) [self setTexture:t[k] atIndex:r.location + k];
+    auto* ccb = (_cb && _cb->_cb) ? _cb->_cb.get() : nullptr;
+    if (!ccb) return;
+    for (NSUInteger k = 0; k < r.length; ++k) {
+        auto st = snap_is_cls((id)t[k], gClsSnapTexture) ? ((SnapMTLTexture*)t[k])->_tex : nullptr;
+        ccb->compute_set_texture(static_cast<uint32_t>(r.location + k), st);
+    }
 }
 - (void)setSamplerState:(id<MTLSamplerState>)s atIndex:(NSUInteger)i {
     auto ss = snap_is_cls((id)s, gClsSnapSampler) ? ((SnapMTLSampler*)s)->_samp : nullptr;
     if (_cb && _cb->_cb) _cb->_cb->compute_set_sampler(static_cast<uint32_t>(i), ss);
 }
 - (void)setSamplerStates:(const id<MTLSamplerState> __unsafe_unretained[])s withRange:(NSRange)r {
-    for (NSUInteger k = 0; k < r.length; ++k) [self setSamplerState:s[k] atIndex:r.location + k];
+    auto* ccb = (_cb && _cb->_cb) ? _cb->_cb.get() : nullptr;
+    if (!ccb) return;
+    for (NSUInteger k = 0; k < r.length; ++k) {
+        auto ss = snap_is_cls((id)s[k], gClsSnapSampler) ? ((SnapMTLSampler*)s[k])->_samp : nullptr;
+        ccb->compute_set_sampler(static_cast<uint32_t>(r.location + k), ss);
+    }
 }
 - (void)setSamplerState:(id<MTLSamplerState>)s
             lodMinClamp:(float)lodMin
@@ -7314,11 +8493,13 @@ controlPointIndexBufferOffset:controlPointIndexBufferOffset
             lodMinClamps:(const float[])lodMins
             lodMaxClamps:(const float[])lodMaxs
                withRange:(NSRange)r {
+    auto* ccb = (_cb && _cb->_cb) ? _cb->_cb.get() : nullptr;
+    if (!ccb) return;
     for (NSUInteger k = 0; k < r.length; ++k) {
-        [self setSamplerState:s[k]
-                  lodMinClamp:(lodMins ? lodMins[k] : 0.0f)
-                  lodMaxClamp:(lodMaxs ? lodMaxs[k] : FLT_MAX)
-                      atIndex:r.location + k];
+        ccb->compute_set_sampler(
+            static_cast<uint32_t>(r.location + k),
+            snap_sampler_with_lod_clamp(s[k], lodMins ? lodMins[k] : 0.0f,
+                                        lodMaxs ? lodMaxs[k] : FLT_MAX));
     }
 }
 - (void)setThreadgroupMemoryLength:(NSUInteger)n atIndex:(NSUInteger)i {
@@ -7358,9 +8539,8 @@ controlPointIndexBufferOffset:controlPointIndexBufferOffset
         args.stageInSize[0], args.stageInSize[1], args.stageInSize[2]);
 }
 - (void)useResource:(id<MTLResource>)r usage:(MTLResourceUsage)u {
-    (void)u;
     if (!_cb || !_cb->_cb || !r) return;
-    snap_track_any_resource(_cb->_cb, r);
+    snap_track_any_resource(_cb->_cb, r, u, /*is_compute=*/true);
 }
 - (void)memoryBarrierWithScope:(MTLBarrierScope)s {
     (void)s;
@@ -7433,8 +8613,14 @@ controlPointIndexBufferOffset:controlPointIndexBufferOffset
         [self useResource:rs[i] usage:u];
     }
 }
-- (void)useHeap:(id<MTLHeap>)h { (void)h; }
-- (void)useHeaps:(const id<MTLHeap> __unsafe_unretained[])hs count:(NSUInteger)c { (void)hs; (void)c; }
+- (void)useHeap:(id<MTLHeap>)h {
+    if (!_cb || !_cb->_cb || !snap_is_cls((id)h, gClsSnapHeap)) return;
+    [((SnapMTLHeap*)h) snapTrackAllBosInto:_cb->_cb];
+}
+- (void)useHeaps:(const id<MTLHeap> __unsafe_unretained[])hs count:(NSUInteger)c {
+    if (!hs) return;
+    for (NSUInteger i = 0; i < c; ++i) [self useHeap:hs[i]];
+}
 - (void)memoryBarrierWithResources:(const id<MTLResource> __unsafe_unretained[])rs count:(NSUInteger)c {
     (void)rs; (void)c;
     if (gDevice) gDevice->probe().hit(snapmetal::runtime::ApiHitKind::MemoryOrTexBarrier);
@@ -7451,8 +8637,8 @@ controlPointIndexBufferOffset:controlPointIndexBufferOffset
     _cb->_cb->compute_wait_fence(sf);
 }
 - (void)useResidencySet:(id<MTLResidencySet>)rs {
-    if (_cb && _cb->_cb && snap_is_cls((id)rs, gClsSnapResidencySet)) {
-        _cb->_cb->use_residency_set(((SnapMTLResidencySet*)rs)->_rs);
+    if (_cb && snap_is_cls((id)rs, gClsSnapResidencySet)) {
+        [_cb useResidencySet:rs];
     }
 }
 - (void)useResidencySets:(const id<MTLResidencySet> __unsafe_unretained[])rs count:(NSUInteger)c {
@@ -7719,13 +8905,26 @@ controlPointIndexBufferOffset:controlPointIndexBufferOffset
                    resetCounters:(BOOL)resetCounters
                   countersBuffer:(id<MTLBuffer>)countersBuffer
             countersBufferOffset:(NSUInteger)countersBufferOffset {
-    (void)texture; (void)region; (void)mipLevel; (void)slice; (void)resetCounters;
-    (void)countersBuffer; (void)countersBufferOffset;
+    // Software fallback: zero-fill caller's counter buffer so no uninitialized garbage is observed.
+    (void)texture; (void)mipLevel; (void)slice; (void)resetCounters;
+    if (!snap_is_cls((id)countersBuffer, gClsSnapBuffer)) return;
+    auto sb = ((SnapMTLBuffer*)countersBuffer)->_buf;
+    if (!sb || !sb->contents()) return;
+    const size_t n = snapmetal::runtime::zero_texture_access_counters_buffer(
+        sb->contents(), static_cast<size_t>(sb->length),
+        static_cast<size_t>(countersBufferOffset),
+        static_cast<uint32_t>(region.size.width),
+        static_cast<uint32_t>(region.size.height),
+        static_cast<uint32_t>(region.size.depth));
+    if (n > 0u) {
+        [(SnapMTLBuffer*)countersBuffer snapDidModifyRange:NSMakeRange(countersBufferOffset, n)];
+    }
 }
 - (void)resetTextureAccessCounters:(id<MTLTexture>)texture
                             region:(MTLRegion)region
                           mipLevel:(NSUInteger)mipLevel
                              slice:(NSUInteger)slice {
+    // Software fallback: counters are always zero-initialized.
     (void)texture; (void)region; (void)mipLevel; (void)slice;
 }
 - (void)copyFromTensor:(id<MTLTensor>)sourceTensor
@@ -7734,8 +8933,9 @@ controlPointIndexBufferOffset:controlPointIndexBufferOffset
               toTensor:(id<MTLTensor>)destinationTensor
      destinationOrigin:(MTLTensorExtents*)destinationOrigin
  destinationDimensions:(MTLTensorExtents*)destinationDimensions {
-    (void)sourceTensor; (void)sourceOrigin; (void)sourceDimensions;
-    (void)destinationTensor; (void)destinationOrigin; (void)destinationDimensions;
+    (void)destinationDimensions;
+    snap_copy_tensor_cpu(sourceTensor, sourceOrigin, sourceDimensions,
+                         destinationTensor, destinationOrigin, sourceDimensions);
 }
 - (void)copyFromTensor:(id<MTLTensor>)sourceTensor
           sourceOrigin:(MTLTensorExtents*)sourceOrigin
@@ -7745,8 +8945,10 @@ controlPointIndexBufferOffset:controlPointIndexBufferOffset
      destinationOrigin:(MTLTensorExtents*)destinationOrigin
  destinationDimensions:(MTLTensorExtents*)destinationDimensions
       destinationPlane:(MTLTensorPlaneType)destinationPlane {
-    (void)sourceTensor; (void)sourceOrigin; (void)sourceDimensions; (void)sourcePlane;
-    (void)destinationTensor; (void)destinationOrigin; (void)destinationDimensions; (void)destinationPlane;
+    if (sourcePlane != MTLTensorPlaneTypeData || destinationPlane != MTLTensorPlaneTypeData) return;
+    (void)destinationDimensions;
+    snap_copy_tensor_cpu(sourceTensor, sourceOrigin, sourceDimensions,
+                         destinationTensor, destinationOrigin, sourceDimensions);
 }
 - (void)fillBuffer:(id<MTLBuffer>)buffer range:(NSRange)range pattern4:(uint32_t)pattern {
     if (!_cb || !_cb->_cb || !snap_is_cls((id)buffer, gClsSnapBuffer) || range.length == 0) return;
@@ -7769,7 +8971,15 @@ controlPointIndexBufferOffset:controlPointIndexBufferOffset
               slice:(NSUInteger)sl
              region:(MTLRegion)reg
               color:(MTLClearColor)c {
-    (void)t; (void)lvl; (void)sl; (void)reg; (void)c;
+    if (!t || !snap_is_cls((id)t, gClsSnapTexture)) return;
+    auto st = ((SnapMTLTexture*)t)->_tex;
+    if (!st) return;
+    [self fillTexture:t
+                level:lvl
+                slice:sl
+               region:reg
+                color:c
+          pixelFormat:static_cast<MTLPixelFormat>(st->desc.pixel_format)];
 }
 - (void)fillTexture:(id<MTLTexture>)t
               level:(NSUInteger)lvl
@@ -7777,7 +8987,11 @@ controlPointIndexBufferOffset:controlPointIndexBufferOffset
              region:(MTLRegion)reg
               color:(MTLClearColor)c
         pixelFormat:(MTLPixelFormat)pf {
-    (void)t; (void)lvl; (void)sl; (void)reg; (void)c; (void)pf;
+    uint8_t px[16]{};
+    const size_t px_sz = snapmetal::runtime::pack_clear_color_pixel(
+        static_cast<uint32_t>(pf), c.red, c.green, c.blue, c.alpha, px);
+    if (px_sz == 0u) return;
+    [self fillTexture:t level:lvl slice:sl region:reg bytes:px length:px_sz];
 }
 - (void)fillTexture:(id<MTLTexture>)t
               level:(NSUInteger)lvl
@@ -7785,7 +8999,28 @@ controlPointIndexBufferOffset:controlPointIndexBufferOffset
              region:(MTLRegion)reg
               bytes:(const void*)bytes
              length:(NSUInteger)len {
-    (void)t; (void)lvl; (void)sl; (void)reg; (void)bytes; (void)len;
+    if (!t || !bytes || len == 0u || !snap_is_cls((id)t, gClsSnapTexture)) return;
+    auto st = ((SnapMTLTexture*)t)->_tex;
+    if (!st || reg.size.width == 0u || reg.size.height == 0u || reg.size.depth == 0u) return;
+    const size_t bpp = static_cast<size_t>(len);
+    const size_t row_bytes = static_cast<size_t>(reg.size.width) * bpp;
+    std::vector<uint8_t> row(row_bytes);
+    const uint8_t* pat = static_cast<const uint8_t*>(bytes);
+    for (size_t x = 0u; x < static_cast<size_t>(reg.size.width); ++x) {
+        std::memcpy(row.data() + x * bpp, pat, bpp);
+    }
+    const uint32_t d = static_cast<uint32_t>(reg.size.depth);
+    const uint32_t h = static_cast<uint32_t>(reg.size.height);
+    for (uint32_t z = 0u; z < d; ++z) {
+        for (uint32_t y = 0u; y < h; ++y) {
+            (void)st->replace_region(static_cast<uint32_t>(reg.origin.x),
+                                     static_cast<uint32_t>(reg.origin.y) + y,
+                                     static_cast<uint32_t>(reg.origin.z) + z,
+                                     static_cast<uint32_t>(reg.size.width), 1u, 1u,
+                                     static_cast<uint32_t>(lvl), static_cast<uint32_t>(sl),
+                                     row.data(), row_bytes, row_bytes);
+        }
+    }
 }
 - (void)invalidateCompressedTexture:(id<MTLTexture>)t { (void)t; }
 - (void)invalidateCompressedTexture:(id<MTLTexture>)t slice:(NSUInteger)sl level:(NSUInteger)lvl {
@@ -7984,9 +9219,8 @@ controlPointIndexBufferOffset:controlPointIndexBufferOffset
     _cb->_cb->accel_wait_fence(sf);
 }
 - (void)useResource:(id<MTLResource>)resource usage:(MTLResourceUsage)usage {
-    (void)usage;
     if (!_cb || !_cb->_cb || !resource) return;
-    snap_track_any_resource(_cb->_cb, resource);
+    snap_track_any_resource(_cb->_cb, resource, usage, /*is_compute=*/true);
 }
 - (void)useResources:(const id<MTLResource> __nonnull[])resources
                count:(NSUInteger)count
@@ -7996,9 +9230,13 @@ controlPointIndexBufferOffset:controlPointIndexBufferOffset
         [self useResource:resources[i] usage:usage];
     }
 }
-- (void)useHeap:(id<MTLHeap>)heap { (void)heap; }
+- (void)useHeap:(id<MTLHeap>)heap {
+    if (!_cb || !_cb->_cb || !snap_is_cls((id)heap, gClsSnapHeap)) return;
+    [((SnapMTLHeap*)heap) snapTrackAllBosInto:_cb->_cb];
+}
 - (void)useHeaps:(const id<MTLHeap> __nonnull[])heaps count:(NSUInteger)count {
-    (void)heaps; (void)count;
+    if (!heaps) return;
+    for (NSUInteger i = 0; i < count; ++i) [self useHeap:heaps[i]];
 }
 - (void)sampleCountersInBuffer:(id<MTLCounterSampleBuffer>)sampleBuffer
                  atSampleIndex:(NSUInteger)sampleIndex
@@ -8235,7 +9473,9 @@ controlPointIndexBufferOffset:controlPointIndexBufferOffset
 - (CFTimeInterval)GPUStartTime { return _cb ? _cb->gpu_start_time() : 0.0; }
 - (CFTimeInterval)GPUEndTime { return _cb ? _cb->gpu_end_time() : 0.0; }
 - (void)setProtectionOptions:(uint64_t)options { (void)options; }
-- (void)enqueue {}
+- (void)enqueue {
+    _enqueued = YES;
+}
 - (void)pushDebugGroup:(NSString*)s { (void)s; }
 - (void)popDebugGroup {}
 - (void)encodeCacheHintTag:(uint64_t)t resourceGroups:(const id __unsafe_unretained[])g count:(NSUInteger)c {
@@ -8250,13 +9490,17 @@ controlPointIndexBufferOffset:controlPointIndexBufferOffset
     if (_cb->status() >= 2u) {
         SnapMTLCommandBuffer* strongSelf = self;
         _cb->add_scheduled_handler([copy, strongSelf]() {
-            copy((id<MTLCommandBuffer>)strongSelf);
+            @autoreleasepool {
+                copy((id<MTLCommandBuffer>)strongSelf);
+            }
         });
     } else {
         __weak SnapMTLCommandBuffer* wself = self;
         _cb->add_scheduled_handler([copy, wself]() {
-            SnapMTLCommandBuffer* s = wself;
-            if (s) copy((id<MTLCommandBuffer>)s);
+            @autoreleasepool {
+                SnapMTLCommandBuffer* s = wself;
+                if (s) copy((id<MTLCommandBuffer>)s);
+            }
         });
     }
 }
@@ -8268,9 +9512,11 @@ controlPointIndexBufferOffset:controlPointIndexBufferOffset
         SnapMTLCommandBuffer* strongSelf = self;
         _cb->add_completed_handler([copy, strongSelf, cq]() {
             if (cq) {
-                dispatch_async(cq, ^{ copy((id<MTLCommandBuffer>)strongSelf); });
+                dispatch_async(cq, ^{
+                    @autoreleasepool { copy((id<MTLCommandBuffer>)strongSelf); }
+                });
             } else {
-                copy((id<MTLCommandBuffer>)strongSelf);
+                @autoreleasepool { copy((id<MTLCommandBuffer>)strongSelf); }
             }
         });
     } else {
@@ -8279,18 +9525,107 @@ controlPointIndexBufferOffset:controlPointIndexBufferOffset
             SnapMTLCommandBuffer* s = wself;
             if (!s) return;
             if (cq) {
-                dispatch_async(cq, ^{ copy((id<MTLCommandBuffer>)s); });
+                dispatch_async(cq, ^{
+                    @autoreleasepool { copy((id<MTLCommandBuffer>)s); }
+                });
             } else {
-                copy((id<MTLCommandBuffer>)s);
+                @autoreleasepool { copy((id<MTLCommandBuffer>)s); }
             }
         });
     }
 }
+static uint32_t snapmetal_ticks_to_us(uint64_t dt_ticks) noexcept {
+    static mach_timebase_info_data_t tb{1u, 1u};
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        mach_timebase_info(&tb);
+        if (tb.denom == 0u) tb.denom = 1u;
+    });
+    const __uint128_t ns = (static_cast<__uint128_t>(dt_ticks) * tb.numer) / tb.denom;
+    const uint64_t us = static_cast<uint64_t>(ns / 1000ull);
+    return static_cast<uint32_t>(us > 0xffffffffull ? 0xffffffffull : us);
+}
+static id (*gOrigCAMetalLayerNextDrawable)(id, SEL) = nullptr;
+static id snap_maps_next_drawable(id self, SEL _cmd) {
+    const uint64_t t0 = mach_absolute_time();
+    id drw = gOrigCAMetalLayerNextDrawable ? gOrigCAMetalLayerNextDrawable(self, _cmd) : nil;
+    if (gDevice && gDevice->is_maps_process()) {
+        const uint32_t dur_us = snapmetal_ticks_to_us(mach_absolute_time() - t0);
+        if (dur_us > 2000u || gDevice->maps_in_init_window()) {
+            gDevice->note_maps_stutter(8u, 0u, dur_us, drw ? 1u : 0u, 0u, 0u, 0u, "nextDraw");
+        }
+    }
+    return drw;
+}
+static void snapmetal_install_maps_layer_probe(void) {
+    if (!gDevice || !gDevice->is_maps_process()) return;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        Class cls = objc_getClass("CAMetalLayer");
+        if (!cls) return;
+        Method m = class_getInstanceMethod(cls, @selector(nextDrawable));
+        if (!m) return;
+        gOrigCAMetalLayerNextDrawable = reinterpret_cast<id (*)(id, SEL)>(method_getImplementation(m));
+        method_setImplementation(m, reinterpret_cast<IMP>(snap_maps_next_drawable));
+    });
+}
+static dispatch_queue_t snapmetal_present_queue() {
+    static dispatch_queue_t q = nil;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        dispatch_queue_attr_t attr = dispatch_queue_attr_make_with_qos_class(
+            DISPATCH_QUEUE_SERIAL, QOS_CLASS_USER_INTERACTIVE, 0);
+        q = dispatch_queue_create("org.snapmetal.present", attr);
+    });
+    return q;
+}
 - (void)presentDrawable:(id<MTLDrawable>)drawable {
-    [self addCompletedHandler:^(__unused id<MTLCommandBuffer> cb) { [drawable present]; }];
+    if (!drawable) return;
+    const uint64_t t_entry = (gDevice && gDevice->is_maps_process()) ? mach_absolute_time() : 0ull;
+    [self addCompletedHandler:^(__unused id<MTLCommandBuffer> cb) {
+        const uint64_t t_comp = (t_entry != 0ull) ? mach_absolute_time() : 0ull;
+        dispatch_async(snapmetal_present_queue(), ^{
+            @autoreleasepool {
+                const uint64_t t_hop = (t_entry != 0ull) ? mach_absolute_time() : 0ull;
+                [drawable present];
+                if (t_entry != 0ull && gDevice && gDevice->is_maps_process()) {
+                    const uint64_t t_end = mach_absolute_time();
+                    const uint32_t comp_us = snapmetal_ticks_to_us(t_comp - t_entry);
+                    const uint32_t hop_us = snapmetal_ticks_to_us(t_hop - t_comp);
+                    const uint32_t pres_us = snapmetal_ticks_to_us(t_end - t_hop);
+                    const uint32_t tot_us = snapmetal_ticks_to_us(t_end - t_entry);
+                    if (tot_us > 8000u || hop_us > 2000u || gDevice->maps_in_init_window()) {
+                        gDevice->note_maps_stutter(7u, 0u, tot_us, comp_us, hop_us, pres_us, 0u,
+                                                   "present");
+                    }
+                }
+            }
+        });
+    }];
 }
 - (void)presentDrawable:(id<MTLDrawable>)drawable atTime:(CFTimeInterval)time {
-    [self addCompletedHandler:^(__unused id<MTLCommandBuffer> cb) { [drawable presentAtTime:time]; }];
+    if (!drawable) return;
+    const uint64_t t_entry = (gDevice && gDevice->is_maps_process()) ? mach_absolute_time() : 0ull;
+    [self addCompletedHandler:^(__unused id<MTLCommandBuffer> cb) {
+        const uint64_t t_comp = (t_entry != 0ull) ? mach_absolute_time() : 0ull;
+        dispatch_async(snapmetal_present_queue(), ^{
+            @autoreleasepool {
+                const uint64_t t_hop = (t_entry != 0ull) ? mach_absolute_time() : 0ull;
+                [drawable presentAtTime:time];
+                if (t_entry != 0ull && gDevice && gDevice->is_maps_process()) {
+                    const uint64_t t_end = mach_absolute_time();
+                    const uint32_t comp_us = snapmetal_ticks_to_us(t_comp - t_entry);
+                    const uint32_t hop_us = snapmetal_ticks_to_us(t_hop - t_comp);
+                    const uint32_t pres_us = snapmetal_ticks_to_us(t_end - t_hop);
+                    const uint32_t tot_us = snapmetal_ticks_to_us(t_end - t_entry);
+                    if (tot_us > 8000u || hop_us > 2000u || gDevice->maps_in_init_window()) {
+                        gDevice->note_maps_stutter(7u, 0u, tot_us, comp_us, hop_us, pres_us, 0u,
+                                                   "present");
+                    }
+                }
+            }
+        });
+    }];
 }
 - (void)encodeSignalEvent:(id<MTLEvent>)event value:(uint64_t)value {
     if (!_cb) return;
@@ -8306,30 +9641,62 @@ controlPointIndexBufferOffset:controlPointIndexBufferOffset
 }
 - (id<MTLRenderCommandEncoder>)renderCommandEncoderWithDescriptor:(MTLRenderPassDescriptor*)d {
     if (!_cb || !d) return nil;
+    static BOOL sHasTileWidth = NO;
+    static BOOL sHasTileHeight = NO;
+    static BOOL sHasImageblockSampleLength = NO;
+    static BOOL sHasThreadgroupMemoryLength = NO;
+    static BOOL sHasRenderTargetArrayLength = NO;
+    static BOOL sHasRasterizationRateMap = NO;
+    static BOOL sHasGetSamplePositions = NO;
+    static BOOL sHasSampleBufferAttachments = NO;
+    static BOOL sHasOpenGLModeEnabled = NO;
+    static SEL sOpenGLModeSel = nullptr;
+    static dispatch_once_t sRpdSelOnce;
+    dispatch_once(&sRpdSelOnce, ^{
+        Class cls = [d class];
+        sHasTileWidth = [cls instancesRespondToSelector:@selector(tileWidth)];
+        sHasTileHeight = [cls instancesRespondToSelector:@selector(tileHeight)];
+        sHasImageblockSampleLength = [cls instancesRespondToSelector:@selector(imageblockSampleLength)];
+        sHasThreadgroupMemoryLength = [cls instancesRespondToSelector:@selector(threadgroupMemoryLength)];
+        sHasRenderTargetArrayLength = [cls instancesRespondToSelector:@selector(renderTargetArrayLength)];
+        sHasRasterizationRateMap = [cls instancesRespondToSelector:@selector(rasterizationRateMap)];
+        sHasGetSamplePositions = [cls instancesRespondToSelector:@selector(getSamplePositions:count:)];
+        sHasSampleBufferAttachments = [cls instancesRespondToSelector:@selector(sampleBufferAttachments)];
+        if ([cls instancesRespondToSelector:@selector(isOpenGLModeEnabled)]) {
+            sHasOpenGLModeEnabled = YES;
+            sOpenGLModeSel = @selector(isOpenGLModeEnabled);
+        } else if ([cls instancesRespondToSelector:@selector(openGLModeEnabled)]) {
+            sHasOpenGLModeEnabled = YES;
+            sOpenGLModeSel = @selector(openGLModeEnabled);
+        }
+    });
     snapmetal::runtime::RenderPassBeginDesc rp{};
-    if ([d respondsToSelector:@selector(tileWidth)]) {
+    if (sHasOpenGLModeEnabled && sOpenGLModeSel) {
+        rp.opengl_mode = ((BOOL(*)(id, SEL))objc_msgSend)(d, sOpenGLModeSel) != NO;
+    }
+    if (sHasTileWidth) {
         rp.tile_width = static_cast<uint32_t>(d.tileWidth);
     }
-    if ([d respondsToSelector:@selector(tileHeight)]) {
+    if (sHasTileHeight) {
         rp.tile_height = static_cast<uint32_t>(d.tileHeight);
     }
-    if ([d respondsToSelector:@selector(imageblockSampleLength)]) {
+    if (sHasImageblockSampleLength) {
         rp.imageblock_sample_length = static_cast<uint32_t>(d.imageblockSampleLength);
     }
-    if ([d respondsToSelector:@selector(threadgroupMemoryLength)]) {
+    if (sHasThreadgroupMemoryLength) {
         rp.threadgroup_memory_length = static_cast<uint32_t>(d.threadgroupMemoryLength);
     }
-    if ([d respondsToSelector:@selector(renderTargetArrayLength)] && d.renderTargetArrayLength > 0) {
+    if (sHasRenderTargetArrayLength && d.renderTargetArrayLength > 0) {
         rp.render_target_array_length = static_cast<uint32_t>(d.renderTargetArrayLength);
     }
     if (d.visibilityResultBuffer && snap_is_cls((id)d.visibilityResultBuffer, gClsSnapBuffer)) {
         rp.visibility_result_buffer = ((SnapMTLBuffer*)d.visibilityResultBuffer)->_buf;
     }
-    if ([d respondsToSelector:@selector(rasterizationRateMap)] && d.rasterizationRateMap &&
+    if (sHasRasterizationRateMap && d.rasterizationRateMap &&
         snap_is_cls((id)d.rasterizationRateMap, gClsSnapRasterizationRateMap)) {
         rp.rasterization_rate_map = ((SnapMTLRasterizationRateMap*)d.rasterizationRateMap)->_rrm;
     }
-    if ([d respondsToSelector:@selector(getSamplePositions:count:)]) {
+    if (sHasGetSamplePositions) {
         // Apple's MTLRenderPassDescriptorInternal asserts (SIGABRT) if count > maxCustomSamplePositions (4)
         // or if count != configured sample count. Always query count=0 first per Metal spec!
         const NSUInteger nsp = [d getSamplePositions:nullptr count:0];
@@ -8351,7 +9718,8 @@ controlPointIndexBufferOffset:controlPointIndexBufferOffset
         if (w > 0u) rp.width = (rp.width == 0u) ? w : std::min(rp.width, w);
         if (h > 0u) rp.height = (rp.height == 0u) ? h : std::min(rp.height, h);
     };
-    std::vector<SnapResolveCopy> resolves;
+    std::array<SnapResolveCopy, 8> resolves_inline{};
+    size_t resolves_count = 0u;
     for (NSUInteger i = 0; i < 8; ++i) {
         MTLRenderPassColorAttachmentDescriptor* ca = d.colorAttachments[i];
         if (!ca) continue;
@@ -8430,7 +9798,7 @@ controlPointIndexBufferOffset:controlPointIndexBufferOffset
             rc.width = std::min(tex->mip_width(rc.src_level), rtex->mip_width(rc.dst_level));
             rc.height = std::min(tex->mip_height(rc.src_level), rtex->mip_height(rc.dst_level));
             rc.active = (sa != MTLStoreActionUnknown);
-            resolves.push_back(std::move(rc));
+            resolves_inline[resolves_count++] = std::move(rc);
         }
     }
     if (d.depthAttachment && snap_is_cls((id)d.depthAttachment.texture, gClsSnapTexture)) {
@@ -8520,10 +9888,15 @@ controlPointIndexBufferOffset:controlPointIndexBufferOffset
     if (!_cb->begin_render_pass(rp)) return nil;
     SnapMTLRenderEncoder* enc = [SnapMTLRenderEncoder new];
     enc->_cb = self;
-    enc->_resolves = std::move(resolves);
+    if (resolves_count > 0u) {
+        enc->_resolves.reserve(resolves_count);
+        for (size_t ri = 0u; ri < resolves_count; ++ri) {
+            enc->_resolves.push_back(std::move(resolves_inline[ri]));
+        }
+    }
     enc->_tileWidth = rp.tile_width ? rp.tile_width : 32u;
     enc->_tileHeight = rp.tile_height ? rp.tile_height : 32u;
-    if ([d respondsToSelector:@selector(sampleBufferAttachments)] && d.sampleBufferAttachments) {
+    if (sHasSampleBufferAttachments && d.sampleBufferAttachments) {
         id sba = d.sampleBufferAttachments;
         const BOOL hasFast = [sba respondsToSelector:@selector(_descriptorAtIndex:)];
         for (NSUInteger i = 0; i < 4; ++i) {
@@ -8566,7 +9939,7 @@ controlPointIndexBufferOffset:controlPointIndexBufferOffset
     return [self computeCommandEncoderWithDispatchType:MTLDispatchTypeSerial];
 }
 - (id<MTLComputeCommandEncoder>)computeCommandEncoderWithDispatchType:(MTLDispatchType)type {
-    if (!_cb || !_cb->begin_compute_pass()) return nil;
+    if (!_cb || !_cb->begin_compute_pass(type == MTLDispatchTypeConcurrent)) return nil;
     SnapMTLComputeEncoder* enc = [SnapMTLComputeEncoder new];
     enc->_cb = self;
     enc->_dispatchType = type;
@@ -8687,6 +10060,29 @@ controlPointIndexBufferOffset:controlPointIndexBufferOffset
 }
 - (void)commit {
     if (_cb && _cb->status() < 2u) {
+        const uint64_t objcPre0 = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+        // Re-track committed BOs & heaps from CB- and queue-level residency sets right before commit
+        // (covers [rs addAllocation:...]; [rs commit] invoked after CB/encoder useResidencySet:).
+        NSArray<SnapMTLResidencySet*>* cbSets = nil;
+        {
+            std::lock_guard<std::mutex> lock(_rsMu);
+            cbSets = _usedResidencySets ? [_usedResidencySets copy] : nil;
+        }
+        for (SnapMTLResidencySet* rs in cbSets) {
+            if (rs) [rs snapTrackCommittedInto:_cb];
+        }
+        if (_queue) {
+            NSArray<SnapMTLResidencySet*>* qSets = nil;
+            {
+                std::lock_guard<std::mutex> lock(_queue->_queueMu);
+                qSets = _queue->_residencySets ? [_queue->_residencySets copy] : nil;
+            }
+            for (SnapMTLResidencySet* rs in qSets) {
+                if (rs) [rs snapTrackCommittedInto:_cb];
+            }
+        }
+        const uint64_t objcPre1 = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+        if (objcPre1 > objcPre0) _cb->add_precommit_ns(objcPre1 - objcPre0);
         // Keep the ObjC command buffer wrapper strongly alive across async GPU execution so
         // scheduled/completed handlers (including presentDrawable) always receive non-nil self.
         SnapMTLCommandBuffer* keepAlive = self;
@@ -8719,8 +10115,8 @@ controlPointIndexBufferOffset:controlPointIndexBufferOffset
         (void)_cb->wait_until_completed();
     }
 }
-- (NSUInteger)errorOptions { return 0; }
-- (id)logs { return nil; }
+- (NSUInteger)errorOptions { return static_cast<NSUInteger>(_errorOptions); }
+- (id)logs { return _logs ?: [SnapMTLLogContainer emptyContainer]; }
 - (void)addPresentedHandler:(void (^)(id<MTLCommandBuffer>))block {
     [self addCompletedHandler:block];
 }
@@ -8746,10 +10142,34 @@ controlPointIndexBufferOffset:controlPointIndexBufferOffset
     (void)d;
     return [self commitAndWaitUntilSubmitted];
 }
-- (void)setErrorOptions:(NSUInteger)o { (void)o; }
+- (void)setErrorOptions:(NSUInteger)o { _errorOptions = static_cast<MTLCommandBufferErrorOption>(o); }
+- (void)encodeSignalEventScheduled:(id<MTLEvent>)event value:(uint64_t)value {
+    [self encodeSignalEvent:event value:value];
+}
+- (void)addSynchronizationNotification:(void (^)(id<MTLCommandBuffer>))block {
+    [self addScheduledHandler:block];
+}
+- (NSUInteger)privateDataOffset { return _privateDataOffset; }
+- (void)setPrivateDataOffset:(NSUInteger)offset { _privateDataOffset = offset; }
+- (BOOL)isStatEnabled { return _statEnabled; }
+- (void)setStatEnabled:(BOOL)enabled { _statEnabled = enabled; }
+- (id<MTLRenderCommandEncoder>)sampledRenderCommandEncoderWithDescriptor:(MTLRenderPassDescriptor*)d
+                                                       programInfoBuffer:(void*)buffer
+                                                                capacity:(NSUInteger)capacity {
+    (void)buffer; (void)capacity;
+    return [self renderCommandEncoderWithDescriptor:d];
+}
 - (void)useResidencySet:(id<MTLResidencySet>)rs {
     if (!_cb || !snap_is_cls((id)rs, gClsSnapResidencySet)) return;
-    _cb->use_residency_set(((SnapMTLResidencySet*)rs)->_rs);
+    SnapMTLResidencySet* srs = (SnapMTLResidencySet*)rs;
+    {
+        std::lock_guard<std::mutex> lock(_rsMu);
+        if (!_usedResidencySets) _usedResidencySets = [NSMutableArray array];
+        if (![_usedResidencySets containsObject:srs]) {
+            [_usedResidencySets addObject:srs];
+        }
+    }
+    [srs snapTrackCommittedInto:_cb];
 }
 - (void)useResidencySets:(const id<MTLResidencySet> __unsafe_unretained[])rs count:(NSUInteger)c {
     if (!rs) return;
@@ -8794,7 +10214,17 @@ controlPointIndexBufferOffset:controlPointIndexBufferOffset
     (void)opts;
     [self presentDrawable:drawable];
 }
-- (void)setLogs:(id)l { (void)l; }
+- (void)setLogs:(id)l {
+    if (!l) {
+        _logs = nil;
+    } else if ([l conformsToProtocol:@protocol(MTLLogContainer)]) {
+        _logs = (id<MTLLogContainer>)l;
+    } else if ([l isKindOfClass:[NSArray class]]) {
+        SnapMTLLogContainer* c = [SnapMTLLogContainer new];
+        c->_entries = [(NSArray*)l copy];
+        _logs = c;
+    }
+}
 - (void)__waitUntilScheduledAsync:(void (^)(void))block {
     if (!block) return;
     void (^copy)(void) = [block copy];
@@ -8829,17 +10259,25 @@ controlPointIndexBufferOffset:controlPointIndexBufferOffset
     cb->_queue = self;
     cb->_cb = _q->create_command_buffer();
     if (cb->_cb) {
-        std::lock_guard<std::mutex> lock(_queueMu);
-        for (SnapMTLResidencySet* rs in _residencySets) {
-            if (rs && rs->_rs) cb->_cb->use_residency_set(rs->_rs);
+        NSArray<SnapMTLResidencySet*>* qSets = nil;
+        {
+            std::lock_guard<std::mutex> lock(_queueMu);
+            qSets = _residencySets ? [_residencySets copy] : nil;
+        }
+        for (SnapMTLResidencySet* rs in qSets) {
+            if (rs) [rs snapTrackCommittedInto:cb->_cb];
         }
     }
     return (id<MTLCommandBuffer>)cb;
 }
 - (id<MTLCommandBuffer>)commandBufferWithUnretainedReferences { return [self commandBuffer]; }
 - (id<MTLCommandBuffer>)commandBufferWithDescriptor:(MTLCommandBufferDescriptor*)d {
-    (void)d;
-    return [self commandBuffer];
+    id<MTLCommandBuffer> raw = [self commandBuffer];
+    if (d && [raw isKindOfClass:[SnapMTLCommandBuffer class]]) {
+        SnapMTLCommandBuffer* cb = (SnapMTLCommandBuffer*)raw;
+        cb->_errorOptions = d.errorOptions;
+    }
+    return raw;
 }
 - (void)setSubmissionQueue:(dispatch_queue_t)q { (void)q; }
 - (BOOL)setGPUPriority:(NSUInteger)p {
@@ -8853,6 +10291,28 @@ controlPointIndexBufferOffset:controlPointIndexBufferOffset
 - (void)insertDebugCaptureBoundary {}
 - (BOOL)isStatEnabled { return NO; }
 - (void)setStatEnabled:(BOOL)e { (void)e; }
+- (NSUInteger)getStatOptions { return _statOptions; }
+- (void)setStatOptions:(NSUInteger)opts { _statOptions = opts; }
+- (BOOL)supportsBackgroundAppRole { return NO; }
+- (void)dispatchAvailableCompletionNotifications {}
+- (int)requestCounters:(NSArray*)counters {
+    std::lock_guard<std::mutex> lock(_queueMu);
+    if (!_requestedCounters) _requestedCounters = [NSMutableArray array];
+    if (counters) [_requestedCounters addObjectsFromArray:counters];
+    return 0;
+}
+- (int)requestCounters:(NSArray*)counters withIndex:(NSUInteger)index {
+    (void)index;
+    return [self requestCounters:counters];
+}
+- (NSArray*)getRequestedCounters {
+    std::lock_guard<std::mutex> lock(_queueMu);
+    return _requestedCounters ? [_requestedCounters copy] : @[];
+}
+- (NSArray*)subdivideCounterList:(NSArray*)counterList {
+    return counterList ? @[counterList] : @[];
+}
+- (void)addPerfSampleHandler:(id)handler { (void)handler; }
 - (BOOL)skipRender { return NO; }
 - (void)setSkipRender:(BOOL)s { (void)s; }
 - (BOOL)executionEnabled { return YES; }
@@ -8929,7 +10389,7 @@ controlPointIndexBufferOffset:controlPointIndexBufferOffset
 }
 - (NSUInteger)getGPUPriorityOffset { return 0; }
 - (NSUInteger)getBackgroundGPUPriorityOffset { return 0; }
-- (BOOL)isOpenGLQueue { return NO; }
+- (BOOL)isOpenGLQueue { return _isOpenGLQueue; }
 - (void)finish {
     if (_q) _q->wait_idle();
 }
@@ -8940,6 +10400,1624 @@ controlPointIndexBufferOffset:controlPointIndexBufferOffset
 @end
 
 // ---- Dynamic _MTLDevice Subclass Methods ----
+
+// ---- Metal 4 & MTLTensor Object Suite (Stage 3b) ----
+
+@interface SnapMTLTensor : SnapMTLObject <MTLTensor> {
+@public
+    SnapMTLBuffer* _backingBuffer;
+    NSUInteger _bufferOffset;
+    MTLTensorExtents* _dimensions;
+    MTLTensorExtents* _strides;
+    MTLTensorDataType _dataType;
+    MTLTensorUsage _usage;
+    MTLResourceOptions _resourceOptions;
+    size_t _elemBytes;
+}
+@end
+
+static bool snap_extract_extents(MTLTensorExtents* ext,
+                                 std::array<int64_t, snapmetal::mtl4::kMaxTensorRank>* out,
+                                 size_t* out_rank) noexcept {
+    if (!out || !out_rank) return false;
+    if (!ext) {
+        *out_rank = 0u;
+        return true;
+    }
+    const NSUInteger r = ext.rank;
+    if (r > snapmetal::mtl4::kMaxTensorRank) return false;
+    for (NSUInteger i = 0u; i < r; ++i) {
+        (*out)[i] = static_cast<int64_t>([ext extentAtDimensionIndex:i]);
+    }
+    *out_rank = static_cast<size_t>(r);
+    return true;
+}
+
+static id<MTLTensor> snap_create_tensor_on_buffer(SnapMTLBuffer* buffer,
+                                                  MTLTensorDescriptor* descriptor,
+                                                  NSUInteger offset,
+                                                  NSError* __autoreleasing* error) {
+    if (!buffer || !buffer->_buf || !descriptor) {
+        if (error) *error = make_mtl_error(@"Invalid buffer or tensor descriptor");
+        return nil;
+    }
+    if (descriptor.auxiliaryPlanes != nil) {
+        if (error) *error = make_mtl_error(@"Multi-plane tensors are not supported on this device");
+        return nil;
+    }
+    std::array<int64_t, snapmetal::mtl4::kMaxTensorRank> dims{};
+    size_t rank = 0u;
+    if (!snap_extract_extents(descriptor.dimensions, &dims, &rank)) {
+        if (error) *error = make_mtl_error(@"Invalid tensor rank");
+        return nil;
+    }
+    std::array<int64_t, snapmetal::mtl4::kMaxTensorRank> strides{};
+    uint64_t req_size = 0u, req_align = 64u;
+    if (!snapmetal::mtl4::compute_tensor_layout(dims.data(), rank,
+                                                static_cast<int64_t>(descriptor.dataType),
+                                                &req_size, &req_align, strides.data())) {
+        if (error) *error = make_mtl_error(@"Unsupported tensor data type or dimensions");
+        return nil;
+    }
+    if (descriptor.strides && descriptor.strides.rank == rank) {
+        for (size_t i = 0u; i < rank; ++i) {
+            strides[i] = static_cast<int64_t>([descriptor.strides extentAtDimensionIndex:i]);
+        }
+    }
+    if (offset > buffer->_buf->length || req_size > buffer->_buf->length - offset) {
+        if (error) *error = make_mtl_error(@"Tensor exceeds backing buffer length");
+        return nil;
+    }
+    SnapMTLTensor* t = [SnapMTLTensor new];
+    t->_backingBuffer = buffer;
+    t->_bufferOffset = offset;
+    t->_dimensions = [descriptor.dimensions copy];
+    if (rank > 0u) {
+        std::array<NSInteger, snapmetal::mtl4::kMaxTensorRank> ns_strides{};
+        for (size_t i = 0u; i < rank; ++i) ns_strides[i] = static_cast<NSInteger>(strides[i]);
+        t->_strides = [[MTLTensorExtents alloc] initWithRank:rank values:ns_strides.data()];
+    }
+    t->_dataType = descriptor.dataType;
+    t->_usage = descriptor.usage;
+    t->_resourceOptions = buffer->_opts;
+    t->_elemBytes = snapmetal::mtl4::tensor_element_bytes(static_cast<int64_t>(descriptor.dataType));
+    if (error) *error = nil;
+    return (id<MTLTensor>)t;
+}
+
+static void snap_copy_tensor_cpu(id<MTLTensor> srcTensor,
+                                 MTLTensorExtents* srcOrigin,
+                                 MTLTensorExtents* srcDims,
+                                 id<MTLTensor> dstTensor,
+                                 MTLTensorExtents* dstOrigin,
+                                 MTLTensorExtents* dstDims) {
+    (void)dstDims;
+    if (![srcTensor isKindOfClass:[SnapMTLTensor class]] ||
+        ![dstTensor isKindOfClass:[SnapMTLTensor class]]) return;
+    SnapMTLTensor* st = (SnapMTLTensor*)srcTensor;
+    SnapMTLTensor* dt = (SnapMTLTensor*)dstTensor;
+    if (!st->_backingBuffer || !st->_backingBuffer->_buf ||
+        !dt->_backingBuffer || !dt->_backingBuffer->_buf) return;
+    if (st->_elemBytes == 0u || st->_elemBytes != dt->_elemBytes) return;
+    void* sp = st->_backingBuffer->_buf->contents();
+    void* dp = dt->_backingBuffer->_buf->contents();
+    if (!sp || !dp) return;
+    std::array<int64_t, snapmetal::mtl4::kMaxTensorRank> so{}, do_{}, sd{}, ss{}, ds{};
+    size_t r_so = 0u, r_do = 0u, r_sd = 0u, r_ss = 0u, r_ds = 0u;
+    if (!snap_extract_extents(srcOrigin, &so, &r_so) ||
+        !snap_extract_extents(dstOrigin, &do_, &r_do) ||
+        !snap_extract_extents(srcDims, &sd, &r_sd) ||
+        !snap_extract_extents(st->_strides, &ss, &r_ss) ||
+        !snap_extract_extents(dt->_strides, &ds, &r_ds)) return;
+    if (r_sd != r_ss || r_sd != r_ds) return;
+    const size_t slen = static_cast<size_t>(st->_backingBuffer->_buf->length - st->_bufferOffset);
+    const size_t dlen = static_cast<size_t>(dt->_backingBuffer->_buf->length - dt->_bufferOffset);
+    if (snapmetal::mtl4::copy_tensor_slice_cpu(
+            static_cast<const uint8_t*>(sp) + st->_bufferOffset, slen,
+            r_so == r_sd ? so.data() : nullptr, ss.data(),
+            static_cast<uint8_t*>(dp) + dt->_bufferOffset, dlen,
+            r_do == r_sd ? do_.data() : nullptr, ds.data(),
+            sd.data(), r_sd, st->_elemBytes)) {
+        [dt->_backingBuffer snapDidModifyRange:NSMakeRange(dt->_bufferOffset, dlen)];
+    }
+}
+
+@implementation SnapMTLTensor
+- (MTLResourceID)gpuResourceID {
+    const uint64_t va = (_backingBuffer && _backingBuffer->_buf)
+                            ? (_backingBuffer->_buf->gpu_address() + _bufferOffset)
+                            : 0ull;
+    return make_mtl_resource_id(va);
+}
+- (id<MTLBuffer>)buffer { return (id<MTLBuffer>)_backingBuffer; }
+- (NSUInteger)bufferOffset { return _bufferOffset; }
+- (MTLTensorExtents*)strides { return _strides; }
+- (MTLTensorExtents*)dimensions { return _dimensions; }
+- (MTLTensorDataType)dataType { return _dataType; }
+- (MTLTensorUsage)usage { return _usage; }
+- (NSArray<id<MTLTensorAuxiliaryPlane>>*)auxiliaryPlanes { return @[]; }
+- (MTLStorageMode)storageMode {
+    return (MTLStorageMode)((_resourceOptions & MTLResourceStorageModeMask) >>
+                            MTLResourceStorageModeShift);
+}
+- (MTLCPUCacheMode)cpuCacheMode {
+    return (MTLCPUCacheMode)((_resourceOptions & MTLResourceCPUCacheModeMask) >>
+                             MTLResourceCPUCacheModeShift);
+}
+- (MTLHazardTrackingMode)hazardTrackingMode {
+    return (MTLHazardTrackingMode)((_resourceOptions & MTLResourceHazardTrackingModeMask) >>
+                                   MTLResourceHazardTrackingModeShift);
+}
+- (MTLResourceOptions)resourceOptions { return _resourceOptions; }
+- (NSUInteger)allocatedSize { return _backingBuffer ? [_backingBuffer allocatedSize] : 0u; }
+- (MTLPurgeableState)setPurgeableState:(MTLPurgeableState)state {
+    return (state == MTLPurgeableStateKeepCurrent) ? MTLPurgeableStateNonVolatile : state;
+}
+- (void)replaceSliceOrigin:(MTLTensorExtents*)sliceOrigin
+           sliceDimensions:(MTLTensorExtents*)sliceDimensions
+                 withBytes:(const void*)bytes
+                   strides:(MTLTensorExtents*)strides {
+    if (!_backingBuffer || !_backingBuffer->_buf || !bytes || _elemBytes == 0u) return;
+    void* dst = _backingBuffer->_buf->contents();
+    if (!dst) return;
+    std::array<int64_t, snapmetal::mtl4::kMaxTensorRank> so{}, sd{}, ss{}, ds{};
+    size_t r_so = 0u, r_sd = 0u, r_ss = 0u, r_ds = 0u;
+    if (!snap_extract_extents(sliceOrigin, &so, &r_so) ||
+        !snap_extract_extents(sliceDimensions, &sd, &r_sd) ||
+        !snap_extract_extents(strides, &ss, &r_ss) ||
+        !snap_extract_extents(_strides, &ds, &r_ds)) return;
+    if (r_sd != r_ss || r_sd != r_ds) return;
+    const size_t dlen = static_cast<size_t>(_backingBuffer->_buf->length - _bufferOffset);
+    size_t s_max = _elemBytes;
+    if (r_sd > 0u) {
+        uint64_t max_end = 0u;
+        for (size_t i = 0u; i < r_sd; ++i) {
+            if (sd[i] > 0 && ss[i] > 0) {
+                max_end += static_cast<uint64_t>(sd[i] - 1) * static_cast<uint64_t>(ss[i]);
+            }
+        }
+        s_max = static_cast<size_t>((max_end + 1u) * _elemBytes);
+    }
+    if (snapmetal::mtl4::copy_tensor_slice_cpu(
+            static_cast<const uint8_t*>(bytes), s_max, nullptr, ss.data(),
+            static_cast<uint8_t*>(dst) + _bufferOffset, dlen,
+            r_so == r_sd ? so.data() : nullptr, ds.data(),
+            sd.data(), r_sd, _elemBytes)) {
+        [_backingBuffer snapDidModifyRange:NSMakeRange(_bufferOffset, dlen)];
+    }
+}
+- (void)getBytes:(void*)bytes
+         strides:(MTLTensorExtents*)strides
+ fromSliceOrigin:(MTLTensorExtents*)sliceOrigin
+ sliceDimensions:(MTLTensorExtents*)sliceDimensions {
+    if (!_backingBuffer || !_backingBuffer->_buf || !bytes || _elemBytes == 0u) return;
+    const void* src = _backingBuffer->_buf->contents();
+    if (!src) return;
+    std::array<int64_t, snapmetal::mtl4::kMaxTensorRank> so{}, sd{}, ss{}, ds{};
+    size_t r_so = 0u, r_sd = 0u, r_ss = 0u, r_ds = 0u;
+    if (!snap_extract_extents(sliceOrigin, &so, &r_so) ||
+        !snap_extract_extents(sliceDimensions, &sd, &r_sd) ||
+        !snap_extract_extents(_strides, &ss, &r_ss) ||
+        !snap_extract_extents(strides, &ds, &r_ds)) return;
+    if (r_sd != r_ss || r_sd != r_ds) return;
+    const size_t slen = static_cast<size_t>(_backingBuffer->_buf->length - _bufferOffset);
+    size_t d_max = _elemBytes;
+    if (r_sd > 0u) {
+        uint64_t max_end = 0u;
+        for (size_t i = 0u; i < r_sd; ++i) {
+            if (sd[i] > 0 && ds[i] > 0) {
+                max_end += static_cast<uint64_t>(sd[i] - 1) * static_cast<uint64_t>(ds[i]);
+            }
+        }
+        d_max = static_cast<size_t>((max_end + 1u) * _elemBytes);
+    }
+    (void)snapmetal::mtl4::copy_tensor_slice_cpu(
+        static_cast<const uint8_t*>(src) + _bufferOffset, slen,
+        r_so == r_sd ? so.data() : nullptr, ss.data(),
+        static_cast<uint8_t*>(bytes), d_max, nullptr, ds.data(),
+        sd.data(), r_sd, _elemBytes);
+}
+- (void)getBytes:(void*)bytes
+         strides:(MTLTensorExtents*)strides
+ fromSliceOrigin:(MTLTensorExtents*)sliceOrigin
+ sliceDimensions:(MTLTensorExtents*)sliceDimensions
+           plane:(MTLTensorPlaneType)plane {
+    if (plane != MTLTensorPlaneTypeData) return;
+    [self getBytes:bytes strides:strides fromSliceOrigin:sliceOrigin sliceDimensions:sliceDimensions];
+}
+- (void)replaceSliceOrigin:(MTLTensorExtents*)sliceOrigin
+           sliceDimensions:(MTLTensorExtents*)sliceDimensions
+                     plane:(MTLTensorPlaneType)plane
+                 withBytes:(const void*)bytes
+                   strides:(MTLTensorExtents*)strides {
+    if (plane != MTLTensorPlaneTypeData) return;
+    [self replaceSliceOrigin:sliceOrigin sliceDimensions:sliceDimensions withBytes:bytes strides:strides];
+}
+@end
+
+@interface SnapMTL4CommandAllocator : NSObject <MTL4CommandAllocator> {
+@public
+    NSString* _label;
+    uint64_t _allocatedBytes;
+}
+@end
+@implementation SnapMTL4CommandAllocator
+- (id<MTLDevice>)device { return gDeviceObject; }
+- (NSString*)label { return _label; }
+- (uint64_t)allocatedSize { return _allocatedBytes; }
+- (void)reset { _allocatedBytes = 0ull; }
+@end
+
+@interface SnapMTL4CounterHeap : NSObject <MTL4CounterHeap> {
+@public
+    std::unique_ptr<snapmetal::mtl4::TimestampCounterHeap> _store;
+    std::mutex _mu;
+}
+@property (nullable, copy, atomic) NSString* label;
+@end
+@implementation SnapMTL4CounterHeap
+@synthesize label = _label;
+- (NSUInteger)count { return _store ? _store->entries.size() : 0u; }
+- (MTL4CounterHeapType)type {
+    return _store ? static_cast<MTL4CounterHeapType>(_store->type) : MTL4CounterHeapTypeInvalid;
+}
+- (nullable NSData*)resolveCounterRange:(NSRange)range {
+    std::lock_guard<std::mutex> lock(_mu);
+    if (!_store) return nil;
+    std::vector<uint64_t> out;
+    if (!_store->resolve_range(range.location, range.length, &out)) return nil;
+    return [NSData dataWithBytes:out.data() length:out.size() * sizeof(uint64_t)];
+}
+- (void)invalidateCounterRange:(NSRange)range {
+    std::lock_guard<std::mutex> lock(_mu);
+    if (_store) _store->invalidate_range(range.location, range.length);
+}
+@end
+
+@interface SnapMTL4ArgumentTable : NSObject <MTL4ArgumentTable> {
+@public
+    NSString* _label;
+    NSUInteger _maxBuf;
+    NSUInteger _maxTex;
+    NSUInteger _maxSamp;
+    std::array<uint64_t, 32> _bufAddrs;
+    std::array<NSUInteger, 32> _bufStrides;
+    std::array<uint64_t, 32> _bufResIds;
+    std::array<uint64_t, 128> _texResIds;
+    std::array<uint64_t, 16> _sampResIds;
+}
+@end
+@implementation SnapMTL4ArgumentTable
+- (id<MTLDevice>)device { return gDeviceObject; }
+- (NSString*)label { return _label; }
+- (void)setAddress:(MTLGPUAddress)gpuAddress atIndex:(NSUInteger)bindingIndex {
+    if (bindingIndex < 32u) {
+        _bufAddrs[bindingIndex] = gpuAddress;
+        _bufResIds[bindingIndex] = 0ull;
+    }
+}
+- (void)setAddress:(MTLGPUAddress)gpuAddress
+   attributeStride:(NSUInteger)stride
+           atIndex:(NSUInteger)bindingIndex {
+    if (bindingIndex < 32u) {
+        _bufAddrs[bindingIndex] = gpuAddress;
+        _bufStrides[bindingIndex] = stride;
+        _bufResIds[bindingIndex] = 0ull;
+    }
+}
+- (void)setResource:(MTLResourceID)resourceID atBufferIndex:(NSUInteger)bindingIndex {
+    if (bindingIndex < 32u) _bufResIds[bindingIndex] = resourceID._impl;
+}
+- (void)setTexture:(MTLResourceID)resourceID atIndex:(NSUInteger)bindingIndex {
+    if (bindingIndex < 128u) _texResIds[bindingIndex] = resourceID._impl;
+}
+- (void)setSamplerState:(MTLResourceID)resourceID atIndex:(NSUInteger)bindingIndex {
+    if (bindingIndex < 16u) _sampResIds[bindingIndex] = resourceID._impl;
+}
+@end
+
+@interface SnapMTL4BinaryFunction : NSObject <MTL4BinaryFunction> {
+@public
+    NSString* _name;
+    MTLFunctionType _ftype;
+    SnapMTLFunction* _snapFn;
+}
+@end
+@implementation SnapMTL4BinaryFunction
+- (NSString*)name { return _name; }
+- (MTLFunctionType)functionType { return _ftype; }
+@end
+
+static void snap_append_mtl4_binary_functions(
+    NSArray<id<MTL4BinaryFunction>>* arr,
+    std::vector<std::pair<std::string, std::shared_ptr<snapmetal::runtime::SnapFunction>>>& dst) {
+    if (!arr) return;
+    for (id<MTL4BinaryFunction> f in arr) {
+        if (![(id)f isKindOfClass:[SnapMTL4BinaryFunction class]]) continue;
+        SnapMTL4BinaryFunction* bf = (SnapMTL4BinaryFunction*)f;
+        if (!bf->_snapFn || !bf->_snapFn->_fn) continue;
+        auto sf = bf->_snapFn->_fn;
+        std::string key = bf->_name.UTF8String
+                              ? std::string(bf->_name.UTF8String)
+                              : (!sf->specialized_name.empty() ? sf->specialized_name : sf->name);
+        dst.emplace_back(std::move(key), std::move(sf));
+    }
+}
+
+static std::shared_ptr<snapmetal::runtime::SnapBuffer> snap_wrap_gpu_va_buffer(
+    uint64_t gpu_va, uint64_t length_hint) {
+    if (!gDevice || gpu_va == 0ull) return nullptr;
+    auto bo = gDevice->lookup_bo_containing_va(gpu_va);
+    if (!bo || gpu_va < bo->gpu_va || gpu_va >= bo->gpu_va + bo->bytes) return nullptr;
+    auto sb = std::make_shared<snapmetal::runtime::SnapBuffer>();
+    sb->device = gDevice;
+    sb->bo = bo;
+    sb->offset = gpu_va - bo->gpu_va;
+    const uint64_t avail = bo->bytes - sb->offset;
+    sb->length = (length_hint > 0ull) ? std::min<uint64_t>(length_hint, avail) : avail;
+    return sb;
+}
+
+static snapmetal::apple8::BlasBuildDesc build_blas_desc_from_mtl4(
+    MTL4PrimitiveAccelerationStructureDescriptor* d) {
+    snapmetal::apple8::BlasBuildDesc out{};
+    if (!d) return out;
+    out.allow_refit = (d.usage & MTLAccelerationStructureUsageRefit) != 0;
+    out.prefer_fast_build = (d.usage & MTLAccelerationStructureUsagePreferFastBuild) != 0;
+    for (MTL4AccelerationStructureGeometryDescriptor* gd in d.geometryDescriptors) {
+        if (!gd) continue;
+        snapmetal::apple8::BlasGeometryDesc g{};
+        g.opaque = gd.opaque ? true : false;
+        g.allow_duplicate_anyhit = gd.allowDuplicateIntersectionFunctionInvocation ? true : false;
+        if ([gd isKindOfClass:[MTL4AccelerationStructureTriangleGeometryDescriptor class]]) {
+            auto* td = (MTL4AccelerationStructureTriangleGeometryDescriptor*)gd;
+            g.type = snapmetal::apple8::BlasGeometryType::Triangles;
+            g.vertex_format = map_mtl_attr_format_to_blas(td.vertexFormat);
+            g.vertex_stride = td.vertexStride ? static_cast<uint32_t>(td.vertexStride)
+                                              : blas_vertex_format_default_stride(g.vertex_format);
+            g.primitive_count = static_cast<uint32_t>(td.triangleCount);
+            if (auto sb = snap_wrap_gpu_va_buffer(td.vertexBuffer.bufferAddress,
+                                                  td.vertexBuffer.length)) {
+                if (sb->contents()) {
+                    g.vertex_data = sb->contents();
+                    g.vertex_gpu_va = td.vertexBuffer.bufferAddress;
+                    g.vertex_count = g.vertex_stride
+                                         ? static_cast<uint32_t>(sb->length / g.vertex_stride)
+                                         : 0u;
+                }
+            }
+            if (auto ib = snap_wrap_gpu_va_buffer(td.indexBuffer.bufferAddress,
+                                                  td.indexBuffer.length)) {
+                if (ib->contents()) {
+                    g.index_data = ib->contents();
+                    g.index_gpu_va = td.indexBuffer.bufferAddress;
+                    g.index_type = (td.indexType == MTLIndexTypeUInt32)
+                                       ? snapmetal::apple8::BlasIndexType::Uint32
+                                       : snapmetal::apple8::BlasIndexType::Uint16;
+                }
+            }
+            if (auto mb = snap_wrap_gpu_va_buffer(td.transformationMatrixBuffer.bufferAddress,
+                                                  td.transformationMatrixBuffer.length)) {
+                if (mb->contents() && mb->length >= 48u) {
+                    g.transform_3x4 = reinterpret_cast<const float*>(mb->contents());
+                    g.transform_gpu_va = td.transformationMatrixBuffer.bufferAddress;
+                    g.transform_column_major =
+                        (td.transformationMatrixLayout != MTLMatrixLayoutRowMajor);
+                }
+            }
+            out.geometries.push_back(g);
+        } else if ([gd isKindOfClass:[MTL4AccelerationStructureBoundingBoxGeometryDescriptor class]]) {
+            auto* bd = (MTL4AccelerationStructureBoundingBoxGeometryDescriptor*)gd;
+            g.type = snapmetal::apple8::BlasGeometryType::BoundingBoxes;
+            g.vertex_stride = bd.boundingBoxStride ? static_cast<uint32_t>(bd.boundingBoxStride) : 24u;
+            g.primitive_count = static_cast<uint32_t>(bd.boundingBoxCount);
+            if (auto sb = snap_wrap_gpu_va_buffer(bd.boundingBoxBuffer.bufferAddress,
+                                                  bd.boundingBoxBuffer.length)) {
+                if (sb->contents()) {
+                    g.vertex_data = sb->contents();
+                    g.vertex_gpu_va = bd.boundingBoxBuffer.bufferAddress;
+                }
+            }
+            out.geometries.push_back(g);
+        }
+    }
+    return out;
+}
+
+static snapmetal::apple8::TlasBuildDesc build_tlas_desc_from_mtl4(
+    MTL4InstanceAccelerationStructureDescriptor* d) {
+    snapmetal::apple8::TlasBuildDesc out{};
+    if (!d) return out;
+    auto inst_sb = snap_wrap_gpu_va_buffer(d.instanceDescriptorBuffer.bufferAddress,
+                                           d.instanceDescriptorBuffer.length);
+    if (!inst_sb) {
+        out.allow_refit = (d.usage & MTLAccelerationStructureUsageRefit) != 0;
+        out.instances.resize(static_cast<size_t>(d.instanceCount));
+        return out;
+    }
+    SnapMTLBuffer* ib = [SnapMTLBuffer new];
+    ib->_buf = inst_sb;
+    SnapMTLBuffer* mb = nil;
+    if (auto mot_sb = snap_wrap_gpu_va_buffer(d.motionTransformBuffer.bufferAddress,
+                                              d.motionTransformBuffer.length)) {
+        mb = [SnapMTLBuffer new];
+        mb->_buf = mot_sb;
+    }
+    const bool col_major = (d.instanceTransformationMatrixLayout != MTLMatrixLayoutRowMajor);
+    return build_tlas_desc_core(
+        (d.usage & MTLAccelerationStructureUsageRefit) != 0,
+        d.instanceCount,
+        (id<MTLBuffer>)ib,
+        0u,
+        d.instanceDescriptorStride,
+        d.instanceDescriptorType,
+        col_major,
+        nil,
+        (id<MTLBuffer>)mb,
+        0u,
+        d.motionTransformType,
+        d.motionTransformStride);
+}
+
+static snapmetal::apple8::TlasBuildDesc build_indirect_tlas_desc_from_mtl4(
+    MTL4IndirectInstanceAccelerationStructureDescriptor* d) {
+    snapmetal::apple8::TlasBuildDesc out{};
+    if (!d) return out;
+    NSUInteger count = d.maxInstanceCount;
+    if (auto cnt_sb = snap_wrap_gpu_va_buffer(d.instanceCountBuffer.bufferAddress,
+                                              d.instanceCountBuffer.length)) {
+        if (cnt_sb->contents() && cnt_sb->length >= sizeof(uint32_t)) {
+            uint32_t actual = 0u;
+            std::memcpy(&actual, cnt_sb->contents(), sizeof(actual));
+            count = std::min<NSUInteger>(actual, d.maxInstanceCount);
+        }
+    }
+    auto inst_sb = snap_wrap_gpu_va_buffer(d.instanceDescriptorBuffer.bufferAddress,
+                                           d.instanceDescriptorBuffer.length);
+    if (!inst_sb) {
+        out.allow_refit = (d.usage & MTLAccelerationStructureUsageRefit) != 0;
+        out.instances.resize(static_cast<size_t>(count));
+        return out;
+    }
+    SnapMTLBuffer* ib = [SnapMTLBuffer new];
+    ib->_buf = inst_sb;
+    SnapMTLBuffer* mb = nil;
+    if (auto mot_sb = snap_wrap_gpu_va_buffer(d.motionTransformBuffer.bufferAddress,
+                                              d.motionTransformBuffer.length)) {
+        mb = [SnapMTLBuffer new];
+        mb->_buf = mot_sb;
+    }
+    const bool col_major = (d.instanceTransformationMatrixLayout != MTLMatrixLayoutRowMajor);
+    return build_tlas_desc_core(
+        (d.usage & MTLAccelerationStructureUsageRefit) != 0,
+        count,
+        (id<MTLBuffer>)ib,
+        0u,
+        d.instanceDescriptorStride,
+        d.instanceDescriptorType,
+        col_major,
+        nil,
+        (id<MTLBuffer>)mb,
+        0u,
+        d.motionTransformType,
+        d.motionTransformStride);
+}
+
+static std::string snap_json_escape(const std::string& s) {
+    std::string out;
+    out.reserve(s.size() + 4u);
+    for (unsigned char c : s) {
+        if (c == '\\' || c == '"') { out.push_back('\\'); out.push_back(static_cast<char>(c)); }
+        else if (c == '\n') out += "\\n";
+        else if (c == '\r') out += "\\r";
+        else if (c == '\t') out += "\\t";
+        else if (c >= 0x20u) out.push_back(static_cast<char>(c));
+    }
+    return out;
+}
+
+@interface SnapMTL4PipelineDataSetSerializer : NSObject <MTL4PipelineDataSetSerializer> {
+@public
+    MTL4PipelineDataSetSerializerConfiguration _config;
+    std::shared_ptr<snapmetal::runtime::SnapBinaryArchive> _ba;
+    std::mutex _mu;
+    std::vector<std::string> _scriptEntries;
+}
+- (void)snapRecordScriptEntry:(const std::string&)jsonEntry;
+@end
+@implementation SnapMTL4PipelineDataSetSerializer
+- (void)snapRecordScriptEntry:(const std::string&)jsonEntry {
+    if ((_config & MTL4PipelineDataSetSerializerConfigurationCaptureDescriptors) == 0u) return;
+    std::lock_guard<std::mutex> lock(_mu);
+    _scriptEntries.push_back(jsonEntry);
+}
+- (BOOL)serializeAsArchiveAndFlushToURL:(NSURL*)url error:(NSError**)error {
+    if (!url || !url.isFileURL || !url.path.UTF8String) {
+        if (error) *error = make_mtl_error(@"invalid MTL4 pipeline archive destination URL");
+        return NO;
+    }
+    std::lock_guard<std::mutex> lock(_mu);
+    if (!_ba && gDevice) {
+        std::string berr;
+        _ba = gDevice->new_binary_archive("", "mtl4_dataset", &berr);
+    }
+    if (!_ba) {
+        if (error) *error = make_mtl_error(@"MTL4 pipeline archive store unavailable");
+        return NO;
+    }
+    std::string err;
+    if (!_ba->serialize_to_file(url.path.UTF8String, &err)) {
+        if (error) *error = make_mtl_error([NSString stringWithUTF8String:err.c_str()]);
+        return NO;
+    }
+    if (error) *error = nil;
+    return YES;
+}
+- (nullable NSData*)serializeAsPipelinesScriptWithError:(NSError**)error {
+    std::string json = "{\"pipelines\":[";
+    {
+        std::lock_guard<std::mutex> lock(_mu);
+        for (size_t i = 0u; i < _scriptEntries.size(); ++i) {
+            if (i > 0u) json.push_back(',');
+            json += _scriptEntries[i];
+        }
+    }
+    json += "]}";
+    if (error) *error = nil;
+    return [NSData dataWithBytes:json.data() length:json.size()];
+}
+@end
+
+@interface SnapMTL4CommitFeedback : NSObject <MTL4CommitFeedback> {
+@public
+    NSError* _error;
+    CFTimeInterval _start;
+    CFTimeInterval _end;
+}
+@end
+@implementation SnapMTL4CommitFeedback
+- (NSError*)error { return _error; }
+- (CFTimeInterval)GPUStartTime { return _start; }
+- (CFTimeInterval)GPUEndTime { return _end; }
+@end
+
+@interface SnapMTLTextureViewPool : NSObject <MTLTextureViewPool> {
+@public
+    NSString* _label;
+    NSUInteger _count;
+    std::vector<uint64_t> _slots;
+    std::mutex _mu;
+}
+@end
+@implementation SnapMTLTextureViewPool
+- (id<MTLDevice>)device { return gDeviceObject; }
+- (NSString*)label { return _label; }
+- (NSUInteger)resourceViewCount { return _count; }
+- (MTLResourceID)baseResourceID {
+    std::lock_guard<std::mutex> lock(_mu);
+    return make_mtl_resource_id(_slots.empty() ? 0ull : _slots[0]);
+}
+- (MTLResourceID)copyResourceViewsFromPool:(id<MTLResourceViewPool>)sourcePool
+                               sourceRange:(NSRange)sourceRange
+                          destinationIndex:(NSUInteger)destinationIndex {
+    if (![sourcePool isKindOfClass:[SnapMTLTextureViewPool class]]) return make_mtl_resource_id(0ull);
+    SnapMTLTextureViewPool* sp = (SnapMTLTextureViewPool*)sourcePool;
+    std::scoped_lock lock(_mu, sp->_mu);
+    for (NSUInteger k = 0u; k < sourceRange.length; ++k) {
+        const NSUInteger si = sourceRange.location + k;
+        const NSUInteger di = destinationIndex + k;
+        if (si < sp->_slots.size() && di < _slots.size()) _slots[di] = sp->_slots[si];
+    }
+    return make_mtl_resource_id(destinationIndex < _slots.size() ? _slots[destinationIndex] : 0ull);
+}
+- (MTLResourceID)setTextureView:(id<MTLTexture>)texture atIndex:(NSUInteger)index {
+    const uint64_t rid = texture ? [texture gpuResourceID]._impl : 0ull;
+    std::lock_guard<std::mutex> lock(_mu);
+    if (index < _slots.size()) _slots[index] = rid;
+    return make_mtl_resource_id(rid);
+}
+- (MTLResourceID)setTextureView:(id<MTLTexture>)texture
+                     descriptor:(MTLTextureViewDescriptor*)descriptor
+                        atIndex:(NSUInteger)index {
+    id<MTLTexture> v = (texture && descriptor) ? [texture newTextureViewWithDescriptor:descriptor] : texture;
+    return [self setTextureView:v atIndex:index];
+}
+- (MTLResourceID)setTextureViewFromBuffer:(id<MTLBuffer>)buffer
+                               descriptor:(MTLTextureDescriptor*)descriptor
+                                   offset:(NSUInteger)offset
+                              bytesPerRow:(NSUInteger)bytesPerRow
+                                  atIndex:(NSUInteger)index {
+    id<MTLTexture> v = (buffer && descriptor)
+                           ? [buffer newTextureWithDescriptor:descriptor offset:offset bytesPerRow:bytesPerRow]
+                           : nil;
+    return [self setTextureView:v atIndex:index];
+}
+@end
+
+@class SnapMTL4CommandBuffer;
+static uint64_t snap_mach_now_ns() noexcept {
+    static mach_timebase_info_data_t tb{};
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{ mach_timebase_info(&tb); });
+    const uint64_t t = mach_absolute_time();
+    return tb.denom ? (t * tb.numer / tb.denom) : t;
+}
+
+@interface SnapMTL4RenderEncoder : NSObject <MTL4RenderCommandEncoder> {
+@public
+    SnapMTLRenderEncoder* _inner;
+    __weak SnapMTL4CommandBuffer* _parentCB;
+}
+@property (nullable, copy, atomic) NSString* label;
+@end
+
+@implementation SnapMTL4RenderEncoder
+@synthesize label = _label;
+- (id<MTL4CommandBuffer>)commandBuffer { return (id<MTL4CommandBuffer>)_parentCB; }
+- (NSUInteger)tileWidth { return _inner ? [_inner tileWidth] : 32u; }
+- (NSUInteger)tileHeight { return _inner ? [_inner tileHeight] : 32u; }
+- (void)barrierAfterQueueStages:(MTLStages)a beforeStages:(MTLStages)b visibilityOptions:(MTL4VisibilityOptions)v {
+    (void)v; if (_inner) [_inner barrierAfterQueueStages:a beforeStages:b];
+}
+- (void)barrierAfterStages:(MTLStages)a beforeQueueStages:(MTLStages)b visibilityOptions:(MTL4VisibilityOptions)v {
+    (void)v; if (_inner) [_inner barrierAfterQueueStages:a beforeStages:b];
+}
+- (void)barrierAfterEncoderStages:(MTLStages)a beforeEncoderStages:(MTLStages)b visibilityOptions:(MTL4VisibilityOptions)v {
+    (void)a; (void)b; (void)v;
+    if (_inner && _inner->_cb && _inner->_cb->_cb) _inner->_cb->_cb->render_memory_barrier();
+}
+- (void)updateFence:(id<MTLFence>)f afterEncoderStages:(MTLStages)st {
+    if (_inner) [_inner updateFence:f afterStages:static_cast<MTLRenderStages>(st)];
+}
+- (void)waitForFence:(id<MTLFence>)f beforeEncoderStages:(MTLStages)st {
+    if (_inner) [_inner waitForFence:f beforeStages:static_cast<MTLRenderStages>(st)];
+}
+- (void)insertDebugSignpost:(NSString*)s { if (_inner) [_inner insertDebugSignpost:s]; }
+- (void)pushDebugGroup:(NSString*)s { if (_inner) [_inner pushDebugGroup:s]; }
+- (void)popDebugGroup { if (_inner) [_inner popDebugGroup]; }
+- (void)endEncoding { if (_inner) [_inner endEncoding]; }
+- (void)setColorAttachmentMap:(MTLLogicalToPhysicalColorAttachmentMap*)m { if (_inner) [_inner setColorAttachmentMap:m]; }
+- (void)setRenderPipelineState:(id<MTLRenderPipelineState>)p { if (_inner) [_inner setRenderPipelineState:p]; }
+- (void)setViewport:(MTLViewport)vp { if (_inner) [_inner setViewport:vp]; }
+- (void)setViewports:(const MTLViewport[])vps count:(NSUInteger)c { if (_inner) [_inner setViewports:vps count:c]; }
+- (void)setVertexAmplificationCount:(NSUInteger)c viewMappings:(const MTLVertexAmplificationViewMapping*)m {
+    if (_inner) [_inner setVertexAmplificationCount:c viewMappings:m];
+}
+- (void)setCullMode:(MTLCullMode)m { if (_inner) [_inner setCullMode:m]; }
+- (void)setDepthClipMode:(MTLDepthClipMode)m { if (_inner) [_inner setDepthClipMode:m]; }
+- (void)setDepthBias:(float)b slopeScale:(float)s clamp:(float)c { if (_inner) [_inner setDepthBias:b slopeScale:s clamp:c]; }
+- (void)setDepthTestMinBound:(float)mn maxBound:(float)mx { if (_inner) [_inner setDepthTestMinBound:mn maxBound:mx]; }
+- (void)setScissorRect:(MTLScissorRect)r { if (_inner) [_inner setScissorRect:r]; }
+- (void)setScissorRects:(const MTLScissorRect[])rs count:(NSUInteger)c { if (_inner) [_inner setScissorRects:rs count:c]; }
+- (void)setTriangleFillMode:(MTLTriangleFillMode)m { if (_inner) [_inner setTriangleFillMode:m]; }
+- (void)setBlendColorRed:(float)r green:(float)g blue:(float)b alpha:(float)a {
+    if (_inner) [_inner setBlendColorRed:r green:g blue:b alpha:a];
+}
+- (void)setDepthStencilState:(id<MTLDepthStencilState>)ds { if (_inner) [_inner setDepthStencilState:ds]; }
+- (void)setStencilReferenceValue:(uint32_t)v { if (_inner) [_inner setStencilReferenceValue:v]; }
+- (void)setStencilFrontReferenceValue:(uint32_t)f backReferenceValue:(uint32_t)b {
+    if (_inner) [_inner setStencilFrontReferenceValue:f backReferenceValue:b];
+}
+- (void)setVisibilityResultMode:(MTLVisibilityResultMode)m offset:(NSUInteger)o {
+    if (_inner) [_inner setVisibilityResultMode:m offset:o];
+}
+- (void)setColorStoreAction:(MTLStoreAction)a atIndex:(NSUInteger)i { if (_inner) [_inner setColorStoreAction:a atIndex:i]; }
+- (void)setDepthStoreAction:(MTLStoreAction)a { if (_inner) [_inner setDepthStoreAction:a]; }
+- (void)setStencilStoreAction:(MTLStoreAction)a { if (_inner) [_inner setStencilStoreAction:a]; }
+- (void)drawPrimitives:(MTLPrimitiveType)pt vertexStart:(NSUInteger)vs vertexCount:(NSUInteger)vc {
+    if (_inner) [_inner drawPrimitives:pt vertexStart:vs vertexCount:vc];
+}
+- (void)drawPrimitives:(MTLPrimitiveType)pt vertexStart:(NSUInteger)vs vertexCount:(NSUInteger)vc instanceCount:(NSUInteger)ic {
+    if (_inner) [_inner drawPrimitives:pt vertexStart:vs vertexCount:vc instanceCount:ic];
+}
+- (void)drawPrimitives:(MTLPrimitiveType)pt vertexStart:(NSUInteger)vs vertexCount:(NSUInteger)vc instanceCount:(NSUInteger)ic baseInstance:(NSUInteger)bi {
+    if (_inner) [_inner drawPrimitives:pt vertexStart:vs vertexCount:vc instanceCount:ic baseInstance:bi];
+}
+- (void)drawIndexedPrimitives:(MTLPrimitiveType)pt indexCount:(NSUInteger)ic indexType:(MTLIndexType)it indexBuffer:(MTLGPUAddress)ib indexBufferLength:(NSUInteger)len {
+    [self drawIndexedPrimitives:pt indexCount:ic indexType:it indexBuffer:ib indexBufferLength:len instanceCount:1u baseVertex:0 baseInstance:0u];
+}
+- (void)drawIndexedPrimitives:(MTLPrimitiveType)pt indexCount:(NSUInteger)ic indexType:(MTLIndexType)it indexBuffer:(MTLGPUAddress)ib indexBufferLength:(NSUInteger)len instanceCount:(NSUInteger)inst {
+    [self drawIndexedPrimitives:pt indexCount:ic indexType:it indexBuffer:ib indexBufferLength:len instanceCount:inst baseVertex:0 baseInstance:0u];
+}
+- (void)drawIndexedPrimitives:(MTLPrimitiveType)pt indexCount:(NSUInteger)ic indexType:(MTLIndexType)it indexBuffer:(MTLGPUAddress)ib indexBufferLength:(NSUInteger)len instanceCount:(NSUInteger)inst baseVertex:(NSInteger)bv baseInstance:(NSUInteger)bi {
+    (void)len;
+    if (!_inner || !_inner->_cb || !_inner->_cb->_cb || !gDevice || ib == 0u) return;
+    if (auto bo = gDevice->lookup_bo_containing_va(ib)) {
+        auto sb = std::make_shared<snapmetal::runtime::SnapBuffer>();
+        sb->device = gDevice;
+        sb->bo = bo;
+        sb->offset = ib - bo->gpu_va;
+        sb->length = bo->bytes - sb->offset;
+        SnapMTLBuffer* mb = [SnapMTLBuffer new];
+        mb->_buf = sb;
+        [_inner drawIndexedPrimitives:pt indexCount:ic indexType:it indexBuffer:mb indexBufferOffset:0u instanceCount:inst baseVertex:bv baseInstance:bi];
+    }
+}
+- (void)drawPrimitives:(MTLPrimitiveType)pt indirectBuffer:(MTLGPUAddress)ind {
+    if (!_inner || !gDevice || ind == 0u) return;
+    if (auto bo = gDevice->lookup_bo_containing_va(ind)) {
+        auto sb = std::make_shared<snapmetal::runtime::SnapBuffer>();
+        sb->device = gDevice; sb->bo = bo; sb->offset = ind - bo->gpu_va; sb->length = bo->bytes - sb->offset;
+        SnapMTLBuffer* mb = [SnapMTLBuffer new]; mb->_buf = sb;
+        [_inner drawPrimitives:pt indirectBuffer:mb indirectBufferOffset:0u];
+    }
+}
+- (void)drawIndexedPrimitives:(MTLPrimitiveType)pt indexType:(MTLIndexType)it indexBuffer:(MTLGPUAddress)ib indexBufferLength:(NSUInteger)len indirectBuffer:(MTLGPUAddress)ind {
+    (void)len;
+    if (!_inner || !gDevice || ib == 0u || ind == 0u) return;
+    auto ibo = gDevice->lookup_bo_containing_va(ib);
+    auto nbo = gDevice->lookup_bo_containing_va(ind);
+    if (ibo && nbo) {
+        auto isb = std::make_shared<snapmetal::runtime::SnapBuffer>();
+        isb->device = gDevice; isb->bo = ibo; isb->offset = ib - ibo->gpu_va; isb->length = ibo->bytes - isb->offset;
+        auto nsb = std::make_shared<snapmetal::runtime::SnapBuffer>();
+        nsb->device = gDevice; nsb->bo = nbo; nsb->offset = ind - nbo->gpu_va; nsb->length = nbo->bytes - nsb->offset;
+        SnapMTLBuffer* imb = [SnapMTLBuffer new]; imb->_buf = isb;
+        SnapMTLBuffer* nmb = [SnapMTLBuffer new]; nmb->_buf = nsb;
+        [_inner drawIndexedPrimitives:pt indexType:it indexBuffer:imb indexBufferOffset:0u indirectBuffer:nmb indirectBufferOffset:0u];
+    }
+}
+- (void)executeCommandsInBuffer:(id<MTLIndirectCommandBuffer>)icb withRange:(NSRange)r {
+    if (_inner) [_inner executeCommandsInBuffer:icb withRange:r];
+}
+- (void)executeCommandsInBuffer:(id<MTLIndirectCommandBuffer>)icb indirectBuffer:(MTLGPUAddress)ind {
+    if (!_inner || !gDevice || ind == 0u) return;
+    if (auto bo = gDevice->lookup_bo_containing_va(ind)) {
+        auto sb = std::make_shared<snapmetal::runtime::SnapBuffer>();
+        sb->device = gDevice; sb->bo = bo; sb->offset = ind - bo->gpu_va; sb->length = bo->bytes - sb->offset;
+        SnapMTLBuffer* mb = [SnapMTLBuffer new]; mb->_buf = sb;
+        [_inner executeCommandsInBuffer:icb indirectBuffer:mb indirectBufferOffset:0u];
+    }
+}
+- (void)setObjectThreadgroupMemoryLength:(NSUInteger)l atIndex:(NSUInteger)i {
+    if (_inner) [_inner setObjectThreadgroupMemoryLength:l atIndex:i];
+}
+- (void)drawMeshThreadgroups:(MTLSize)g threadsPerObjectThreadgroup:(MTLSize)o threadsPerMeshThreadgroup:(MTLSize)m {
+    if (_inner) [_inner drawMeshThreadgroups:g threadsPerObjectThreadgroup:o threadsPerMeshThreadgroup:m];
+}
+- (void)drawMeshThreads:(MTLSize)g threadsPerObjectThreadgroup:(MTLSize)o threadsPerMeshThreadgroup:(MTLSize)m {
+    if (_inner) [_inner drawMeshThreads:g threadsPerObjectThreadgroup:o threadsPerMeshThreadgroup:m];
+}
+- (void)drawMeshThreadgroupsWithIndirectBuffer:(MTLGPUAddress)ind threadsPerObjectThreadgroup:(MTLSize)o threadsPerMeshThreadgroup:(MTLSize)m {
+    if (!_inner || !gDevice || ind == 0u) return;
+    if (auto bo = gDevice->lookup_bo_containing_va(ind)) {
+        auto sb = std::make_shared<snapmetal::runtime::SnapBuffer>();
+        sb->device = gDevice; sb->bo = bo; sb->offset = ind - bo->gpu_va; sb->length = bo->bytes - sb->offset;
+        SnapMTLBuffer* mb = [SnapMTLBuffer new]; mb->_buf = sb;
+        [_inner drawMeshThreadgroupsWithIndirectBuffer:mb indirectBufferOffset:0u threadsPerObjectThreadgroup:o threadsPerMeshThreadgroup:m];
+    }
+}
+- (void)dispatchThreadsPerTile:(MTLSize)t { if (_inner) [_inner dispatchThreadsPerTile:t]; }
+- (void)setThreadgroupMemoryLength:(NSUInteger)l offset:(NSUInteger)o atIndex:(NSUInteger)i {
+    if (_inner) [_inner setThreadgroupMemoryLength:l offset:o atIndex:i];
+}
+- (void)setArgumentTable:(id<MTL4ArgumentTable>)argumentTable atStages:(MTLRenderStages)stages {
+    if (!_inner || !_inner->_cb || !_inner->_cb->_cb || !gDevice ||
+        ![argumentTable isKindOfClass:[SnapMTL4ArgumentTable class]]) return;
+    SnapMTL4ArgumentTable* tbl = (SnapMTL4ArgumentTable*)argumentTable;
+    auto* ccb = _inner->_cb->_cb.get();
+    const bool st_vs = (stages & MTLRenderStageVertex) != 0;
+    const bool st_fs = (stages & MTLRenderStageFragment) != 0;
+    const bool st_tile = (stages & MTLRenderStageTile) != 0;
+    const bool st_obj = (stages & MTLRenderStageObject) != 0;
+    const bool st_mesh = (stages & MTLRenderStageMesh) != 0;
+    for (uint32_t i = 0u; i < 32u; ++i) {
+        if (tbl->_bufAddrs[i] != 0u) {
+            if (auto sb = snap_wrap_gpu_va_buffer(tbl->_bufAddrs[i], 0u)) {
+                const uint32_t stride = static_cast<uint32_t>(tbl->_bufStrides[i]);
+                if (st_vs) ccb->render_set_vertex_buffer(i, sb, 0u, stride);
+                if (st_fs) ccb->render_set_fragment_buffer(i, sb, 0u);
+                if (st_tile) ccb->render_set_tile_buffer(i, sb, 0u);
+                if (st_obj) ccb->render_set_object_buffer(i, sb, 0u);
+                if (st_mesh) ccb->render_set_mesh_buffer(i, sb, 0u);
+            }
+        }
+        const uint64_t rid = tbl->_bufResIds[i];
+        if (rid != 0u) {
+            const auto tag = snapmetal::apple8::resource_id_tag(rid);
+            if (tag == snapmetal::apple8::ResourceTag::AccelerationStructure) {
+                if (auto as = gDevice->lookup_accel_by_resource_id(rid)) {
+                    if (st_vs) ccb->render_set_vertex_acceleration_structure(i, as);
+                    if (st_fs) ccb->render_set_fragment_acceleration_structure(i, as);
+                }
+            } else if (tag == snapmetal::apple8::ResourceTag::VisibleFunctionTable) {
+                if (auto vft = gDevice->lookup_vft_by_resource_id(rid)) {
+                    if (st_vs) ccb->render_set_vertex_visible_function_table(i, vft);
+                    if (st_fs) ccb->render_set_fragment_visible_function_table(i, vft);
+                }
+            } else if (tag == snapmetal::apple8::ResourceTag::IntersectionFunctionTable) {
+                if (auto ift = gDevice->lookup_ift_by_resource_id(rid)) {
+                    if (st_vs) ccb->render_set_vertex_intersection_function_table(i, ift);
+                    if (st_fs) ccb->render_set_fragment_intersection_function_table(i, ift);
+                }
+            }
+        }
+    }
+    for (uint32_t i = 0u; i < 128u; ++i) {
+        const uint64_t rid = tbl->_texResIds[i];
+        if (rid == 0u) continue;
+        if (auto tex = gDevice->lookup_texture_by_resource_id(rid)) {
+            if (st_vs) ccb->render_set_vertex_texture(i, tex);
+            if (st_fs) ccb->render_set_fragment_texture(i, tex);
+            if (st_tile) ccb->render_set_tile_texture(i, tex);
+            if (st_obj) ccb->render_set_object_texture(i, tex);
+            if (st_mesh) ccb->render_set_mesh_texture(i, tex);
+        }
+    }
+    for (uint32_t i = 0u; i < 16u; ++i) {
+        const uint64_t rid = tbl->_sampResIds[i];
+        if (rid == 0u) continue;
+        if (auto samp = gDevice->lookup_sampler_by_resource_id(rid)) {
+            if (st_vs) ccb->render_set_vertex_sampler(i, samp);
+            if (st_fs) ccb->render_set_fragment_sampler(i, samp);
+            if (st_tile) ccb->render_set_tile_sampler(i, samp);
+            if (st_obj) ccb->render_set_object_sampler(i, samp);
+            if (st_mesh) ccb->render_set_mesh_sampler(i, samp);
+        }
+    }
+}
+- (void)setFrontFacingWinding:(MTLWinding)w { if (_inner) [_inner setFrontFacingWinding:w]; }
+- (void)writeTimestampWithGranularity:(MTL4TimestampGranularity)granularity
+                           afterStage:(MTLRenderStages)stage
+                             intoHeap:(id<MTL4CounterHeap>)counterHeap
+                              atIndex:(NSUInteger)index {
+    (void)granularity; (void)stage;
+    if ([counterHeap isKindOfClass:[SnapMTL4CounterHeap class]]) {
+        SnapMTL4CounterHeap* ch = (SnapMTL4CounterHeap*)counterHeap;
+        std::lock_guard<std::mutex> lock(ch->_mu);
+        if (ch->_store) ch->_store->write(index, snap_mach_now_ns());
+    }
+}
+@end
+
+@interface SnapMTL4ComputeEncoder : NSObject <MTL4ComputeCommandEncoder> {
+@public
+    SnapMTLCommandBuffer* _cb;
+    BOOL _ended;
+}
+@property (nullable, copy, atomic) NSString* label;
+@end
+
+@implementation SnapMTL4ComputeEncoder
+@synthesize label = _label;
+- (id<MTL4CommandBuffer>)commandBuffer { return nil; }
+- (MTLStages)stages { return MTLStageDispatch | MTLStageBlit | MTLStageAccelerationStructure; }
+- (void)barrierAfterQueueStages:(MTLStages)a beforeStages:(MTLStages)b visibilityOptions:(MTL4VisibilityOptions)v {
+    (void)a; (void)b; (void)v;
+    if (_cb && _cb->_cb) _cb->_cb->compute_memory_barrier();
+}
+- (void)barrierAfterStages:(MTLStages)a beforeQueueStages:(MTLStages)b visibilityOptions:(MTL4VisibilityOptions)v {
+    (void)a; (void)b; (void)v;
+    if (_cb && _cb->_cb) _cb->_cb->compute_memory_barrier();
+}
+- (void)barrierAfterEncoderStages:(MTLStages)a beforeEncoderStages:(MTLStages)b visibilityOptions:(MTL4VisibilityOptions)v {
+    (void)a; (void)b; (void)v;
+    if (_cb && _cb->_cb) _cb->_cb->compute_memory_barrier();
+}
+- (void)updateFence:(id<MTLFence>)f afterEncoderStages:(MTLStages)st {
+    (void)st;
+    if (_cb && _cb->_cb && snap_is_cls((id)f, gClsSnapFence)) {
+        _cb->_cb->compute_update_fence(((SnapMTLFence*)f)->_fence);
+    }
+}
+- (void)waitForFence:(id<MTLFence>)f beforeEncoderStages:(MTLStages)st {
+    (void)st;
+    if (_cb && _cb->_cb && snap_is_cls((id)f, gClsSnapFence)) {
+        _cb->_cb->compute_wait_fence(((SnapMTLFence*)f)->_fence);
+    }
+}
+- (void)insertDebugSignpost:(NSString*)s { (void)s; }
+- (void)pushDebugGroup:(NSString*)s { (void)s; }
+- (void)popDebugGroup {}
+- (void)endEncoding {
+    if (_ended) return;
+    _ended = YES;
+    if (_cb && _cb->_cb) (void)_cb->_cb->end_compute_pass();
+}
+- (void)setComputePipelineState:(id<MTLComputePipelineState>)state {
+    if (_cb && _cb->_cb && snap_is_cls((id)state, gClsSnapComputePipeline)) {
+        _cb->_cb->compute_set_pipeline(((SnapMTLComputePipeline*)state)->_pipe);
+    }
+}
+- (void)setThreadgroupMemoryLength:(NSUInteger)length atIndex:(NSUInteger)index {
+    if (_cb && _cb->_cb) {
+        _cb->_cb->compute_set_threadgroup_memory_length(static_cast<uint32_t>(length),
+                                                        static_cast<uint32_t>(index));
+    }
+}
+- (void)setImageblockWidth:(NSUInteger)width height:(NSUInteger)height {
+    if (_cb && _cb->_cb) {
+        _cb->_cb->compute_set_imageblock_width_height(static_cast<uint32_t>(width), static_cast<uint32_t>(height));
+    }
+}
+- (void)dispatchThreads:(MTLSize)g threadsPerThreadgroup:(MTLSize)t {
+    if (_cb && _cb->_cb) {
+        _cb->_cb->compute_dispatch_threads(static_cast<uint32_t>(g.width), static_cast<uint32_t>(g.height), static_cast<uint32_t>(g.depth),
+                                             static_cast<uint32_t>(t.width), static_cast<uint32_t>(t.height), static_cast<uint32_t>(t.depth));
+    }
+}
+- (void)dispatchThreadgroups:(MTLSize)g threadsPerThreadgroup:(MTLSize)t {
+    if (_cb && _cb->_cb) {
+        _cb->_cb->compute_dispatch(static_cast<uint32_t>(g.width), static_cast<uint32_t>(g.height), static_cast<uint32_t>(g.depth),
+                                     static_cast<uint32_t>(t.width), static_cast<uint32_t>(t.height), static_cast<uint32_t>(t.depth));
+    }
+}
+- (void)dispatchThreadgroupsWithIndirectBuffer:(MTLGPUAddress)ind threadsPerThreadgroup:(MTLSize)t {
+    if (!_cb || !_cb->_cb || !gDevice || ind == 0u) return;
+    if (auto bo = gDevice->lookup_bo_containing_va(ind)) {
+        auto sb = std::make_shared<snapmetal::runtime::SnapBuffer>();
+        sb->device = gDevice; sb->bo = bo; sb->offset = ind - bo->gpu_va; sb->length = bo->bytes - sb->offset;
+        _cb->_cb->compute_dispatch_indirect(sb, 0u, static_cast<uint32_t>(t.width), static_cast<uint32_t>(t.height), static_cast<uint32_t>(t.depth));
+    }
+}
+- (void)dispatchThreadsWithIndirectBuffer:(MTLGPUAddress)ind {
+    [self dispatchThreadgroupsWithIndirectBuffer:ind threadsPerThreadgroup:MTLSizeMake(1, 1, 1)];
+}
+- (void)executeCommandsInBuffer:(id<MTLIndirectCommandBuffer>)icb withRange:(NSRange)r {
+    if (_cb && _cb->_cb && snap_is_cls((id)icb, gClsSnapIndirectCommandBuffer)) {
+        _cb->_cb->compute_execute_commands_in_buffer(((SnapMTLIndirectCommandBuffer*)icb)->_icb, static_cast<uint32_t>(r.location), static_cast<uint32_t>(r.length));
+    }
+}
+- (void)executeCommandsInBuffer:(id<MTLIndirectCommandBuffer>)icb indirectBuffer:(MTLGPUAddress)ind {
+    if (!_cb || !_cb->_cb || !snap_is_cls((id)icb, gClsSnapIndirectCommandBuffer)) return;
+    auto sicb = ((SnapMTLIndirectCommandBuffer*)icb)->_icb;
+    if (!sicb) return;
+    uint32_t loc = 0u;
+    uint32_t len = sicb->size();
+    if (auto sb = snap_wrap_gpu_va_buffer(ind, sizeof(MTLIndirectCommandBufferExecutionRange))) {
+        if (sb->contents() && sb->length >= sizeof(MTLIndirectCommandBufferExecutionRange)) {
+            MTLIndirectCommandBufferExecutionRange r{};
+            std::memcpy(&r, sb->contents(), sizeof(r));
+            loc = r.location;
+            len = r.length;
+        }
+    }
+    _cb->_cb->compute_execute_commands_in_buffer(sicb, loc, len);
+}
+- (void)copyFromTexture:(id<MTLTexture>)s toTexture:(id<MTLTexture>)d {
+    if (_cb && _cb->_cb && snap_is_cls((id)s, gClsSnapTexture) && snap_is_cls((id)d, gClsSnapTexture)) {
+        _cb->_cb->blit_copy_texture(((SnapMTLTexture*)s)->_tex, ((SnapMTLTexture*)d)->_tex);
+    }
+}
+- (void)copyFromTexture:(id<MTLTexture>)s sourceSlice:(NSUInteger)ss sourceLevel:(NSUInteger)sl toTexture:(id<MTLTexture>)d destinationSlice:(NSUInteger)ds destinationLevel:(NSUInteger)dl sliceCount:(NSUInteger)sc levelCount:(NSUInteger)lc {
+    if (!_cb || !_cb->_cb || !snap_is_cls((id)s, gClsSnapTexture) || !snap_is_cls((id)d, gClsSnapTexture)) return;
+    auto st = ((SnapMTLTexture*)s)->_tex; auto dt = ((SnapMTLTexture*)d)->_tex;
+    if (!st || !dt) return;
+    for (NSUInteger l = 0u; l < lc; ++l) {
+        const uint32_t mw = std::max(1u, st->desc.width >> static_cast<uint32_t>(sl + l));
+        const uint32_t mh = std::max(1u, st->desc.height >> static_cast<uint32_t>(sl + l));
+        for (NSUInteger si = 0u; si < sc; ++si) {
+            _cb->_cb->blit_copy_texture_region(st, static_cast<uint32_t>(ss + si), static_cast<uint32_t>(sl + l), 0u, 0u, mw, mh,
+                                               dt, static_cast<uint32_t>(ds + si), static_cast<uint32_t>(dl + l), 0u, 0u);
+        }
+    }
+}
+- (void)copyFromTexture:(id<MTLTexture>)s sourceSlice:(NSUInteger)ss sourceLevel:(NSUInteger)sl sourceOrigin:(MTLOrigin)so sourceSize:(MTLSize)z toTexture:(id<MTLTexture>)d destinationSlice:(NSUInteger)ds destinationLevel:(NSUInteger)dl destinationOrigin:(MTLOrigin)do_ {
+    if (!_cb || !_cb->_cb || !snap_is_cls((id)s, gClsSnapTexture) || !snap_is_cls((id)d, gClsSnapTexture)) return;
+    _cb->_cb->blit_copy_texture_region(((SnapMTLTexture*)s)->_tex, static_cast<uint32_t>(ss), static_cast<uint32_t>(sl),
+                                       static_cast<uint32_t>(so.x), static_cast<uint32_t>(so.y),
+                                       static_cast<uint32_t>(z.width), static_cast<uint32_t>(z.height),
+                                       ((SnapMTLTexture*)d)->_tex, static_cast<uint32_t>(ds), static_cast<uint32_t>(dl),
+                                       static_cast<uint32_t>(do_.x), static_cast<uint32_t>(do_.y));
+}
+- (void)copyFromTexture:(id<MTLTexture>)s sourceSlice:(NSUInteger)ss sourceLevel:(NSUInteger)sl sourceOrigin:(MTLOrigin)so sourceSize:(MTLSize)z toBuffer:(id<MTLBuffer>)d destinationOffset:(NSUInteger)do_ destinationBytesPerRow:(NSUInteger)row destinationBytesPerImage:(NSUInteger)img options:(MTLBlitOption)opt {
+    (void)opt;
+    if (!_cb || !_cb->_cb || !snap_is_cls((id)s, gClsSnapTexture) || !snap_is_cls((id)d, gClsSnapBuffer)) return;
+    _cb->_cb->blit_copy_texture_to_buffer(((SnapMTLTexture*)s)->_tex, static_cast<uint32_t>(ss), static_cast<uint32_t>(sl),
+                                          static_cast<uint32_t>(so.x), static_cast<uint32_t>(so.y), static_cast<uint32_t>(so.z),
+                                          static_cast<uint32_t>(z.width), static_cast<uint32_t>(z.height), static_cast<uint32_t>(z.depth),
+                                          ((SnapMTLBuffer*)d)->_buf, do_, row, img);
+}
+- (void)copyFromTexture:(id<MTLTexture>)s sourceSlice:(NSUInteger)ss sourceLevel:(NSUInteger)sl sourceOrigin:(MTLOrigin)so sourceSize:(MTLSize)z toBuffer:(id<MTLBuffer>)d destinationOffset:(NSUInteger)do_ destinationBytesPerRow:(NSUInteger)row destinationBytesPerImage:(NSUInteger)img {
+    [self copyFromTexture:s sourceSlice:ss sourceLevel:sl sourceOrigin:so sourceSize:z toBuffer:d destinationOffset:do_ destinationBytesPerRow:row destinationBytesPerImage:img options:MTLBlitOptionNone];
+}
+- (void)copyFromBuffer:(id<MTLBuffer>)s sourceOffset:(NSUInteger)so toBuffer:(id<MTLBuffer>)d destinationOffset:(NSUInteger)do_ size:(NSUInteger)sz {
+    if (_cb && _cb->_cb && snap_is_cls((id)s, gClsSnapBuffer) && snap_is_cls((id)d, gClsSnapBuffer)) {
+        _cb->_cb->blit_copy_buffer(((SnapMTLBuffer*)s)->_buf, so, ((SnapMTLBuffer*)d)->_buf, do_, sz);
+    }
+}
+- (void)copyFromBuffer:(id<MTLBuffer>)s sourceOffset:(NSUInteger)so sourceBytesPerRow:(NSUInteger)row sourceBytesPerImage:(NSUInteger)img sourceSize:(MTLSize)z toTexture:(id<MTLTexture>)d destinationSlice:(NSUInteger)ds destinationLevel:(NSUInteger)dl destinationOrigin:(MTLOrigin)do_ options:(MTLBlitOption)opt {
+    (void)opt;
+    if (!_cb || !_cb->_cb || !snap_is_cls((id)s, gClsSnapBuffer) || !snap_is_cls((id)d, gClsSnapTexture)) return;
+    _cb->_cb->blit_copy_buffer_to_texture(((SnapMTLBuffer*)s)->_buf, so, row, img,
+                                          static_cast<uint32_t>(z.width), static_cast<uint32_t>(z.height), static_cast<uint32_t>(z.depth),
+                                          ((SnapMTLTexture*)d)->_tex, static_cast<uint32_t>(ds), static_cast<uint32_t>(dl),
+                                          static_cast<uint32_t>(do_.x), static_cast<uint32_t>(do_.y), static_cast<uint32_t>(do_.z));
+}
+- (void)copyFromBuffer:(id<MTLBuffer>)s sourceOffset:(NSUInteger)so sourceBytesPerRow:(NSUInteger)row sourceBytesPerImage:(NSUInteger)img sourceSize:(MTLSize)z toTexture:(id<MTLTexture>)d destinationSlice:(NSUInteger)ds destinationLevel:(NSUInteger)dl destinationOrigin:(MTLOrigin)do_ {
+    [self copyFromBuffer:s sourceOffset:so sourceBytesPerRow:row sourceBytesPerImage:img sourceSize:z toTexture:d destinationSlice:ds destinationLevel:dl destinationOrigin:do_ options:MTLBlitOptionNone];
+}
+- (void)copyFromTensor:(id<MTLTensor>)st sourceOrigin:(MTLTensorExtents*)so sourceDimensions:(MTLTensorExtents*)sd toTensor:(id<MTLTensor>)dt destinationOrigin:(MTLTensorExtents*)do_ destinationDimensions:(MTLTensorExtents*)dd {
+    (void)dd; snap_copy_tensor_cpu(st, so, sd, dt, do_, sd);
+}
+- (void)copyFromTensor:(id<MTLTensor>)st sourceOrigin:(MTLTensorExtents*)so sourceDimensions:(MTLTensorExtents*)sd sourcePlane:(MTLTensorPlaneType)sp toTensor:(id<MTLTensor>)dt destinationOrigin:(MTLTensorExtents*)do_ destinationDimensions:(MTLTensorExtents*)dd destinationPlane:(MTLTensorPlaneType)dp {
+    if (sp != MTLTensorPlaneTypeData || dp != MTLTensorPlaneTypeData) return;
+    (void)dd; snap_copy_tensor_cpu(st, so, sd, dt, do_, sd);
+}
+- (void)generateMipmapsForTexture:(id<MTLTexture>)t {
+    if (_cb && _cb->_cb && snap_is_cls((id)t, gClsSnapTexture)) _cb->_cb->blit_generate_mipmaps(((SnapMTLTexture*)t)->_tex);
+}
+- (void)fillBuffer:(id<MTLBuffer>)buffer range:(NSRange)range value:(uint8_t)value {
+    if (!snap_is_cls((id)buffer, gClsSnapBuffer) || range.length == 0) return;
+    auto sb = ((SnapMTLBuffer*)buffer)->_buf;
+    if (!sb || !sb->contents() || range.location >= sb->length) return;
+    const size_t n = std::min<size_t>(range.length, static_cast<size_t>(sb->length - range.location));
+    std::memset(static_cast<uint8_t*>(sb->contents()) + range.location, value, n);
+    [(SnapMTLBuffer*)buffer snapDidModifyRange:NSMakeRange(range.location, n)];
+}
+- (void)optimizeContentsForGPUAccess:(id<MTLTexture>)t { (void)t; }
+- (void)optimizeContentsForGPUAccess:(id<MTLTexture>)t slice:(NSUInteger)s level:(NSUInteger)l { (void)t; (void)s; (void)l; }
+- (void)optimizeContentsForCPUAccess:(id<MTLTexture>)t { (void)t; }
+- (void)optimizeContentsForCPUAccess:(id<MTLTexture>)t slice:(NSUInteger)s level:(NSUInteger)l { (void)t; (void)s; (void)l; }
+- (void)resetCommandsInBuffer:(id<MTLIndirectCommandBuffer>)b withRange:(NSRange)r {
+    if (_cb && _cb->_cb && snap_is_cls((id)b, gClsSnapIndirectCommandBuffer)) {
+        _cb->_cb->blit_reset_commands_in_buffer(((SnapMTLIndirectCommandBuffer*)b)->_icb, static_cast<uint32_t>(r.location), static_cast<uint32_t>(r.length));
+    }
+}
+- (void)copyIndirectCommandBuffer:(id<MTLIndirectCommandBuffer>)s sourceRange:(NSRange)sr destination:(id<MTLIndirectCommandBuffer>)d destinationIndex:(NSUInteger)di {
+    if (_cb && _cb->_cb && snap_is_cls((id)s, gClsSnapIndirectCommandBuffer) && snap_is_cls((id)d, gClsSnapIndirectCommandBuffer)) {
+        _cb->_cb->blit_copy_commands_in_buffer(
+            ((SnapMTLIndirectCommandBuffer*)s)->_icb, static_cast<uint32_t>(sr.location),
+            ((SnapMTLIndirectCommandBuffer*)d)->_icb, static_cast<uint32_t>(di),
+            static_cast<uint32_t>(sr.length));
+    }
+}
+- (void)optimizeIndirectCommandBuffer:(id<MTLIndirectCommandBuffer>)b withRange:(NSRange)r { (void)b; (void)r; }
+- (void)setArgumentTable:(id<MTL4ArgumentTable>)argumentTable {
+    if (!_cb || !_cb->_cb || !gDevice || ![argumentTable isKindOfClass:[SnapMTL4ArgumentTable class]]) return;
+    SnapMTL4ArgumentTable* tbl = (SnapMTL4ArgumentTable*)argumentTable;
+    auto* ccb = _cb->_cb.get();
+    for (uint32_t i = 0u; i < 32u; ++i) {
+        if (tbl->_bufAddrs[i] != 0u) {
+            if (auto sb = snap_wrap_gpu_va_buffer(tbl->_bufAddrs[i], 0u)) {
+                ccb->compute_set_buffer(i, sb, 0u);
+            }
+        }
+        const uint64_t rid = tbl->_bufResIds[i];
+        if (rid != 0u) {
+            const auto tag = snapmetal::apple8::resource_id_tag(rid);
+            if (tag == snapmetal::apple8::ResourceTag::AccelerationStructure) {
+                if (auto as = gDevice->lookup_accel_by_resource_id(rid)) {
+                    ccb->compute_set_acceleration_structure(i, as);
+                }
+            } else if (tag == snapmetal::apple8::ResourceTag::VisibleFunctionTable) {
+                if (auto vft = gDevice->lookup_vft_by_resource_id(rid)) {
+                    ccb->compute_set_visible_function_table(i, vft);
+                }
+            } else if (tag == snapmetal::apple8::ResourceTag::IntersectionFunctionTable) {
+                if (auto ift = gDevice->lookup_ift_by_resource_id(rid)) {
+                    ccb->compute_set_intersection_function_table(i, ift);
+                }
+            }
+        }
+    }
+    for (uint32_t i = 0u; i < 128u; ++i) {
+        const uint64_t rid = tbl->_texResIds[i];
+        if (rid == 0u) continue;
+        if (auto tex = gDevice->lookup_texture_by_resource_id(rid)) {
+            ccb->compute_set_texture(i, tex);
+        }
+    }
+    for (uint32_t i = 0u; i < 16u; ++i) {
+        const uint64_t rid = tbl->_sampResIds[i];
+        if (rid == 0u) continue;
+        if (auto samp = gDevice->lookup_sampler_by_resource_id(rid)) {
+            ccb->compute_set_sampler(i, samp);
+        }
+    }
+}
+- (void)buildAccelerationStructure:(id<MTLAccelerationStructure>)as descriptor:(MTL4AccelerationStructureDescriptor*)d scratchBuffer:(MTL4BufferRange)sb {
+    if (!_cb || !_cb->_cb || !d || !snap_is_cls((id)as, gClsSnapAccelerationStructure)) return;
+    auto dst_as = ((SnapMTLAccelerationStructure*)as)->_as;
+    auto scratch = snap_wrap_gpu_va_buffer(sb.bufferAddress, sb.length);
+    if ([d isKindOfClass:[MTL4PrimitiveAccelerationStructureDescriptor class]]) {
+        const auto bd = build_blas_desc_from_mtl4((MTL4PrimitiveAccelerationStructureDescriptor*)d);
+        (void)_cb->_cb->accel_build_blas(dst_as, bd, scratch, 0u);
+    } else if ([d isKindOfClass:[MTL4InstanceAccelerationStructureDescriptor class]]) {
+        const auto td = build_tlas_desc_from_mtl4((MTL4InstanceAccelerationStructureDescriptor*)d);
+        (void)_cb->_cb->accel_build_tlas(dst_as, td, scratch, 0u);
+    } else if ([d isKindOfClass:[MTL4IndirectInstanceAccelerationStructureDescriptor class]]) {
+        const auto td = build_indirect_tlas_desc_from_mtl4((MTL4IndirectInstanceAccelerationStructureDescriptor*)d);
+        (void)_cb->_cb->accel_build_tlas(dst_as, td, scratch, 0u);
+    }
+}
+- (void)refitAccelerationStructure:(id<MTLAccelerationStructure>)s descriptor:(MTL4AccelerationStructureDescriptor*)d destination:(id<MTLAccelerationStructure>)dst scratchBuffer:(MTL4BufferRange)sb {
+    [self refitAccelerationStructure:s
+                          descriptor:d
+                         destination:dst
+                       scratchBuffer:sb
+                             options:(MTLAccelerationStructureRefitOptionVertexData |
+                                      MTLAccelerationStructureRefitOptionPerPrimitiveData)];
+}
+- (void)refitAccelerationStructure:(id<MTLAccelerationStructure>)s descriptor:(MTL4AccelerationStructureDescriptor*)d destination:(id<MTLAccelerationStructure>)dst scratchBuffer:(MTL4BufferRange)sb options:(MTLAccelerationStructureRefitOptions)o {
+    (void)o;
+    if (!_cb || !_cb->_cb || !d || !snap_is_cls((id)s, gClsSnapAccelerationStructure)) return;
+    auto src_as = ((SnapMTLAccelerationStructure*)s)->_as;
+    auto dst_as = (dst && snap_is_cls((id)dst, gClsSnapAccelerationStructure))
+                      ? ((SnapMTLAccelerationStructure*)dst)->_as
+                      : src_as;
+    auto scratch = snap_wrap_gpu_va_buffer(sb.bufferAddress, sb.length);
+    if ([d isKindOfClass:[MTL4PrimitiveAccelerationStructureDescriptor class]]) {
+        const auto bd = build_blas_desc_from_mtl4((MTL4PrimitiveAccelerationStructureDescriptor*)d);
+        (void)_cb->_cb->accel_refit_blas(src_as, dst_as, bd, scratch, 0u);
+    } else if ([d isKindOfClass:[MTL4InstanceAccelerationStructureDescriptor class]]) {
+        const auto td = build_tlas_desc_from_mtl4((MTL4InstanceAccelerationStructureDescriptor*)d);
+        (void)_cb->_cb->accel_build_tlas(dst_as, td, scratch, 0u);
+    } else if ([d isKindOfClass:[MTL4IndirectInstanceAccelerationStructureDescriptor class]]) {
+        const auto td = build_indirect_tlas_desc_from_mtl4((MTL4IndirectInstanceAccelerationStructureDescriptor*)d);
+        (void)_cb->_cb->accel_build_tlas(dst_as, td, scratch, 0u);
+    }
+}
+- (void)copyAccelerationStructure:(id<MTLAccelerationStructure>)s toAccelerationStructure:(id<MTLAccelerationStructure>)d {
+    if (_cb && _cb->_cb && snap_is_cls((id)s, gClsSnapAccelerationStructure) && snap_is_cls((id)d, gClsSnapAccelerationStructure)) {
+        (void)_cb->_cb->accel_copy(((SnapMTLAccelerationStructure*)s)->_as,
+                                   ((SnapMTLAccelerationStructure*)d)->_as);
+    }
+}
+- (void)writeCompactedAccelerationStructureSize:(id<MTLAccelerationStructure>)as toBuffer:(MTL4BufferRange)buf {
+    if (!_cb || !_cb->_cb || !snap_is_cls((id)as, gClsSnapAccelerationStructure) ||
+        buf.bufferAddress == 0u) {
+        return;
+    }
+    auto src_as = ((SnapMTLAccelerationStructure*)as)->_as;
+    auto dst_buf = snap_wrap_gpu_va_buffer(buf.bufferAddress, buf.length);
+    if (!src_as || !dst_buf) return;
+    (void)_cb->_cb->accel_write_compacted_size(src_as, dst_buf, 0u);
+}
+- (void)copyAndCompactAccelerationStructure:(id<MTLAccelerationStructure>)s toAccelerationStructure:(id<MTLAccelerationStructure>)d {
+    if (_cb && _cb->_cb && snap_is_cls((id)s, gClsSnapAccelerationStructure) && snap_is_cls((id)d, gClsSnapAccelerationStructure)) {
+        (void)_cb->_cb->accel_copy_and_compact(((SnapMTLAccelerationStructure*)s)->_as,
+                                               ((SnapMTLAccelerationStructure*)d)->_as);
+    }
+}
+- (void)writeTimestampWithGranularity:(MTL4TimestampGranularity)granularity intoHeap:(id<MTL4CounterHeap>)counterHeap atIndex:(NSUInteger)index {
+    (void)granularity;
+    if ([counterHeap isKindOfClass:[SnapMTL4CounterHeap class]]) {
+        SnapMTL4CounterHeap* ch = (SnapMTL4CounterHeap*)counterHeap;
+        std::lock_guard<std::mutex> lock(ch->_mu);
+        if (ch->_store) ch->_store->write(index, snap_mach_now_ns());
+    }
+}
+@end
+
+@interface SnapMTL4CommandBuffer : NSObject <MTL4CommandBuffer> {
+@public
+    SnapMTLCommandBuffer* _inner;
+    SnapMTL4CommandAllocator* _allocator;
+    NSMutableArray<SnapMTLResidencySet*>* _residencySets;
+    BOOL _recording;
+}
+@property (nullable, copy, atomic) NSString* label;
+@end
+
+@implementation SnapMTL4CommandBuffer
+@synthesize label = _label;
+- (id<MTLDevice>)device { return gDeviceObject; }
+- (void)beginCommandBufferWithAllocator:(id<MTL4CommandAllocator>)allocator {
+    _allocator = [allocator isKindOfClass:[SnapMTL4CommandAllocator class]]
+                     ? (SnapMTL4CommandAllocator*)allocator
+                     : nil;
+    _residencySets = [NSMutableArray array];
+    _recording = YES;
+}
+- (void)beginCommandBufferWithAllocator:(id<MTL4CommandAllocator>)allocator
+                                options:(MTL4CommandBufferOptions*)options {
+    (void)options;
+    [self beginCommandBufferWithAllocator:allocator];
+}
+- (void)endCommandBuffer { _recording = NO; }
+- (nullable id<MTL4RenderCommandEncoder>)renderCommandEncoderWithDescriptor:(MTL4RenderPassDescriptor*)d {
+    if (!d || !_inner) return nil;
+    MTLRenderPassDescriptor* rpd = [MTLRenderPassDescriptor renderPassDescriptor];
+    for (NSUInteger i = 0u; i < 8u; ++i) {
+        rpd.colorAttachments[i] = d.colorAttachments[i];
+    }
+    rpd.depthAttachment = d.depthAttachment;
+    rpd.stencilAttachment = d.stencilAttachment;
+    rpd.renderTargetArrayLength = d.renderTargetArrayLength;
+    rpd.renderTargetWidth = d.renderTargetWidth;
+    rpd.renderTargetHeight = d.renderTargetHeight;
+    rpd.rasterizationRateMap = d.rasterizationRateMap;
+    rpd.visibilityResultBuffer = d.visibilityResultBuffer;
+    rpd.defaultRasterSampleCount = d.defaultRasterSampleCount;
+    id<MTLRenderCommandEncoder> re = [_inner renderCommandEncoderWithDescriptor:rpd];
+    if (![re isKindOfClass:[SnapMTLRenderEncoder class]]) return nil;
+    SnapMTL4RenderEncoder* enc = [SnapMTL4RenderEncoder new];
+    enc->_inner = (SnapMTLRenderEncoder*)re;
+    enc->_parentCB = self;
+    return (id<MTL4RenderCommandEncoder>)enc;
+}
+- (nullable id<MTL4RenderCommandEncoder>)renderCommandEncoderWithDescriptor:(MTL4RenderPassDescriptor*)d
+                                                                    options:(MTL4RenderEncoderOptions)options {
+    (void)options;
+    return [self renderCommandEncoderWithDescriptor:d];
+}
+- (nullable id<MTL4ComputeCommandEncoder>)computeCommandEncoder {
+    if (!_inner || !_inner->_cb || !_inner->_cb->begin_compute_pass()) return nil;
+    SnapMTL4ComputeEncoder* enc = [SnapMTL4ComputeEncoder new];
+    enc->_cb = _inner;
+    return (id<MTL4ComputeCommandEncoder>)enc;
+}
+- (nullable id<MTL4MachineLearningCommandEncoder>)machineLearningCommandEncoder {
+    // Honest: no ML command encoder backend exists on Adreno 750.
+    return nil;
+}
+- (void)useResidencySet:(id<MTLResidencySet>)rs {
+    if (!_residencySets) _residencySets = [NSMutableArray array];
+    if (snap_is_cls((id)rs, gClsSnapResidencySet)) {
+        [_residencySets addObject:(SnapMTLResidencySet*)rs];
+        if (_inner) [_inner useResidencySet:rs];
+    }
+}
+- (void)useResidencySets:(const id<MTLResidencySet> _Nonnull[])rss count:(NSUInteger)c {
+    for (NSUInteger i = 0u; i < c; ++i) [self useResidencySet:rss[i]];
+}
+- (void)pushDebugGroup:(NSString*)s { (void)s; }
+- (void)popDebugGroup {}
+- (void)writeTimestampIntoHeap:(id<MTL4CounterHeap>)counterHeap atIndex:(NSUInteger)index {
+    if ([counterHeap isKindOfClass:[SnapMTL4CounterHeap class]]) {
+        SnapMTL4CounterHeap* ch = (SnapMTL4CounterHeap*)counterHeap;
+        std::lock_guard<std::mutex> lock(ch->_mu);
+        if (ch->_store) ch->_store->write(index, snap_mach_now_ns());
+    }
+}
+- (void)resolveCounterHeap:(id<MTL4CounterHeap>)counterHeap
+                 withRange:(NSRange)range
+                intoBuffer:(MTL4BufferRange)bufferRange
+                 waitFence:(id<MTLFence>)fenceToWait
+               updateFence:(id<MTLFence>)fenceToUpdate {
+    (void)fenceToWait; (void)fenceToUpdate;
+    if (!gDevice || ![counterHeap isKindOfClass:[SnapMTL4CounterHeap class]] ||
+        bufferRange.bufferAddress == 0u) return;
+    NSData* resolved = [counterHeap resolveCounterRange:range];
+    if (!resolved || resolved.length == 0u) return;
+    if (auto bo = gDevice->lookup_bo_containing_va(bufferRange.bufferAddress)) {
+        const uint64_t off = bufferRange.bufferAddress - bo->gpu_va;
+        if (off < bo->bytes && bo->cpu()) {
+            const size_t n = std::min<size_t>(resolved.length, static_cast<size_t>(bo->bytes - off));
+            std::memcpy(static_cast<uint8_t*>(bo->cpu()) + off, resolved.bytes, n);
+        }
+    }
+}
+@end
+
+@interface SnapMTL4CommandQueue : NSObject <MTL4CommandQueue> {
+@public
+    SnapMTLCommandQueue* _inner;
+    NSString* _label;
+    dispatch_queue_t _feedbackQueue;
+}
+@end
+@implementation SnapMTL4CommandQueue
+- (id<MTLDevice>)device { return gDeviceObject; }
+- (NSString*)label { return _label; }
+- (void)commit:(const id<MTL4CommandBuffer> _Nonnull[])commandBuffers count:(NSUInteger)count {
+    if (!_inner) return;
+    for (NSUInteger i = 0u; i < count; ++i) {
+        if ([commandBuffers[i] isKindOfClass:[SnapMTL4CommandBuffer class]]) {
+            SnapMTL4CommandBuffer* c4 = (SnapMTL4CommandBuffer*)commandBuffers[i];
+            if (c4->_inner) {
+                for (SnapMTLResidencySet* rs in c4->_residencySets) {
+                    if (rs) [c4->_inner useResidencySet:(id<MTLResidencySet>)rs];
+                }
+                if (c4->_inner->_cb && _inner->_q) {
+                    c4->_inner->_cb->rebind_queue(_inner->_q);
+                }
+                c4->_inner->_queue = _inner;
+                [c4->_inner commit];
+                c4->_inner = [_inner commandBuffer];
+            }
+        }
+    }
+}
+- (void)commit:(const id<MTL4CommandBuffer> _Nonnull[])commandBuffers
+         count:(NSUInteger)count
+       options:(MTL4CommitOptions*)options {
+    const CFTimeInterval t0 = static_cast<CFTimeInterval>(snap_mach_now_ns()) * 1e-9;
+    [self commit:commandBuffers count:count];
+    const CFTimeInterval t1 = static_cast<CFTimeInterval>(snap_mach_now_ns()) * 1e-9;
+    (void)options;
+    // Note: MTL4CommitOptions does not expose registered feedback blocks via public getter;
+    // feedback delivery on completion is wired when private accessor exists.
+    (void)t0; (void)t1;
+}
+- (void)signalEvent:(id<MTLEvent>)event value:(uint64_t)value {
+    id<MTLCommandBuffer> cb = [_inner commandBuffer];
+    [cb encodeSignalEvent:event value:value];
+    [cb commit];
+}
+- (void)waitForEvent:(id<MTLEvent>)event value:(uint64_t)value {
+    id<MTLCommandBuffer> cb = [_inner commandBuffer];
+    [cb encodeWaitForEvent:event value:value];
+    [cb commit];
+}
+- (void)signalDrawable:(id<MTLDrawable>)drawable {
+    if (!drawable) return;
+    id<MTLCommandBuffer> cb = [_inner commandBuffer];
+    [cb presentDrawable:drawable];
+    [cb commit];
+}
+- (void)waitForDrawable:(id<MTLDrawable>)drawable { (void)drawable; }
+- (void)addResidencySet:(id<MTLResidencySet>)rs { if (_inner) [_inner addResidencySet:rs]; }
+- (void)addResidencySets:(const id<MTLResidencySet> _Nonnull[])rss count:(NSUInteger)c {
+    if (_inner) [_inner addResidencySets:rss count:c];
+}
+- (void)removeResidencySet:(id<MTLResidencySet>)rs { if (_inner) [_inner removeResidencySet:rs]; }
+- (void)removeResidencySets:(const id<MTLResidencySet> _Nonnull[])rss count:(NSUInteger)c {
+    if (_inner) [_inner removeResidencySets:rss count:c];
+}
+- (void)updateTextureMappings:(id<MTLTexture>)texture heap:(id<MTLHeap>)heap operations:(const MTL4UpdateSparseTextureMappingOperation[])ops count:(NSUInteger)c {
+    (void)texture; (void)heap; (void)ops; (void)c;
+    // Placement sparse requires kernel multi-VA page aliasing (not implemented).
+}
+- (void)copyTextureMappingsFromTexture:(id<MTLTexture>)s toTexture:(id<MTLTexture>)d operations:(const MTL4CopySparseTextureMappingOperation[])ops count:(NSUInteger)c {
+    (void)s; (void)d; (void)ops; (void)c;
+}
+- (void)updateBufferMappings:(id<MTLBuffer>)buffer heap:(id<MTLHeap>)heap operations:(const MTL4UpdateSparseBufferMappingOperation[])ops count:(NSUInteger)c {
+    (void)buffer; (void)heap; (void)ops; (void)c;
+}
+- (void)copyBufferMappingsFromBuffer:(id<MTLBuffer>)s toBuffer:(id<MTLBuffer>)d operations:(const MTL4CopySparseBufferMappingOperation[])ops count:(NSUInteger)c {
+    (void)s; (void)d; (void)ops; (void)c;
+}
+@end
+
+@interface SnapMTL4CompilerTask : NSObject <MTL4CompilerTask> {
+@public
+    id<MTL4Compiler> _compiler;
+    std::atomic<MTL4CompilerTaskStatus> _status;
+    dispatch_group_t _group;
+}
+@end
+@implementation SnapMTL4CompilerTask
+- (id<MTL4Compiler>)compiler { return _compiler; }
+- (MTL4CompilerTaskStatus)status { return _status.load(std::memory_order_acquire); }
+- (void)waitUntilCompleted {
+    if (_group) dispatch_group_wait(_group, DISPATCH_TIME_FOREVER);
+}
+@end
+
+static id<MTLFunction> snap_resolve_mtl4_function_desc(MTL4FunctionDescriptor* fd, NSError** error) {
+    if (!fd) return nil;
+    if ([fd isKindOfClass:[MTL4LibraryFunctionDescriptor class]]) {
+        MTL4LibraryFunctionDescriptor* lfd = (MTL4LibraryFunctionDescriptor*)fd;
+        if (!lfd.library || !lfd.name) return nil;
+        return [lfd.library newFunctionWithName:lfd.name];
+    }
+    if ([fd isKindOfClass:[MTL4SpecializedFunctionDescriptor class]]) {
+        MTL4SpecializedFunctionDescriptor* sfd = (MTL4SpecializedFunctionDescriptor*)fd;
+        if ([sfd.functionDescriptor isKindOfClass:[MTL4LibraryFunctionDescriptor class]]) {
+            MTL4LibraryFunctionDescriptor* lfd = (MTL4LibraryFunctionDescriptor*)sfd.functionDescriptor;
+            if (!lfd.library || !lfd.name) return nil;
+            return [lfd.library newFunctionWithName:lfd.name constantValues:sfd.constantValues error:error];
+        }
+    }
+    if (error) *error = make_mtl_error(@"Unsupported MTL4FunctionDescriptor subclass");
+    return nil;
+}
+
+@interface SnapMTL4Compiler : NSObject <MTL4Compiler> {
+@public
+    NSString* _label;
+    id<MTL4PipelineDataSetSerializer> _serializer;
+}
+@end
+@implementation SnapMTL4Compiler
+- (id<MTLDevice>)device { return gDeviceObject; }
+- (NSString*)label { return _label; }
+- (id<MTL4PipelineDataSetSerializer>)pipelineDataSetSerializer { return _serializer; }
+- (nullable id<MTLLibrary>)newLibraryWithDescriptor:(MTL4LibraryDescriptor*)d error:(NSError**)error {
+    if (!d || !d.source) {
+        if (error) *error = make_mtl_error(@"MTL4LibraryDescriptor source is nil");
+        return nil;
+    }
+    return [(id<MTLDevice>)gDeviceObject newLibraryWithSource:d.source options:d.options error:error];
+}
+- (nullable id<MTLDynamicLibrary>)newDynamicLibrary:(id<MTLLibrary>)lib error:(NSError**)error {
+    return [(id<MTLDevice>)gDeviceObject newDynamicLibrary:lib error:error];
+}
+- (nullable id<MTLDynamicLibrary>)newDynamicLibraryWithURL:(NSURL*)url error:(NSError**)error {
+    return [(id<MTLDevice>)gDeviceObject newDynamicLibraryWithURL:url error:error];
+}
+- (nullable id<MTLComputePipelineState>)newComputePipelineStateWithDescriptor:(MTL4ComputePipelineDescriptor*)d
+                                                          compilerTaskOptions:(MTL4CompilerTaskOptions*)opts
+                                                                        error:(NSError**)error {
+    (void)opts;
+    if (!d) { if (error) *error = make_mtl_error(@"nil MTL4ComputePipelineDescriptor"); return nil; }
+    id<MTLFunction> fn = snap_resolve_mtl4_function_desc(d.computeFunctionDescriptor, error);
+    if (!fn) return nil;
+    MTLComputePipelineDescriptor* cpd = [MTLComputePipelineDescriptor new];
+    cpd.computeFunction = fn;
+    cpd.threadGroupSizeIsMultipleOfThreadExecutionWidth = d.threadGroupSizeIsMultipleOfThreadExecutionWidth;
+    cpd.maxTotalThreadsPerThreadgroup = d.maxTotalThreadsPerThreadgroup;
+    cpd.supportIndirectCommandBuffers = (d.supportIndirectCommandBuffers == MTL4IndirectCommandBufferSupportStateEnabled);
+    id<MTLComputePipelineState> pso =
+        [(id<MTLDevice>)gDeviceObject newComputePipelineStateWithDescriptor:cpd options:MTLPipelineOptionNone reflection:nil error:error];
+    if (pso && [(id)_serializer isKindOfClass:[SnapMTL4PipelineDataSetSerializer class]]) {
+        SnapMTL4PipelineDataSetSerializer* ser = (SnapMTL4PipelineDataSetSerializer*)_serializer;
+        const std::string fn_name = (fn.name && fn.name.UTF8String) ? fn.name.UTF8String : "";
+        [ser snapRecordScriptEntry:"{\"kind\":\"compute\",\"function\":\"" + snap_json_escape(fn_name) + "\"}"];
+        if ((ser->_config & MTL4PipelineDataSetSerializerConfigurationCaptureBinaries) &&
+            ser->_ba && gDevice && [(id)fn isKindOfClass:[SnapMTLFunction class]]) {
+            std::string berr;
+            (void)ser->_ba->add_compute_pipeline(((SnapMTLFunction*)fn)->_fn, {}, &berr, {});
+        }
+    }
+    return pso;
+}
+- (nullable id<MTLComputePipelineState>)newComputePipelineStateWithDescriptor:(MTL4ComputePipelineDescriptor*)d
+                                                     dynamicLinkingDescriptor:(MTL4PipelineStageDynamicLinkingDescriptor*)dl
+                                                          compilerTaskOptions:(MTL4CompilerTaskOptions*)opts
+                                                                        error:(NSError**)error {
+    (void)dl;
+    return [self newComputePipelineStateWithDescriptor:d compilerTaskOptions:opts error:error];
+}
+- (nullable id<MTLRenderPipelineState>)newRenderPipelineStateWithDescriptor:(MTL4PipelineDescriptor*)d
+                                                        compilerTaskOptions:(MTL4CompilerTaskOptions*)opts
+                                                                      error:(NSError**)error {
+    (void)opts;
+    if (!d) { if (error) *error = make_mtl_error(@"nil MTL4PipelineDescriptor"); return nil; }
+    if ([d isKindOfClass:[MTL4RenderPipelineDescriptor class]]) {
+        MTL4RenderPipelineDescriptor* rd = (MTL4RenderPipelineDescriptor*)d;
+        MTLRenderPipelineDescriptor* rpd = [MTLRenderPipelineDescriptor new];
+        rpd.vertexFunction = snap_resolve_mtl4_function_desc(rd.vertexFunctionDescriptor, error);
+        if (rd.fragmentFunctionDescriptor) {
+            rpd.fragmentFunction = snap_resolve_mtl4_function_desc(rd.fragmentFunctionDescriptor, error);
+        }
+        rpd.vertexDescriptor = rd.vertexDescriptor;
+        rpd.rasterSampleCount = rd.rasterSampleCount ? rd.rasterSampleCount : 1u;
+        rpd.rasterizationEnabled = rd.rasterizationEnabled;
+        for (NSUInteger i = 0u; i < 8u; ++i) {
+            MTL4RenderPipelineColorAttachmentDescriptor* ca = rd.colorAttachments[i];
+            if (ca && ca.pixelFormat != MTLPixelFormatInvalid) {
+                rpd.colorAttachments[i].pixelFormat = ca.pixelFormat;
+                rpd.colorAttachments[i].blendingEnabled = (ca.blendingState == MTL4BlendStateEnabled);
+                rpd.colorAttachments[i].sourceRGBBlendFactor = ca.sourceRGBBlendFactor;
+                rpd.colorAttachments[i].destinationRGBBlendFactor = ca.destinationRGBBlendFactor;
+                rpd.colorAttachments[i].rgbBlendOperation = ca.rgbBlendOperation;
+                rpd.colorAttachments[i].sourceAlphaBlendFactor = ca.sourceAlphaBlendFactor;
+                rpd.colorAttachments[i].destinationAlphaBlendFactor = ca.destinationAlphaBlendFactor;
+                rpd.colorAttachments[i].alphaBlendOperation = ca.alphaBlendOperation;
+                rpd.colorAttachments[i].writeMask = ca.writeMask;
+            }
+        }
+        id<MTLRenderPipelineState> pso =
+            [(id<MTLDevice>)gDeviceObject newRenderPipelineStateWithDescriptor:rpd error:error];
+        if (pso && [(id)_serializer isKindOfClass:[SnapMTL4PipelineDataSetSerializer class]]) {
+            SnapMTL4PipelineDataSetSerializer* ser = (SnapMTL4PipelineDataSetSerializer*)_serializer;
+            const std::string vn = (rpd.vertexFunction.name && rpd.vertexFunction.name.UTF8String)
+                                       ? rpd.vertexFunction.name.UTF8String
+                                       : "";
+            const std::string fn = (rpd.fragmentFunction.name && rpd.fragmentFunction.name.UTF8String)
+                                       ? rpd.fragmentFunction.name.UTF8String
+                                       : "";
+            [ser snapRecordScriptEntry:"{\"kind\":\"render\",\"vertex\":\"" + snap_json_escape(vn) +
+                                       "\",\"fragment\":\"" + snap_json_escape(fn) + "\"}"];
+            snapmetal::runtime::SnapRenderPipelineDesc spd{};
+            if ((ser->_config & MTL4PipelineDataSetSerializerConfigurationCaptureBinaries) &&
+                ser->_ba && build_render_pipeline_desc(rpd, spd)) {
+                std::string berr;
+                (void)ser->_ba->add_render_pipeline(spd, &berr);
+            }
+        }
+        return pso;
+    }
+    if (error) *error = make_mtl_error(@"Unsupported MTL4PipelineDescriptor subclass");
+    return nil;
+}
+- (nullable id<MTLRenderPipelineState>)newRenderPipelineStateWithDescriptor:(MTL4PipelineDescriptor*)d
+                                                   dynamicLinkingDescriptor:(MTL4RenderPipelineDynamicLinkingDescriptor*)dl
+                                                        compilerTaskOptions:(MTL4CompilerTaskOptions*)opts
+                                                                      error:(NSError**)error {
+    (void)dl;
+    return [self newRenderPipelineStateWithDescriptor:d compilerTaskOptions:opts error:error];
+}
+- (nullable id<MTLRenderPipelineState>)newRenderPipelineStateBySpecializationWithDescriptor:(MTL4PipelineDescriptor*)d
+                                                                                   pipeline:(id<MTLRenderPipelineState>)p
+                                                                                      error:(NSError**)error {
+    (void)p;
+    return [self newRenderPipelineStateWithDescriptor:d compilerTaskOptions:nil error:error];
+}
+- (nullable id<MTL4BinaryFunction>)newBinaryFunctionWithDescriptor:(MTL4BinaryFunctionDescriptor*)d
+                                               compilerTaskOptions:(MTL4CompilerTaskOptions*)opts
+                                                             error:(NSError**)error {
+    (void)opts;
+    if (!d) { if (error) *error = make_mtl_error(@"nil MTL4BinaryFunctionDescriptor"); return nil; }
+    id<MTLFunction> fn = snap_resolve_mtl4_function_desc(d.functionDescriptor, error);
+    if (!fn) return nil;
+    SnapMTL4BinaryFunction* bf = [SnapMTL4BinaryFunction new];
+    bf->_name = [d.name copy];
+    bf->_ftype = fn.functionType;
+    if ([fn isKindOfClass:[SnapMTLFunction class]]) bf->_snapFn = (SnapMTLFunction*)fn;
+    if ([(id)_serializer isKindOfClass:[SnapMTL4PipelineDataSetSerializer class]]) {
+        SnapMTL4PipelineDataSetSerializer* ser = (SnapMTL4PipelineDataSetSerializer*)_serializer;
+        const std::string nm = (d.name && d.name.UTF8String) ? d.name.UTF8String : "";
+        [ser snapRecordScriptEntry:"{\"kind\":\"binary_function\",\"name\":\"" + snap_json_escape(nm) + "\"}"];
+        if ((ser->_config & MTL4PipelineDataSetSerializerConfigurationCaptureBinaries) &&
+            ser->_ba && gDevice && bf->_snapFn && bf->_snapFn->_fn) {
+            std::string berr;
+            (void)gDevice->compile_and_archive_shader(
+                bf->_snapFn->_fn, bf->_snapFn->_fn->stage, {}, {}, &ser->_ba->store, &berr);
+        }
+    }
+    return (id<MTL4BinaryFunction>)bf;
+}
+- (id<MTL4CompilerTask>)_runAsync:(void (^)(void))work {
+    SnapMTL4CompilerTask* task = [SnapMTL4CompilerTask new];
+    task->_compiler = self;
+    task->_status.store(MTL4CompilerTaskStatusScheduled, std::memory_order_release);
+    task->_group = dispatch_group_create();
+    dispatch_group_enter(task->_group);
+    dispatch_async(snapmetal_compile_queue(), ^{
+        task->_status.store(MTL4CompilerTaskStatusCompiling, std::memory_order_release);
+        work();
+        task->_status.store(MTL4CompilerTaskStatusFinished, std::memory_order_release);
+        dispatch_group_leave(task->_group);
+    });
+    return task;
+}
+- (id<MTL4CompilerTask>)newLibraryWithDescriptor:(MTL4LibraryDescriptor*)d completionHandler:(MTLNewLibraryCompletionHandler)h {
+    return [self _runAsync:^{ NSError* e = nil; id<MTLLibrary> r = [self newLibraryWithDescriptor:d error:&e]; if (h) h(r, e); }];
+}
+- (id<MTL4CompilerTask>)newDynamicLibrary:(id<MTLLibrary>)l completionHandler:(MTLNewDynamicLibraryCompletionHandler)h {
+    return [self _runAsync:^{ NSError* e = nil; id<MTLDynamicLibrary> r = [self newDynamicLibrary:l error:&e]; if (h) h(r, e); }];
+}
+- (id<MTL4CompilerTask>)newDynamicLibraryWithURL:(NSURL*)u completionHandler:(MTLNewDynamicLibraryCompletionHandler)h {
+    return [self _runAsync:^{ NSError* e = nil; id<MTLDynamicLibrary> r = [self newDynamicLibraryWithURL:u error:&e]; if (h) h(r, e); }];
+}
+- (id<MTL4CompilerTask>)newComputePipelineStateWithDescriptor:(MTL4ComputePipelineDescriptor*)d compilerTaskOptions:(MTL4CompilerTaskOptions*)o completionHandler:(MTLNewComputePipelineStateCompletionHandler)h {
+    return [self _runAsync:^{ NSError* e = nil; id<MTLComputePipelineState> r = [self newComputePipelineStateWithDescriptor:d compilerTaskOptions:o error:&e]; if (h) h(r, e); }];
+}
+- (id<MTL4CompilerTask>)newComputePipelineStateWithDescriptor:(MTL4ComputePipelineDescriptor*)d dynamicLinkingDescriptor:(MTL4PipelineStageDynamicLinkingDescriptor*)dl compilerTaskOptions:(MTL4CompilerTaskOptions*)o completionHandler:(MTLNewComputePipelineStateCompletionHandler)h {
+    return [self _runAsync:^{ NSError* e = nil; id<MTLComputePipelineState> r = [self newComputePipelineStateWithDescriptor:d dynamicLinkingDescriptor:dl compilerTaskOptions:o error:&e]; if (h) h(r, e); }];
+}
+- (id<MTL4CompilerTask>)newRenderPipelineStateWithDescriptor:(MTL4PipelineDescriptor*)d compilerTaskOptions:(MTL4CompilerTaskOptions*)o completionHandler:(MTLNewRenderPipelineStateCompletionHandler)h {
+    return [self _runAsync:^{ NSError* e = nil; id<MTLRenderPipelineState> r = [self newRenderPipelineStateWithDescriptor:d compilerTaskOptions:o error:&e]; if (h) h(r, e); }];
+}
+- (id<MTL4CompilerTask>)newRenderPipelineStateWithDescriptor:(MTL4PipelineDescriptor*)d dynamicLinkingDescriptor:(MTL4RenderPipelineDynamicLinkingDescriptor*)dl compilerTaskOptions:(MTL4CompilerTaskOptions*)o completionHandler:(MTLNewRenderPipelineStateCompletionHandler)h {
+    return [self _runAsync:^{ NSError* e = nil; id<MTLRenderPipelineState> r = [self newRenderPipelineStateWithDescriptor:d dynamicLinkingDescriptor:dl compilerTaskOptions:o error:&e]; if (h) h(r, e); }];
+}
+- (id<MTL4CompilerTask>)newRenderPipelineStateBySpecializationWithDescriptor:(MTL4PipelineDescriptor*)d pipeline:(id<MTLRenderPipelineState>)p completionHandler:(MTLNewRenderPipelineStateCompletionHandler)h {
+    return [self _runAsync:^{ NSError* e = nil; id<MTLRenderPipelineState> r = [self newRenderPipelineStateBySpecializationWithDescriptor:d pipeline:p error:&e]; if (h) h(r, e); }];
+}
+- (id<MTL4CompilerTask>)newBinaryFunctionWithDescriptor:(MTL4BinaryFunctionDescriptor*)d compilerTaskOptions:(MTL4CompilerTaskOptions*)o completionHandler:(MTL4NewBinaryFunctionCompletionHandler)h {
+    return [self _runAsync:^{ NSError* e = nil; id<MTL4BinaryFunction> r = [self newBinaryFunctionWithDescriptor:d compilerTaskOptions:o error:&e]; if (h) h(r, e); }];
+}
+- (nullable id<MTL4MachineLearningPipelineState>)newMachineLearningPipelineStateWithDescriptor:(MTL4MachineLearningPipelineDescriptor*)d error:(NSError**)error {
+    (void)d;
+    if (error) *error = make_mtl_error(@"Machine learning pipelines are not supported on Adreno 750");
+    return nil;
+}
+- (id<MTL4CompilerTask>)newMachineLearningPipelineStateWithDescriptor:(MTL4MachineLearningPipelineDescriptor*)d completionHandler:(MTL4NewMachineLearningPipelineStateCompletionHandler)h {
+    return [self _runAsync:^{ NSError* e = nil; id<MTL4MachineLearningPipelineState> r = [self newMachineLearningPipelineStateWithDescriptor:d error:&e]; if (h) h(r, e); }];
+}
+@end
+
+@interface SnapMTL4Archive : NSObject <MTL4Archive> {
+@public
+    NSURL* _url;
+    SnapMTL4Compiler* _compiler;
+    std::shared_ptr<snapmetal::runtime::SnapBinaryArchive> _ba;
+}
+@property (nullable, copy, atomic) NSString* label;
+@end
+@implementation SnapMTL4Archive
+@synthesize label = _label;
+- (nullable id<MTLComputePipelineState>)newComputePipelineStateWithDescriptor:(MTL4ComputePipelineDescriptor*)d error:(NSError**)error {
+    return _compiler ? [_compiler newComputePipelineStateWithDescriptor:d compilerTaskOptions:nil error:error] : nil;
+}
+- (nullable id<MTLComputePipelineState>)newComputePipelineStateWithDescriptor:(MTL4ComputePipelineDescriptor*)d dynamicLinkingDescriptor:(MTL4PipelineStageDynamicLinkingDescriptor*)dl error:(NSError**)error {
+    return _compiler ? [_compiler newComputePipelineStateWithDescriptor:d dynamicLinkingDescriptor:dl compilerTaskOptions:nil error:error] : nil;
+}
+- (nullable id<MTLRenderPipelineState>)newRenderPipelineStateWithDescriptor:(MTL4PipelineDescriptor*)d error:(NSError**)error {
+    return _compiler ? [_compiler newRenderPipelineStateWithDescriptor:d compilerTaskOptions:nil error:error] : nil;
+}
+- (nullable id<MTLRenderPipelineState>)newRenderPipelineStateWithDescriptor:(MTL4PipelineDescriptor*)d dynamicLinkingDescriptor:(MTL4RenderPipelineDynamicLinkingDescriptor*)dl error:(NSError**)error {
+    return _compiler ? [_compiler newRenderPipelineStateWithDescriptor:d dynamicLinkingDescriptor:dl compilerTaskOptions:nil error:error] : nil;
+}
+- (nullable id<MTL4BinaryFunction>)newBinaryFunctionWithDescriptor:(MTL4BinaryFunctionDescriptor*)d error:(NSError**)error {
+    return _compiler ? [_compiler newBinaryFunctionWithDescriptor:d compilerTaskOptions:nil error:error] : nil;
+}
+@end
 
 @interface SnapMTLDeviceMethods : NSObject
 @end
@@ -8971,6 +12049,9 @@ controlPointIndexBufferOffset:controlPointIndexBufferOffset
 - (NSUInteger)maxBufferLength {
     return std::max<NSUInteger>(1024ULL * 1024ULL * 1024ULL, 1024ULL * 1024ULL * 1024ULL);
 }
+- (NSString*)familyName { return @"Apple"; }
+- (id)originalObject { return self; }
+- (void)setShaderDebugInfoCaching:(BOOL)enabled { (void)enabled; }
 - (BOOL)hasUnifiedMemory { return YES; }
 - (uint64_t)dedicatedMemorySize { return 0; }
 - (uint64_t)sharedMemorySize { return [NSProcessInfo processInfo].physicalMemory; }
@@ -8981,18 +12062,10 @@ controlPointIndexBufferOffset:controlPointIndexBufferOffset
 - (NSUInteger)maxThreadgroupMemoryLength { return 32768; }
 - (BOOL)supportsFeatureSet:(MTLFeatureSet)set {
     // Legacy iOS GPUFamily1_v1 (0) through iOS GPUFamily5_v1 (16)
-    return static_cast<NSUInteger>(set) <= static_cast<NSUInteger>(MTLFeatureSet_iOS_GPUFamily5_v1);
+    return static_cast<NSUInteger>(set) <= static_cast<NSUInteger>(16u); // MTLFeatureSet_iOS_GPUFamily5_v1
 }
 - (BOOL)supportsFamily:(MTLGPUFamily)family {
-    static const int max_apple = []() noexcept -> int {
-        const char* v = std::getenv("SNAPMETAL_MAX_APPLE_FAMILY");
-        if (!v || !v[0]) v = std::getenv("SNAPMETAL_MAX_FAMILY");
-        if (v && v[0] >= '1' && v[0] <= '9') {
-            int n = std::atoi(v);
-            if (n >= 1 && n <= 10) return n;
-        }
-        return 8;
-    }();
+    const int max_apple = snapmetal_max_apple_family();
     switch (family) {
     case MTLGPUFamilyCommon1:
     case MTLGPUFamilyCommon2:
@@ -9000,6 +12073,8 @@ controlPointIndexBufferOffset:controlPointIndexBufferOffset
         return YES;
     case MTLGPUFamilyMetal3:
         return max_apple >= 7;
+    case MTLGPUFamilyMetal4:
+        return max_apple >= 9;
     case MTLGPUFamilyApple1:
         return max_apple >= 1;
     case MTLGPUFamilyApple2:
@@ -9038,9 +12113,40 @@ controlPointIndexBufferOffset:controlPointIndexBufferOffset
 - (BOOL)supportsPlacementSparse { return NO; }
 - (BOOL)supportsMTL4PlacementSparse { return NO; }
 - (NSUInteger)maxColorAttachments { return 8; }
+- (NSUInteger)maxFramebufferStorageBits { return 512; }
 - (NSUInteger)minConstantBufferAlignmentBytes { return 64; }
+- (NSUInteger)minBufferNoCopyAlignmentBytes { return static_cast<NSUInteger>(getpagesize()); }
+- (NSUInteger)iosurfaceReadOnlyTextureAlignmentBytes { return 64; }
+- (NSUInteger)iosurfaceTextureAlignmentBytes { return 64; }
 - (NSUInteger)deviceLinearReadOnlyTextureAlignmentBytes { return 64; }
 - (NSUInteger)deviceLinearTextureAlignmentBytes { return 64; }
+- (NSUInteger)linearTextureArrayAlignmentBytes { return 4096; }
+- (NSUInteger)linearTextureArrayAlignmentSlice { return 4096; }
+- (NSUInteger)maxComputeThreadgroupMemoryAlignmentBytes { return 16; }
+- (NSUInteger)maxTextureBufferWidth { return 268435456; }
+- (NSUInteger)maxViewportCount { return 16; }
+- (NSUInteger)maxTessellationFactor { return 64; }
+- (NSUInteger)maxInterpolants { return 31; }
+- (NSUInteger)maxInterpolatedComponents { return 124; }
+- (NSUInteger)maxVertexAttributes { return 31; }
+- (NSUInteger)maxVertexBuffers { return 31; }
+- (NSUInteger)maxVertexTextures { return 32; }
+- (NSUInteger)maxVertexSamplers { return 16; }
+- (NSUInteger)maxFragmentBuffers { return 31; }
+- (NSUInteger)maxFragmentTextures { return 32; }
+- (NSUInteger)maxFragmentSamplers { return 16; }
+- (NSUInteger)maxComputeBuffers { return 31; }
+- (NSUInteger)maxComputeTextures { return 32; }
+- (NSUInteger)maxComputeSamplers { return 16; }
+- (NSUInteger)maxTileBuffers { return 31; }
+- (NSUInteger)maxTileTextures { return 32; }
+- (NSUInteger)maxTileSamplers { return 16; }
+- (NSUInteger)maxTotalComputeThreadsPerThreadgroup { return 1024; }
+- (NSUInteger)maxComputeThreadgroupMemory { return 32768; }
+- (NSUInteger)maxFunctionConstantIndices { return 65536; }
+- (NSUInteger)maxFenceInstances { return 4096; }
+- (float)maxLineWidth { return 1.0f; }
+- (float)maxPointSize { return 511.0f; }
 - (NSUInteger)maxTextureWidth2D { return 16384; }
 - (NSUInteger)maxTextureHeight2D { return 16384; }
 - (NSUInteger)maxFramebufferWidth { return 16384; }
@@ -9094,7 +12200,7 @@ controlPointIndexBufferOffset:controlPointIndexBufferOffset
 - (BOOL)supportsTensors { return NO; }
 - (BOOL)supportsMultiPlaneTensors { return NO; }
 - (BOOL)supportsMachineLearningCommandEncoders { return NO; }
-- (BOOL)supportsPVRTC { return NO; }
+- (BOOL)supportsPVRTC { return YES; }
 - (BOOL)supportsProgrammableSamplePositions { return YES; }
 - (BOOL)supportsVertexAmplification { return YES; }
 - (BOOL)isASTCPixelFormatsSupported { return YES; }
@@ -9293,6 +12399,9 @@ controlPointIndexBufferOffset:controlPointIndexBufferOffset
 - (MTLReadWriteTextureTier)readWriteTextureSupport { return MTLReadWriteTextureTier2; }
 - (MTLArgumentBuffersTier)argumentBuffersSupport { return MTLArgumentBuffersTier2; }
 - (NSUInteger)minimumLinearTextureAlignmentForPixelFormat:(MTLPixelFormat)fmt {
+    if (snapmetal::runtime::is_sw_decoded_mtl_format(static_cast<uint32_t>(fmt))) {
+        return 64u;
+    }
     snapmetal::gmem::PixelFormat pf = snapmetal::gmem::PixelFormat::Invalid;
     bool srgb = false;
     uint32_t bpp = 4u;
@@ -9308,11 +12417,20 @@ controlPointIndexBufferOffset:controlPointIndexBufferOffset
 }
 - (NSUInteger)requiredLinearTextureBytesPerRowForDescriptor:(MTLTextureDescriptor*)d {
     if (!d) return 64u;
+    const uint32_t mtl_fmt = static_cast<uint32_t>(d.pixelFormat);
+    uint32_t ext_bw = 1u, ext_bh = 1u, ext_bpb = 0u;
+    if (snapmetal::runtime::sw_decoded_external_layout(mtl_fmt, &ext_bw, &ext_bh, &ext_bpb)) {
+        const NSUInteger raw_bx = (static_cast<NSUInteger>(d.width) + ext_bw - 1u) / ext_bw;
+        const NSUInteger bx = snapmetal::runtime::is_pvrtc_mtl_format(mtl_fmt)
+                                  ? std::max<NSUInteger>(2u, raw_bx)
+                                  : std::max<NSUInteger>(1u, raw_bx);
+        return (bx * ext_bpb + 63u) & ~static_cast<NSUInteger>(63u);
+    }
     snapmetal::gmem::PixelFormat pf = snapmetal::gmem::PixelFormat::Invalid;
     bool srgb = false;
     uint32_t bpp = 4u;
     const bool ok = snapmetal::runtime::SnapDevice::map_mtl_pixel_format(
-        static_cast<uint32_t>(d.pixelFormat), &pf, &srgb, &bpp);
+        mtl_fmt, &pf, &srgb, &bpp);
     if (ok && snapmetal::runtime::SnapDevice::is_compressed_format(pf)) {
         uint32_t bw = 4u, bh = 4u;
         snapmetal::runtime::SnapDevice::compressed_block_dims(pf, &bw, &bh);
@@ -9323,8 +12441,12 @@ controlPointIndexBufferOffset:controlPointIndexBufferOffset
     return (static_cast<NSUInteger>(d.width) * bpp + align - 1u) & ~(align - 1u);
 }
 - (void)initLimits { populate_device_limits(self); }
-- (void)initFeatureQueries {}
-- (void)initGPUFamilySupport {}
+- (void)initFeatureQueries {
+    (void)snapmetal_max_apple_family();
+}
+- (void)initGPUFamilySupport {
+    (void)snapmetal_max_apple_family();
+}
 - (void)initWorkarounds {}
 - (void)doesNotRecognizeSelector:(SEL)selector {
     if (gDevice) gDevice->probe().record_unrecognized_selector(sel_getName(selector));
@@ -9343,8 +12465,18 @@ controlPointIndexBufferOffset:controlPointIndexBufferOffset
     return [self newCommandQueue];
 }
 - (id<MTLCommandQueue>)newCommandQueueWithDescriptor:(id)d {
-    (void)d;
-    return [self newCommandQueue];
+    id<MTLCommandQueue> out = [self newCommandQueue];
+    if (out && d && [d respondsToSelector:@selector(isOpenGLQueue)]) {
+        const BOOL gl = reinterpret_cast<BOOL (*)(id, SEL)>(objc_msgSend)(d, @selector(isOpenGLQueue));
+        ((SnapMTLCommandQueue*)out)->_isOpenGLQueue = gl;
+        if (gl && gDevice && gDevice->xray_role() == snapmetal::runtime::SnapDevice::XrayRole::Bili) {
+            static std::atomic<uint32_t> sGlqLogs{0u};
+            if (sGlqLogs.fetch_add(1u, std::memory_order_relaxed) < 4u) {
+                gDevice->xray_log("BL-GLQ isOpenGLQueue=1");
+            }
+        }
+    }
+    return out;
 }
 - (id<MTLBuffer>)newBufferWithLength:(NSUInteger)len options:(MTLResourceOptions)opts {
     auto b = gDevice->new_buffer(len, static_cast<uint32_t>(opts));
@@ -9419,6 +12551,12 @@ controlPointIndexBufferOffset:controlPointIndexBufferOffset
 - (id<MTLTexture>)newTextureWithDescriptor:(MTLTextureDescriptor*)d
                                  iosurface:(IOSurfaceRef)surface
                                      plane:(NSUInteger)plane {
+    return [self newTextureWithDescriptor:d iosurface:surface plane:plane slice:0];
+}
+- (id<MTLTexture>)newTextureWithDescriptor:(MTLTextureDescriptor*)d
+                                 iosurface:(IOSurfaceRef)surface
+                                     plane:(NSUInteger)plane
+                                     slice:(NSUInteger)slice {
     if (!d || !surface) {
         if (gDevice) {
             gDevice->record_error(snapmetal::runtime::SnapErrorCode::IosurfaceTex, 0, "null desc or surface");
@@ -9433,6 +12571,11 @@ controlPointIndexBufferOffset:controlPointIndexBufferOffset
         return nil;
     }
     void* base = IOSurfaceGetBaseAddress(surface);
+    if (!base) {
+        IOSurfaceLock(surface, kIOSurfaceLockReadOnly, nullptr);
+        base = IOSurfaceGetBaseAddress(surface);
+        IOSurfaceUnlock(surface, kIOSurfaceLockReadOnly, nullptr);
+    }
     const size_t alloc_sz = IOSurfaceGetAllocSize(surface);
     const uintptr_t plane_ptr =
         planes ? reinterpret_cast<uintptr_t>(IOSurfaceGetBaseAddressOfPlane(surface, plane))
@@ -9444,6 +12587,23 @@ controlPointIndexBufferOffset:controlPointIndexBufferOffset
         }
         return nil;
     }
+    size_t plane_offset = static_cast<size_t>(plane_ptr - reinterpret_cast<uintptr_t>(base));
+    if (slice > 0) {
+        const size_t plane_h =
+            planes ? IOSurfaceGetHeightOfPlane(surface, plane) : IOSurfaceGetHeight(surface);
+        const size_t eff_h = plane_h ? plane_h : static_cast<size_t>(d.height);
+        const uint64_t slice_delta =
+            static_cast<uint64_t>(slice) * static_cast<uint64_t>(row) * static_cast<uint64_t>(eff_h);
+        if (eff_h == 0u || slice_delta > alloc_sz ||
+            plane_offset + static_cast<size_t>(slice_delta) >= alloc_sz) {
+            if (gDevice) {
+                gDevice->record_error(snapmetal::runtime::SnapErrorCode::IosurfaceTex, 0,
+                                      "iosurf slice out of range");
+            }
+            return nil;
+        }
+        plane_offset += static_cast<size_t>(slice_delta);
+    }
 
     snapmetal::runtime::TextureDescriptor td{};
     td.width = static_cast<uint32_t>(d.width);
@@ -9451,7 +12611,8 @@ controlPointIndexBufferOffset:controlPointIndexBufferOffset
     td.depth = static_cast<uint32_t>(d.depth);
     td.mip_levels = static_cast<uint32_t>(d.mipmapLevelCount);
     td.array_length = static_cast<uint32_t>(d.arrayLength);
-    td.sample_count = static_cast<uint32_t>(d.sampleCount);
+    const NSUInteger rawSc = d.sampleCount;
+    td.sample_count = (rawSc >= 4u) ? 4u : ((rawSc == 2u) ? 2u : 1u);
     td.pixel_format = static_cast<uint32_t>(d.pixelFormat);
     td.texture_type = static_cast<uint32_t>(d.textureType);
     td.usage = static_cast<uint32_t>(d.usage);
@@ -9470,15 +12631,28 @@ controlPointIndexBufferOffset:controlPointIndexBufferOffset
     const uint32_t mode_h = gScanoutModeHeight.load(std::memory_order_relaxed);
     const uint32_t fourcc = static_cast<uint32_t>(IOSurfaceGetPixelFormat(surface));
     const uint32_t surf_id = static_cast<uint32_t>(IOSurfaceGetID(surface));
-    if (is_backboardd_process() && planes == 0u && fourcc == 0x42475241u &&
-        ((surf_w == mode_w && surf_h == mode_h) || (surf_w == mode_h && surf_h == mode_w))) {
-        note_recent_scanout_surface(surf_id, surface);
-        td.is_display_scanout = ((td.usage & 0x4u) != 0u);
+    const bool is_mode_sized =
+        (mode_w != 0u && mode_h != 0u) &&
+        ((surf_w == mode_w && surf_h == mode_h) || (surf_w == mode_h && surf_h == mode_w));
+    if (planes == 0u && fourcc == 0x42475241u && is_mode_sized) {
+        if (is_backboardd_process()) {
+            note_recent_scanout_surface(surf_id, surface);
+            // ONLY backboardd's DPU scanout swapchain is a hardware scanout surface that skips
+            // post-GPU dc civac after 3 writes! Setting this on regular apps' 1200x2670
+            // CAMetalLayers caused apps to skip post-GPU dc civac and left stale/zero CPU cache
+            // lines for SpringBoard SplashBoard snapshots and backboardd ACE-Lite snoops!
+            td.is_display_scanout = ((td.usage & 0x4u) != 0u);
+        }
     }
     size_t p1_off = 0u;
     size_t p1_row = 0u;
+    const bool is_nv12_fmt = (td.pixel_format == 500u || td.pixel_format == 520u || td.pixel_format == 540u);
+    const bool is_p010_fmt =
+        (td.pixel_format == 505u || td.pixel_format == 525u || td.pixel_format == 543u || td.pixel_format == 545u);
+    const bool is_ycbcr_2p_fmt = is_nv12_fmt || is_p010_fmt;
     if (plane == 0u && planes >= 2u &&
-        (td.pixel_format == 550u || td.pixel_format == 551u || fourcc == 0x62336138u)) {
+        (td.pixel_format == 550u || td.pixel_format == 551u || fourcc == 0x62336138u ||
+         is_ycbcr_2p_fmt)) {
         const uintptr_t p1_ptr = reinterpret_cast<uintptr_t>(IOSurfaceGetBaseAddressOfPlane(surface, 1));
         const size_t p1_bpr = IOSurfaceGetBytesPerRowOfPlane(surface, 1);
         if (p1_ptr > reinterpret_cast<uintptr_t>(base) && p1_bpr > 0u) {
@@ -9486,13 +12660,34 @@ controlPointIndexBufferOffset:controlPointIndexBufferOffset
             p1_row = p1_bpr;
         }
     }
+    if (is_ycbcr_2p_fmt) {
+        const bool is_video_range =
+            (fourcc == 0x34323076u /* '420v' */ || fourcc == 0x78343230u /* 'x420' */);
+        uint8_t yflags = is_video_range ? 1u : 0u;
+        uint8_t mat = (is_p010_fmt || is_video_range) ? 1u : 0u; // BT.709 default for video/P010, BT.601 for full JPEG
+        CFTypeRef cfMat = IOSurfaceCopyValue(surface, CFSTR("IOSurfaceYCbCrMatrix"));
+        if (cfMat) {
+            if (CFGetTypeID(cfMat) == CFStringGetTypeID()) {
+                CFStringRef s = static_cast<CFStringRef>(cfMat);
+                if (CFStringFind(s, CFSTR("2020"), 0).location != kCFNotFound) {
+                    mat = 2u;
+                } else if (CFStringFind(s, CFSTR("709"), 0).location != kCFNotFound) {
+                    mat = 1u;
+                } else if (CFStringFind(s, CFSTR("601"), 0).location != kCFNotFound) {
+                    mat = 0u;
+                }
+            }
+            CFRelease(cfMat);
+        }
+        td.ycbcr_flags = static_cast<uint8_t>(yflags | (mat << 1u));
+    }
     IOSurfaceRef pinned_surface = (IOSurfaceRef)CFRetain(surface);
     std::shared_ptr<void> bo_pin(const_cast<void*>(static_cast<const void*>(pinned_surface)),
                                  [](void* p) {
                                      if (p) CFRelease(static_cast<CFTypeRef>(p));
                                  });
     auto t = gDevice->new_texture_on_iosurface(
-        td, base, alloc_sz, static_cast<size_t>(plane_ptr - reinterpret_cast<uintptr_t>(base)), row,
+        td, base, alloc_sz, plane_offset, row,
         static_cast<uint32_t>(plane), static_cast<uint32_t>(planes), fourcc, surf_id, bo_pin,
         p1_off, p1_row);
     if (!t) {
@@ -9551,27 +12746,7 @@ controlPointIndexBufferOffset:controlPointIndexBufferOffset
     uint32_t bh = 1u;
     if (snapmetal::runtime::SnapDevice::is_compressed_format(pfmt)) {
         snapmetal::runtime::SnapDevice::compressed_block_dims(pfmt, &bw, &bh);
-        const uint32_t cmips = std::min(mips, snapmetal::a750::LinearMipLayout::kMaxMips);
-        lay.mip_levels = cmips;
-        uint64_t off = 0u;
-        for (uint32_t l = 0u; l < cmips; ++l) {
-            const uint32_t lw = std::max(1u, w >> l);
-            const uint32_t lh = std::max(1u, h >> l);
-            const uint32_t bx = (lw + bw - 1u) / bw;
-            const uint32_t by = (lh + bh - 1u) / bh;
-            const uint32_t lp =
-                static_cast<uint32_t>((static_cast<uint64_t>(bx) * bpp + 63ull) & ~63ull);
-            const uint64_t slice_b = static_cast<uint64_t>(lp) * by;
-            lay.width[l] = lw;
-            lay.height[l] = lh;
-            lay.pitch[l] = lp;
-            lay.offset[l] = off;
-            lay.slice_stride[l] = slice_b;
-            lay.level_bytes[l] = slice_b * std::max(1u, dp >> l);
-            off = (off + lay.level_bytes[l] + 63ull) & ~63ull;
-        }
-        lay.layer_stride = (std::max<uint64_t>(off, 4096ull) + 4095ull) & ~4095ull;
-        lay.total_bytes = lay.layer_stride * arr;
+        lay = snapmetal::a750::compute_compressed_mip_layout(w, h, dp, bpp, bw, bh, mips, arr, 0u, is_3d);
     } else {
         lay = snapmetal::a750::compute_linear_mip_layout(w, h, dp, bpp, mips, arr, 0u, is_3d);
     }
@@ -9579,7 +12754,10 @@ controlPointIndexBufferOffset:controlPointIndexBufferOffset
     SnapMTLTextureLayout* out = [SnapMTLTextureLayout new];
     out->_layout = lay;
     out->_alignment = 4096u;
-    out->_size = static_cast<NSUInteger>((lay.total_bytes + 4095u) & ~4095ull);
+    // Reserve 16 trailing bytes strictly beyond `lay.total_bytes` for `watermark` so exact-4KiB
+    // ASTC/texture layouts (e.g. 128x128 or 256x256 ASTC_4x4) never overwrite the watermark
+    // validated by Tungsten (`PXGTextureUtilities.m` / `PLPositionalASTCImageTable`).
+    out->_size = static_cast<NSUInteger>((lay.total_bytes + 16u + 4095u) & ~4095ull);
     out->_bpp = bpp;
     out->_blockW = bw;
     out->_blockH = bh;
@@ -9601,6 +12779,20 @@ controlPointIndexBufferOffset:controlPointIndexBufferOffset
         if (error) *error = make_mtl_error(@"device unavailable");
         return nil;
     }
+    if (path) {
+        BOOL isDir = NO;
+        if ([[NSFileManager defaultManager] fileExistsAtPath:path isDirectory:&isDir] && isDir) {
+            // Apple camera VideoProcessors (NRFV4.bundle, CMImaging.framework, etc.) pass bundle
+            // directory paths containing AGX .g17p binary archives; silently decline so callers
+            // fall back cleanly to default.metallib AIR compilation without H27-MTL-ERR spam.
+            if (error) {
+                *error = [NSError errorWithDomain:@"SnapMetalErrorDomain"
+                                             code:1
+                                         userInfo:@{NSLocalizedDescriptionKey: @"pipeline library path is a directory"}];
+            }
+            return nil;
+        }
+    }
     const std::string p = (path && path.UTF8String) ? path.UTF8String : "";
     std::string err;
     auto pl = gDevice->new_pipeline_library(p, "", &err);
@@ -9615,6 +12807,259 @@ controlPointIndexBufferOffset:controlPointIndexBufferOffset
     out->_pl = std::move(pl);
     if (error) *error = nil;
     return out;
+}
+- (id<MTLFunction>)newFunctionWithGLESIR:(void*)glesir
+                       inputsDescription:(dispatch_data_t)inputsDescription
+                            functionType:(MTLFunctionType)functionType {
+    (void)inputsDescription;
+    if (!glesir || !gDevice) {
+        if (gDevice) {
+            gDevice->record_error(snapmetal::runtime::SnapErrorCode::LibLoad, 0,
+                                  "glesir null input");
+        }
+        return nil;
+    }
+    uint32_t payload_size = 0u;
+    std::memcpy(&payload_size, glesir, sizeof(payload_size));
+    if (payload_size < 4u || payload_size > (32u * 1024u * 1024u)) {
+        gDevice->record_error(snapmetal::runtime::SnapErrorCode::LibLoad, 0,
+                              "glesir bad size=" + std::to_string(payload_size));
+        return nil;
+    }
+    const auto* payload = static_cast<const uint8_t*>(glesir) + 4u;
+    uint32_t tag = 0u;
+    std::memcpy(&tag, payload, sizeof(tag));
+
+    // Bounded hash cache for repeated GLESIR/GLIR translations (avoids redundant libGLVMPlugin +
+    // libLLVM context creation, IR codegen, bitcode serialization, and entry-name inspection).
+    struct GlesirCacheEntry {
+        uint64_t h1 = 0ull;
+        uint64_t h2 = 0ull;
+        uint32_t ftype = 0u;
+        std::vector<uint8_t> raw_in;
+        std::string entry_name;
+        std::vector<uint8_t> bitcode;
+    };
+    static std::mutex sGlesirCacheMu;
+    static std::vector<GlesirCacheEntry> sGlesirCache;
+    uint64_t gles_h1 = 14695981039346656037ull ^ static_cast<uint64_t>(functionType);
+    uint64_t gles_h2 = 0x9e3779b97f4a7c15ull ^ (static_cast<uint64_t>(payload_size) << 8u);
+    if (payload_size <= 262144u) {
+        for (uint32_t i = 0u; i < payload_size; ++i) {
+            gles_h1 ^= payload[i];
+            gles_h1 *= 1099511628211ull;
+            gles_h2 = ((gles_h2 << 7u) | (gles_h2 >> 57u)) ^ (static_cast<uint64_t>(payload[i]) * 0xbf58476d1ce4e5b9ull);
+        }
+        std::lock_guard<std::mutex> clk(sGlesirCacheMu);
+        for (const auto& ce : sGlesirCache) {
+            if (ce.h1 == gles_h1 && ce.h2 == gles_h2 &&
+                ce.ftype == static_cast<uint32_t>(functionType) &&
+                ce.raw_in.size() == payload_size &&
+                std::memcmp(ce.raw_in.data(), payload, payload_size) == 0) {
+                auto stage = snapmetal::compiler::ShaderStage::Fragment;
+                if (functionType == MTLFunctionTypeVertex) {
+                    stage = snapmetal::compiler::ShaderStage::Vertex;
+                } else if (functionType == MTLFunctionTypeKernel) {
+                    stage = snapmetal::compiler::ShaderStage::Compute;
+                }
+                auto fn = std::make_shared<snapmetal::runtime::SnapFunction>();
+                fn->name = ce.entry_name;
+                fn->stage = stage;
+                fn->bitcode = ce.bitcode;
+                SnapMTLFunction* out = [SnapMTLFunction new];
+                out->_fn = std::move(fn);
+                out->_ftype = functionType;
+                return (id<MTLFunction>)out;
+            }
+        }
+    }
+
+    std::vector<uint8_t> bitcode;
+    auto is_bitcode_hdr = [](const uint8_t* p, size_t n) noexcept -> bool {
+        if (n < 4u) return false;
+        if (p[0] == 'B' && p[1] == 'C' && p[2] == 0xc0u && p[3] == 0xdeu) return true;
+        uint32_t w = 0u;
+        std::memcpy(&w, p, 4u);
+        return w == 0x0b17c0deu;
+    };
+    if (is_bitcode_hdr(payload, payload_size)) {
+        bitcode.assign(payload, payload + payload_size);
+    } else if (tag == 0u && payload_size >= 8u && is_bitcode_hdr(payload + 4u, payload_size - 4u)) {
+        bitcode.assign(payload + 4u, payload + payload_size);
+    } else {
+        struct GlvmBridge {
+            std::mutex mu;
+            bool loaded = false;
+            void (*init_fn)(void) = nullptr;
+            void* (*gen_ir_fn)(void* ctx, const void* data, size_t size) = nullptr;
+            void* (*ctx_create_fn)(void) = nullptr;
+            void (*ctx_dispose_fn)(void*) = nullptr;
+            void* (*write_bc_fn)(void*) = nullptr;
+            const char* (*buf_start_fn)(void*) = nullptr;
+            size_t (*buf_size_fn)(void*) = nullptr;
+            void (*buf_dispose_fn)(void*) = nullptr;
+            void (*mod_dispose_fn)(void*) = nullptr;
+        };
+        static GlvmBridge sBridge;
+        static dispatch_once_t sGlvmOnce;
+        dispatch_once(&sGlvmOnce, ^{
+            void* glvm = dlopen("/System/Library/Frameworks/OpenGLES.framework/libGLVMPlugin32023.dylib",
+                                RTLD_LAZY | RTLD_LOCAL);
+            if (!glvm) {
+                glvm = dlopen("/System/Library/Frameworks/OpenGLES.framework/libGLVMPlugin.dylib",
+                              RTLD_LAZY | RTLD_LOCAL);
+            }
+            void* llvm = dlopen("/System/Library/PrivateFrameworks/GPUCompiler.framework/Versions/32023/Libraries/libLLVM.dylib",
+                                RTLD_LAZY | RTLD_LOCAL);
+            if (!llvm) llvm = RTLD_DEFAULT;
+            if (glvm) {
+                sBridge.init_fn = reinterpret_cast<void (*)(void)>(
+                    dlsym(glvm, "oglCodeGenServiceInitialize"));
+                sBridge.gen_ir_fn = reinterpret_cast<void* (*)(void*, const void*, size_t)>(
+                    dlsym(glvm, "oglCodeGenServiceGenerateIR"));
+                sBridge.ctx_create_fn = reinterpret_cast<void* (*)(void)>(
+                    dlsym(llvm, "LLVMContextCreate"));
+                sBridge.ctx_dispose_fn = reinterpret_cast<void (*)(void*)>(
+                    dlsym(llvm, "LLVMContextDispose"));
+                sBridge.write_bc_fn = reinterpret_cast<void* (*)(void*)>(
+                    dlsym(llvm, "LLVMWriteBitcodeToMemoryBuffer"));
+                sBridge.buf_start_fn = reinterpret_cast<const char* (*)(void*)>(
+                    dlsym(llvm, "LLVMGetBufferStart"));
+                sBridge.buf_size_fn = reinterpret_cast<size_t (*)(void*)>(
+                    dlsym(llvm, "LLVMGetBufferSize"));
+                sBridge.buf_dispose_fn = reinterpret_cast<void (*)(void*)>(
+                    dlsym(llvm, "LLVMDisposeMemoryBuffer"));
+                sBridge.mod_dispose_fn = reinterpret_cast<void (*)(void*)>(
+                    dlsym(llvm, "LLVMDisposeModule"));
+                if (sBridge.gen_ir_fn && sBridge.ctx_create_fn && sBridge.ctx_dispose_fn &&
+                    sBridge.write_bc_fn && sBridge.buf_start_fn && sBridge.buf_size_fn &&
+                    sBridge.buf_dispose_fn && sBridge.mod_dispose_fn) {
+                    if (sBridge.init_fn) sBridge.init_fn();
+                    sBridge.loaded = true;
+                }
+            }
+        });
+        if (!sBridge.loaded) {
+            gDevice->record_error(snapmetal::runtime::SnapErrorCode::LibLoad, 0,
+                                  "glesir libGLVMPlugin/libLLVM unavailable tag=" +
+                                      std::to_string(tag));
+            gDevice->flush_diag_rows(true);
+            return nil;
+        }
+        std::lock_guard<std::mutex> lock(sBridge.mu);
+        void* ctx = sBridge.ctx_create_fn();
+        if (!ctx) {
+            gDevice->record_error(snapmetal::runtime::SnapErrorCode::LibLoad, 0,
+                                  "glesir LLVMContextCreate null");
+            gDevice->flush_diag_rows(true);
+            return nil;
+        }
+        void* mod = sBridge.gen_ir_fn(ctx, payload, payload_size);
+        if (!mod) {
+            sBridge.ctx_dispose_fn(ctx);
+            gDevice->record_error(snapmetal::runtime::SnapErrorCode::LibLoad, 0,
+                                  "glesir oglCodeGenServiceGenerateIR null tag=" +
+                                      std::to_string(tag) + " sz=" + std::to_string(payload_size));
+            gDevice->flush_diag_rows(true);
+            return nil;
+        }
+        void* mb = sBridge.write_bc_fn(mod);
+        if (mb) {
+            const char* start = sBridge.buf_start_fn(mb);
+            const size_t sz = sBridge.buf_size_fn(mb);
+            if (start && sz >= 4u) {
+                const auto* u8 = reinterpret_cast<const uint8_t*>(start);
+                bitcode.assign(u8, u8 + sz);
+            }
+            sBridge.buf_dispose_fn(mb);
+        }
+        sBridge.mod_dispose_fn(mod);
+        sBridge.ctx_dispose_fn(ctx);
+    }
+    if (bitcode.size() < 4u) {
+        gDevice->record_error(snapmetal::runtime::SnapErrorCode::LibLoad, 0,
+                              "glesir empty AIR bitcode tag=" + std::to_string(tag));
+        gDevice->flush_diag_rows(true);
+        return nil;
+    }
+
+    auto stage = snapmetal::compiler::ShaderStage::Fragment;
+    if (functionType == MTLFunctionTypeVertex) {
+        stage = snapmetal::compiler::ShaderStage::Vertex;
+    } else if (functionType == MTLFunctionTypeKernel) {
+        stage = snapmetal::compiler::ShaderStage::Compute;
+    }
+    std::string entry_name;
+    std::string entry_err;
+    if (!snapmetal::compiler::BitcodeAirReader::inspect_entry_name(
+            bitcode.data(), bitcode.size(), stage, &entry_name, &entry_err) ||
+        entry_name.empty()) {
+        entry_name = (stage == snapmetal::compiler::ShaderStage::Vertex)
+                         ? "vertex_main"
+                         : ((stage == snapmetal::compiler::ShaderStage::Compute) ? "kernel_main"
+                                                                                 : "fragment_main");
+    }
+    static std::atomic<uint32_t> sGlesirOkLogs{0u};
+    if (sGlesirOkLogs.fetch_add(1u, std::memory_order_relaxed) < 4u) {
+        char gbuf[128]{};
+        std::snprintf(gbuf, sizeof(gbuf), "tag=%u sz=%u bc=%zu st=%u fn=%.48s",
+                      tag, payload_size, bitcode.size(), static_cast<unsigned>(functionType),
+                      entry_name.c_str());
+        if (gDevice->xray_role() == snapmetal::runtime::SnapDevice::XrayRole::Bili) {
+            gDevice->xray_log("BL-GLS tag=%u sz=%u bc=%zu st=%u %.28s",
+                              tag, payload_size, bitcode.size(),
+                              static_cast<unsigned>(functionType), entry_name.c_str());
+        }
+        gDevice->emit_client_diag_row("GLS", gbuf);
+        gDevice->flush_diag_rows(true);
+    }
+
+    if (payload_size <= 262144u) {
+        std::lock_guard<std::mutex> clk(sGlesirCacheMu);
+        if (sGlesirCache.size() >= 256u) {
+            sGlesirCache.erase(sGlesirCache.begin());
+        }
+        GlesirCacheEntry ce{};
+        ce.h1 = gles_h1;
+        ce.h2 = gles_h2;
+        ce.ftype = static_cast<uint32_t>(functionType);
+        ce.raw_in.assign(payload, payload + payload_size);
+        ce.entry_name = entry_name;
+        ce.bitcode = bitcode;
+        sGlesirCache.push_back(std::move(ce));
+    }
+
+    auto fn = std::make_shared<snapmetal::runtime::SnapFunction>();
+    fn->name = entry_name;
+    fn->stage = stage;
+    fn->bitcode = std::move(bitcode);
+    SnapMTLFunction* out = [SnapMTLFunction new];
+    out->_fn = std::move(fn);
+    out->_ftype = functionType;
+    return (id<MTLFunction>)out;
+}
+- (id<MTLFunction>)newFunctionWithGLESIR:(void*)glesir functionType:(MTLFunctionType)functionType {
+    return [self newFunctionWithGLESIR:glesir inputsDescription:nil functionType:functionType];
+}
+- (id<MTLFunction>)newFunctionWithGLIR:(void*)glir
+                     inputsDescription:(dispatch_data_t)inputsDescription
+                          functionType:(MTLFunctionType)functionType {
+    return [self newFunctionWithGLESIR:glir
+                     inputsDescription:inputsDescription
+                          functionType:functionType];
+}
+- (id<MTLFunction>)newFunctionWithGLIR:(void*)glir functionType:(MTLFunctionType)functionType {
+    return [self newFunctionWithGLESIR:glir inputsDescription:nil functionType:functionType];
+}
+- (id<MTLFunction>)newFunctionWithGLCoreIR:(void*)glir
+                         inputsDescription:(dispatch_data_t)inputsDescription
+                              functionType:(MTLFunctionType)functionType {
+    return [self newFunctionWithGLESIR:glir
+                     inputsDescription:inputsDescription
+                          functionType:functionType];
+}
+- (id<MTLFunction>)newFunctionWithGLCoreIR:(void*)glir functionType:(MTLFunctionType)functionType {
+    return [self newFunctionWithGLESIR:glir inputsDescription:nil functionType:functionType];
 }
 - (id<MTLLibrary>)newLibraryWithData:(dispatch_data_t)data error:(NSError**)error {
     if (!data || !gDevice) {
@@ -9638,6 +13083,7 @@ controlPointIndexBufferOffset:controlPointIndexBufferOffset
         if (error) *error = make_mtl_error([NSString stringWithUTF8String:err.c_str()]);
         return nil;
     }
+    lib->origin = "data:" + std::to_string(sz);
     mark_once(gMarkLib, 0x6702u);
     SnapMTLLibrary* out = [SnapMTLLibrary new];
     out->_lib = lib;
@@ -9662,6 +13108,10 @@ controlPointIndexBufferOffset:controlPointIndexBufferOffset
                           edesc);
             gDevice->record_error(snapmetal::runtime::SnapErrorCode::LibLoad, 0,
                                   path ? std::string("open ") + base : "null path");
+            if (gDevice->xray_role() == snapmetal::runtime::SnapDevice::XrayRole::Bili) {
+                gDevice->xray_log("BL-LIB %.32s OPEN-ERR %ld", base,
+                                  readErr ? static_cast<long>(readErr.code) : static_cast<long>(errno));
+            }
             gDevice->emit_client_diag_row("LIB", extra);
         }
         return nil;
@@ -9682,10 +13132,20 @@ controlPointIndexBufferOffset:controlPointIndexBufferOffset
             char extra[160]{};
             std::snprintf(extra, sizeof(extra), "parse %s m=%08x %s",
                           base, magic, err.empty() ? "parse-fail" : err.c_str());
+            if (gDevice->xray_role() == snapmetal::runtime::SnapDevice::XrayRole::Bili) {
+                gDevice->xray_log("BL-LIB %.32s PARSE-ERR %08x", base, magic);
+            }
             gDevice->emit_client_diag_row("LIB", extra);
         }
         if (error) *error = make_mtl_error([NSString stringWithUTF8String:err.c_str()]);
         return nil;
+    }
+    lib->origin = (path && path.lastPathComponent.UTF8String) ? path.lastPathComponent.UTF8String : "file";
+    if (gDevice && gDevice->xray_role() == snapmetal::runtime::SnapDevice::XrayRole::Bili) {
+        static std::atomic<uint32_t> sBlLibLogs{0u};
+        if (sBlLibLogs.fetch_add(1u, std::memory_order_relaxed) < 12u) {
+            gDevice->xray_log("BL-LIB %.44s ok=1", lib->origin.c_str());
+        }
     }
     mark_once(gMarkLib, 0x6702u);
     SnapMTLLibrary* out = [SnapMTLLibrary new];
@@ -9730,19 +13190,77 @@ controlPointIndexBufferOffset:controlPointIndexBufferOffset
     lib->_stitchedFunctions = [NSMutableDictionary dictionary];
     for (MTLFunctionStitchingGraph* graph in d.functionGraphs) {
         if (!graph || !graph.functionName.length) continue;
-        MTLFunctionStitchingFunctionNode* root_node = graph.outputNode;
-        if (!root_node && graph.nodes.count > 0) {
-            root_node = graph.nodes.lastObject;
+        const std::string fnName = graph.functionName.UTF8String ? graph.functionName.UTF8String : "";
+        const bool has_out = (graph.outputNode != nil);
+        NSUInteger cdep_count = 0u;
+        std::string node_names;
+        for (MTLFunctionStitchingFunctionNode* gn in graph.nodes) {
+            if (!gn || ![gn isKindOfClass:[MTLFunctionStitchingFunctionNode class]]) continue;
+            cdep_count += gn.controlDependencies ? gn.controlDependencies.count : 0u;
+            if (node_names.size() < 96u) {
+                if (!node_names.empty()) node_names.push_back(',');
+                const char* nm = gn.name.UTF8String ? gn.name.UTF8String : "?";
+                const size_t avail = 96u - node_names.size();
+                node_names.append(nm, strnlen(nm, avail));
+            }
         }
-        if (!root_node) continue;
+        static const bool s_debug_stitch = []() noexcept {
+            const char* v = std::getenv("SNAPMETAL_DEBUG_STITCH");
+            return (v && v[0] == '1');
+        }();
+        if (gDevice && s_debug_stitch) {
+            char hdr[196]{};
+            std::snprintf(hdr, sizeof(hdr),
+                          "stitch:%s nodes=%lu out=%d blk=%zu cdep=%lu fns=%s",
+                          fnName.c_str(),
+                          static_cast<unsigned long>(graph.nodes ? graph.nodes.count : 0u),
+                          has_out ? 1 : 0,
+                          blocks.size(),
+                          static_cast<unsigned long>(cdep_count),
+                          node_names.c_str());
+            gDevice->emit_client_diag_row("STITCH", hdr); // a library being stitched, not a failure
+        }
+
+        std::vector<MTLFunctionStitchingFunctionNode*> graph_fn_nodes;
+        if (graph.nodes) {
+            graph_fn_nodes.reserve(graph.nodes.count);
+            for (id gn in graph.nodes) {
+                if (gn && [gn isKindOfClass:[MTLFunctionStitchingFunctionNode class]]) {
+                    graph_fn_nodes.push_back((MTLFunctionStitchingFunctionNode*)gn);
+                }
+            }
+        }
+        MTLFunctionStitchingFunctionNode* root_node = graph.outputNode;
+        if (!root_node && graph_fn_nodes.empty()) continue;
 
         auto fn = std::make_shared<snapmetal::runtime::SnapFunction>();
-        fn->name = graph.functionName.UTF8String;
+        fn->name = fnName;
         fn->stage = snapmetal::compiler::ShaderStage::Fragment;
         fn->is_stitched = true;
         fn->stitch_blocks = blocks;
+        // Kernel graphs (Core Image's) take bound buffers, textures, samplers and thread positions
+        // (Metal SPI input classes); they enter through the stitched-kernel wrapper, whose argument
+        // `base + bindIndex` each such input becomes. A graph with any of them is a kernel.
+        namespace sk = snapmetal::compiler::stitch_kernel;
+        static Class cBufAddr = NSClassFromString(@"MTLFunctionStitchingInputBufferAddress");
+        static Class cBuf = NSClassFromString(@"MTLFunctionStitchingInputBuffer");
+        static Class cTex = NSClassFromString(@"MTLFunctionStitchingInputTexture");
+        static Class cSamp = NSClassFromString(@"MTLFunctionStitchingInputSampler");
+        static Class cTg = NSClassFromString(@"MTLFunctionStitchingInputThreadgroup");
+        static Class cIb = NSClassFromString(@"MTLFunctionStitchingInputImageblock");
+        static Class cTpig = NSClassFromString(@"MTLFunctionStitchingBuiltinThreadPositionInGrid");
+        static Class cTpitg = NSClassFromString(@"MTLFunctionStitchingBuiltinThreadPositionInThreadgroup");
+        static Class cEarly = NSClassFromString(@"MTLFunctionStitchingEarlyReturnNode");
+        auto is_a = [](id o, Class c) -> bool { return c && o && [o isKindOfClass:c]; };
+        auto bind_index_of = [](id o) -> NSUInteger {
+            return [o respondsToSelector:@selector(bindIndex)]
+                       ? ((NSUInteger (*)(id, SEL))objc_msgSend)(o, @selector(bindIndex))
+                       : 0u;
+        };
+        std::string kernel_err; // an input this runtime cannot pass, for the pipeline's error
 
         std::unordered_map<const void*, uint32_t> node_to_idx;
+        std::unordered_set<const void*> visiting;
         std::function<uint32_t(id, uint32_t)> lower_node = [&](id node, uint32_t depth) -> uint32_t {
             if (!node || depth > 64u) {
                 const uint32_t idx = static_cast<uint32_t>(fn->stitch_nodes.size());
@@ -9755,7 +13273,77 @@ controlPointIndexBufferOffset:controlPointIndexBufferOffset
             const void* key = (__bridge const void*)node;
             auto it = node_to_idx.find(key);
             if (it != node_to_idx.end()) return it->second;
+            if (visiting.count(key) != 0u) {
+                const uint32_t idx = static_cast<uint32_t>(fn->stitch_nodes.size());
+                snapmetal::compiler::StitchGraphNodeSpec spec{};
+                spec.is_input = true;
+                spec.input_index = 0u;
+                fn->stitch_nodes.push_back(std::move(spec));
+                return idx;
+            }
 
+            const bool bound_in = is_a(node, cBufAddr) || is_a(node, cBuf) || is_a(node, cTex) ||
+                                  is_a(node, cSamp) || is_a(node, cTg) || is_a(node, cIb);
+            if (bound_in || is_a(node, cTpig) || is_a(node, cTpitg)) {
+                fn->stitch_is_kernel = true;
+                const NSUInteger bi = bound_in ? bind_index_of(node) : 0u;
+                snapmetal::compiler::StitchGraphNodeSpec spec{};
+                spec.is_input = true;
+                auto in_range = [&](uint32_t base, uint32_t count, const char* what) {
+                    if (bi < count) {
+                        spec.input_index = base + static_cast<uint32_t>(bi);
+                    } else if (kernel_err.empty()) {
+                        kernel_err = std::string(what) + " " + std::to_string(bi) + " beyond the stitched-kernel wrapper";
+                    }
+                };
+                if (is_a(node, cBufAddr) || is_a(node, cBuf)) {
+                    in_range(sk::kBufferBase, sk::kBufferCount, "buffer");
+                    spec.buffer_address = true;
+                    if (is_a(node, cBufAddr)) {
+                        spec.byte_offset = static_cast<uint32_t>(
+                            ((NSUInteger (*)(id, SEL))objc_msgSend)(node, @selector(byteOffset)));
+                        spec.deref = ((BOOL (*)(id, SEL))objc_msgSend)(node, @selector(dereference));
+                    }
+                } else if (is_a(node, cTex)) {
+                    in_range(sk::kTextureBase, sk::kTextureCount, "texture");
+                } else if (is_a(node, cSamp)) {
+                    in_range(sk::kSamplerBase, sk::kSamplerCount, "sampler");
+                } else if (is_a(node, cTg)) {
+                    in_range(sk::kThreadgroupBase, sk::kThreadgroupCount, "threadgroup");
+                } else if (is_a(node, cIb)) {
+                    if (kernel_err.empty()) kernel_err = "imageblock input";
+                } else {
+                    spec.input_index = is_a(node, cTpig) ? sk::kThreadPositionInGrid
+                                                         : sk::kThreadPositionInThreadgroup;
+                    spec.trim_to_param = true;
+                }
+                const uint32_t idx = static_cast<uint32_t>(fn->stitch_nodes.size());
+                fn->stitch_nodes.push_back(std::move(spec));
+                node_to_idx[key] = idx;
+                return idx;
+            }
+            if (is_a(node, cEarly)) {
+                fn->stitch_is_kernel = true;
+                visiting.insert(key);
+                MTLFunctionStitchingFunctionNode* rn = (MTLFunctionStitchingFunctionNode*)node;
+                std::vector<uint32_t> dep_indices;
+                for (MTLFunctionStitchingFunctionNode* dep in rn.controlDependencies) {
+                    dep_indices.push_back(lower_node(dep, depth + 1u));
+                }
+                id cond = [node respondsToSelector:@selector(condition)]
+                              ? ((id (*)(id, SEL))objc_msgSend)(node, @selector(condition))
+                              : nil;
+                const uint32_t cond_idx = lower_node(cond, depth + 1u);
+                visiting.erase(key);
+                snapmetal::compiler::StitchGraphNodeSpec spec{};
+                spec.early_return = true;
+                spec.cond_node = cond_idx;
+                spec.control_deps = std::move(dep_indices);
+                const uint32_t idx = static_cast<uint32_t>(fn->stitch_nodes.size());
+                fn->stitch_nodes.push_back(std::move(spec));
+                node_to_idx[key] = idx;
+                return idx;
+            }
             if ([node isKindOfClass:[MTLFunctionStitchingInputNode class]]) {
                 MTLFunctionStitchingInputNode* inNode = (MTLFunctionStitchingInputNode*)node;
                 const uint32_t idx = static_cast<uint32_t>(fn->stitch_nodes.size());
@@ -9767,7 +13355,15 @@ controlPointIndexBufferOffset:controlPointIndexBufferOffset
                 return idx;
             }
             if ([node isKindOfClass:[MTLFunctionStitchingFunctionNode class]]) {
+                visiting.insert(key);
                 MTLFunctionStitchingFunctionNode* fnNode = (MTLFunctionStitchingFunctionNode*)node;
+                std::vector<uint32_t> dep_indices;
+                if (fnNode.controlDependencies) {
+                    dep_indices.reserve(fnNode.controlDependencies.count);
+                    for (MTLFunctionStitchingFunctionNode* dep in fnNode.controlDependencies) {
+                        dep_indices.push_back(lower_node(dep, depth + 1u));
+                    }
+                }
                 std::vector<uint32_t> arg_indices;
                 if (fnNode.arguments) {
                     arg_indices.reserve(fnNode.arguments.count);
@@ -9775,11 +13371,18 @@ controlPointIndexBufferOffset:controlPointIndexBufferOffset
                         arg_indices.push_back(lower_node(arg, depth + 1u));
                     }
                 }
+                visiting.erase(key);
                 const uint32_t idx = static_cast<uint32_t>(fn->stitch_nodes.size());
                 snapmetal::compiler::StitchGraphNodeSpec spec{};
                 spec.is_input = false;
                 spec.func_name = fnNode.name ? fnNode.name.UTF8String : "";
+                if ([fnNode respondsToSelector:@selector(isEarlyReturn)] &&
+                    ((BOOL (*)(id, SEL))objc_msgSend)(fnNode, @selector(isEarlyReturn))) {
+                    spec.early_return = true;
+                    fn->stitch_is_kernel = true;
+                }
                 spec.arg_nodes = std::move(arg_indices);
+                spec.control_deps = std::move(dep_indices);
                 fn->stitch_nodes.push_back(std::move(spec));
                 node_to_idx[key] = idx;
                 return idx;
@@ -9793,10 +13396,95 @@ controlPointIndexBufferOffset:controlPointIndexBufferOffset
             return idx;
         };
 
-        fn->stitch_root = lower_node(root_node, 0u);
+        if (root_node) {
+            fn->stitch_root = lower_node(root_node, 0u);
+        } else {
+            // Void graph: lower ALL function nodes in topological order respecting
+            // controlDependencies (and arg dependencies), preserving graph.nodes order on ties.
+            const size_t n_gn = graph_fn_nodes.size();
+            std::unordered_map<const void*, size_t> ptr_to_pos;
+            ptr_to_pos.reserve(n_gn);
+            for (size_t i = 0u; i < n_gn; ++i) {
+                ptr_to_pos[(__bridge const void*)graph_fn_nodes[i]] = i;
+            }
+            std::vector<std::vector<size_t>> adj(n_gn);
+            std::vector<size_t> indeg(n_gn, 0u);
+            auto add_edge = [&](const void* dep_ptr, size_t dst) {
+                auto dit = ptr_to_pos.find(dep_ptr);
+                if (dit == ptr_to_pos.end() || dit->second == dst) return;
+                const size_t src = dit->second;
+                if (std::find(adj[src].begin(), adj[src].end(), dst) == adj[src].end()) {
+                    adj[src].push_back(dst);
+                    ++indeg[dst];
+                }
+            };
+            for (size_t i = 0u; i < n_gn; ++i) {
+                MTLFunctionStitchingFunctionNode* gn = graph_fn_nodes[i];
+                if (gn.controlDependencies) {
+                    for (MTLFunctionStitchingFunctionNode* dep in gn.controlDependencies) {
+                        add_edge((__bridge const void*)dep, i);
+                    }
+                }
+                if (gn.arguments) {
+                    for (id arg in gn.arguments) {
+                        if (arg && [arg isKindOfClass:[MTLFunctionStitchingFunctionNode class]]) {
+                            add_edge((__bridge const void*)arg, i);
+                        }
+                    }
+                }
+                if (is_a(gn, cEarly)) {
+                    id cond = ((id (*)(id, SEL))objc_msgSend)(gn, @selector(condition));
+                    if (cond) add_edge((__bridge const void*)cond, i);
+                }
+            }
+            std::priority_queue<size_t, std::vector<size_t>, std::greater<size_t>> ready;
+            for (size_t i = 0u; i < n_gn; ++i) {
+                if (indeg[i] == 0u) ready.push(i);
+            }
+            std::vector<uint8_t> emitted(n_gn, 0u);
+            std::vector<size_t> topo_order;
+            topo_order.reserve(n_gn);
+            while (!ready.empty()) {
+                const size_t u = ready.top();
+                ready.pop();
+                if (emitted[u]) continue;
+                emitted[u] = 1u;
+                topo_order.push_back(u);
+                for (size_t v : adj[u]) {
+                    if (indeg[v] > 0u && --indeg[v] == 0u) {
+                        ready.push(v);
+                    }
+                }
+            }
+            for (size_t i = 0u; i < n_gn; ++i) {
+                if (!emitted[i]) topo_order.push_back(i);
+            }
+            fn->stitch_roots.reserve(topo_order.size());
+            for (size_t u : topo_order) {
+                fn->stitch_roots.push_back(lower_node(graph_fn_nodes[u], 0u));
+            }
+            fn->stitch_root = fn->stitch_roots.back();
+        }
+        if (fn->stitch_is_kernel) {
+            if (!kernel_err.empty()) {
+                if (gDevice) {
+                    gDevice->record_error(snapmetal::runtime::SnapErrorCode::PipeCsCompile, 0,
+                                          "stitch_kernel:" + fnName + " " + kernel_err);
+                }
+                if (error) {
+                    *error = make_mtl_error([NSString stringWithFormat:@"stitched kernel '%@': %s",
+                                             graph.functionName, kernel_err.c_str()]);
+                }
+                return nil;
+            }
+            size_t wsz = 0u;
+            const uint8_t* wair = sk::wrapper_air(&wsz);
+            fn->bitcode.assign(wair, wair + wsz);
+            fn->stage = snapmetal::compiler::ShaderStage::Compute;
+        }
         SnapMTLFunction* sfn = [SnapMTLFunction new];
         sfn->_fn = fn;
-        sfn->_ftype = MTLFunctionTypeVisible;
+        sfn->_ftype = fn->stitch_is_kernel ? MTLFunctionTypeKernel : MTLFunctionTypeVisible;
         lib->_stitchedFunctions[graph.functionName] = sfn;
     }
     mark_once(gMarkLib, 0x6702u);
@@ -9812,16 +13500,81 @@ controlPointIndexBufferOffset:controlPointIndexBufferOffset
         if (handler) handler(lib, err);
     });
 }
-// The inherited _MTLDevice versions of these run Apple's MTLLibraryBuilder/MTLCompiler (backend
-// picked from targetDeviceArchitecture) and return _MTLLibrary objects whose functions SnapMetal
-// pipelines reject as foreign, so fail them up front.
+// Forward runtime MSL source compilation to Apple's inherited _MTLDevice / MTLCompiler
+// (in-memory AIR -> MTLB via -libraryDataContents), then parse into a SnapMTLLibrary.
 - (id<MTLLibrary>)newLibraryWithSource:(NSString*)source
                                options:(MTLCompileOptions*)options
                                  error:(NSError**)error {
-    (void)source;
-    (void)options;
-    if (error) *error = make_mtl_error(@"MSL source compilation is not supported by SnapMetal");
-    return nil;
+    if (!source || !gDevice) {
+        if (error) *error = make_mtl_error(@"invalid source or device");
+        return nil;
+    }
+    Class mtlBase = class_getSuperclass(object_getClass(self));
+    if (!mtlBase || mtlBase == [NSObject class]) {
+        if (error) *error = make_mtl_error(@"MSL compiler superclass unavailable");
+        return nil;
+    }
+    struct objc_super sup = {self, mtlBase};
+    using SuperNewLibSrcFn = id (*)(struct objc_super*, SEL, NSString*, MTLCompileOptions*, NSError**);
+    NSError* appleErr = nil;
+    id appleLib = reinterpret_cast<SuperNewLibSrcFn>(objc_msgSendSuper)(
+        &sup, @selector(newLibraryWithSource:options:error:), source, options, &appleErr);
+    if (!appleLib) {
+        const char* edesc =
+            (appleErr && appleErr.localizedDescription.UTF8String)
+                ? appleErr.localizedDescription.UTF8String
+                : "compile-fail";
+        char extra[160]{};
+        std::snprintf(extra, sizeof(extra), "msl-src %s", edesc);
+        gDevice->record_error(snapmetal::runtime::SnapErrorCode::LibLoad, 0, extra);
+        gDevice->emit_client_diag_row("LIB", extra);
+        if (error) *error = appleErr ? appleErr : make_mtl_error(@"MSL source compilation failed");
+        return nil;
+    }
+    SEL dataSel = sel_registerName("libraryDataContents");
+    if (![appleLib respondsToSelector:dataSel]) {
+        gDevice->record_error(snapmetal::runtime::SnapErrorCode::LibLoad, 0, "msl-src no-data-sel");
+        gDevice->emit_client_diag_row("LIB", "msl-src no-data-sel");
+        if (error) *error = make_mtl_error(@"compiled Metal library lacks binary data");
+        return nil;
+    }
+    id rawData = reinterpret_cast<id (*)(id, SEL)>(objc_msgSend)(appleLib, dataSel);
+    if (!rawData) {
+        gDevice->record_error(snapmetal::runtime::SnapErrorCode::LibLoad, 0, "msl-src nil-data");
+        gDevice->emit_client_diag_row("LIB", "msl-src nil-data");
+        if (error) *error = make_mtl_error(@"compiled Metal library returned empty data");
+        return nil;
+    }
+    if ([rawData isKindOfClass:[NSData class]]) {
+        NSData* d = static_cast<NSData*>(rawData);
+        if (!d.bytes || d.length == 0u) {
+            gDevice->record_error(snapmetal::runtime::SnapErrorCode::LibLoad, 0, "msl-src empty-nsdata");
+            gDevice->emit_client_diag_row("LIB", "msl-src empty-nsdata");
+            if (error) *error = make_mtl_error(@"compiled Metal library returned zero bytes");
+            return nil;
+        }
+        std::string err;
+        std::shared_ptr<const void> keep(d.bytes, [d](const void*) { (void)d; });
+        auto lib = gDevice->new_library(static_cast<const uint8_t*>(d.bytes), d.length, &err, std::move(keep));
+        if (!lib) {
+            uint32_t magic = 0u;
+            if (d.length >= 4u) std::memcpy(&magic, d.bytes, sizeof(magic));
+            char extra[160]{};
+            std::snprintf(extra, sizeof(extra), "msl-parse m=%08x %s",
+                          magic, err.empty() ? "parse-fail" : err.c_str());
+            gDevice->record_error(snapmetal::runtime::SnapErrorCode::LibLoad, 0, extra);
+            gDevice->emit_client_diag_row("LIB", extra);
+            if (error) *error = make_mtl_error([NSString stringWithUTF8String:err.c_str()]);
+            return nil;
+        }
+        lib->origin = "msl-src:" + std::to_string(d.length);
+        mark_once(gMarkLib, 0x6702u);
+        SnapMTLLibrary* out = [SnapMTLLibrary new];
+        out->_lib = lib;
+        if (error) *error = nil;
+        return (id<MTLLibrary>)out;
+    }
+    return [self newLibraryWithData:static_cast<dispatch_data_t>(rawData) error:error];
 }
 - (void)newLibraryWithSource:(NSString*)source
                      options:(MTLCompileOptions*)options
@@ -9835,10 +13588,59 @@ controlPointIndexBufferOffset:controlPointIndexBufferOffset
 - (id<MTLLibrary>)newLibraryWithDAG:(NSString*)dag
                           functions:(NSArray<id<MTLFunction>>*)functions
                               error:(NSError**)error {
-    (void)dag;
-    (void)functions;
-    if (error) *error = make_mtl_error(@"function DAG libraries are not supported by SnapMetal");
-    return nil;
+    if (!dag || !dag.length || !dag.UTF8String) {
+        if (error) *error = make_mtl_error(@"empty Metal DAG source");
+        return nil;
+    }
+    std::vector<snapmetal::compiler::ParsedDagFunction> parsed;
+    std::string parse_err;
+    if (!snapmetal::compiler::parse_mtl_dag_source(dag.UTF8String, &parsed, &parse_err)) {
+        const char* prog = getprogname();
+        os_log(OS_LOG_DEFAULT, "H27-MTL-DAG-FAIL: proc=%{public}s err=%{public}s",
+               prog ? prog : "?", parse_err.c_str());
+        if (error) *error = make_mtl_error([NSString stringWithUTF8String:parse_err.c_str()]);
+        return nil;
+    }
+    std::vector<std::shared_ptr<snapmetal::runtime::SnapFunction>> blocks;
+    auto inferred_stage = snapmetal::compiler::ShaderStage::Compute;
+    if (functions) {
+        blocks.reserve(functions.count);
+        for (id<MTLFunction> f in functions) {
+            if ([(id)f isKindOfClass:[SnapMTLFunction class]] && ((SnapMTLFunction*)f)->_fn) {
+                blocks.push_back(((SnapMTLFunction*)f)->_fn);
+            }
+        }
+    }
+    SnapMTLLibrary* lib = [SnapMTLLibrary new];
+    lib->_stitchedFunctions = [NSMutableDictionary dictionary];
+    for (auto& g : parsed) {
+        auto fn = std::make_shared<snapmetal::runtime::SnapFunction>();
+        fn->name = g.name;
+        fn->stage = inferred_stage;
+        fn->is_stitched = true;
+        fn->stitch_blocks = blocks;
+        fn->stitch_nodes = std::move(g.nodes);
+        fn->stitch_root = g.root;
+        SnapMTLFunction* sfn = [SnapMTLFunction new];
+        sfn->_fn = fn;
+        sfn->_ftype = MTLFunctionTypeVisible;
+        NSString* key = [NSString stringWithUTF8String:fn->name.c_str()];
+        if (key) lib->_stitchedFunctions[key] = sfn;
+    }
+    mark_once(gMarkLib, 0x6702u);
+    if (error) *error = nil;
+    return (id<MTLLibrary>)lib;
+}
+- (void)newLibraryWithDAG:(NSString*)dag
+                functions:(NSArray<id<MTLFunction>>*)functions
+        completionHandler:(MTLNewLibraryCompletionHandler)handler {
+    NSString* dagCopy = [dag copy];
+    NSArray<id<MTLFunction>>* fnCopy = [functions copy];
+    dispatch_async(snapmetal_compile_queue(), ^{
+        NSError* err = nil;
+        id<MTLLibrary> lib = [self newLibraryWithDAG:dagCopy functions:fnCopy error:&err];
+        if (handler) handler(lib, err);
+    });
 }
 - (id<MTLRenderPipelineState>)newRenderPipelineStateWithDescriptor:(MTLRenderPipelineDescriptor*)d
                                                               error:(NSError**)error {
@@ -9865,12 +13667,17 @@ controlPointIndexBufferOffset:controlPointIndexBufferOffset
                                                                                       : "foreign_fs");
             gDevice->record_error(snapmetal::runtime::SnapErrorCode::PipeBadDesc, 0,
                                   vs_kind + " " + fs_kind);
+            gDevice->flush_diag_rows(true);
         }
         if (error) *error = make_mtl_error(@"missing or foreign shader function");
         return nil;
     }
     snapmetal::runtime::SnapRenderPipelineDesc pd{};
     if (!build_render_pipeline_desc(d, pd)) {
+        if (gDevice) {
+            gDevice->record_error(snapmetal::runtime::SnapErrorCode::PipeBadDesc, 0, "bad_rdesc");
+            gDevice->flush_diag_rows(true);
+        }
         if (error) *error = make_mtl_error(@"invalid render pipeline descriptor");
         return nil;
     }
@@ -9879,6 +13686,7 @@ controlPointIndexBufferOffset:controlPointIndexBufferOffset
     std::string err;
     auto pipe = gDevice->new_render_pipeline(pd, &err);
     if (!pipe) {
+        gDevice->flush_diag_rows(true);
         if (error) *error = make_mtl_error([NSString stringWithUTF8String:err.c_str()]);
         return nil;
     }
@@ -9923,6 +13731,7 @@ controlPointIndexBufferOffset:controlPointIndexBufferOffset
     std::string err;
     auto pipe = gDevice->new_tile_pipeline(td, &err);
     if (!pipe) {
+        gDevice->flush_diag_rows(true);
         if (error) *error = make_mtl_error([NSString stringWithUTF8String:err.c_str()]);
         return nil;
     }
@@ -10448,6 +14257,12 @@ controlPointIndexBufferOffset:controlPointIndexBufferOffset
     td.usage = h->_usage ? (MTLTextureUsage)h->_usage
                          : (MTLTextureUsageShaderRead | MTLTextureUsageRenderTarget);
     td.swizzle = unpack_mtl_swizzle(h->_swizzlePacked);
+    if (h->_rotation != 0u && [td respondsToSelector:@selector(setRotation:)]) {
+        reinterpret_cast<void (*)(id, SEL, NSUInteger)>(objc_msgSend)(td, @selector(setRotation:), h->_rotation);
+    } else if (h->_rotation != 0u && gDevice) {
+        gDevice->record_error(snapmetal::runtime::SnapErrorCode::UnsupportedFmt, 0,
+                              "rot bypass:shared_handle no setRotation: rot=" + std::to_string(h->_rotation));
+    }
     id<MTLTexture> tex = [self newTextureWithDescriptor:td iosurface:surf plane:0];
     if (lookedUp) CFRelease(lookedUp);
     if (tex && h->_handleLabel && snap_is_cls((id)tex, gClsSnapTexture)) {
@@ -10658,6 +14473,15 @@ controlPointIndexBufferOffset:controlPointIndexBufferOffset
     } else if ([d isKindOfClass:[MTLIndirectInstanceAccelerationStructureDescriptor class]]) {
         sz = gDevice->acceleration_structure_sizes(
             build_indirect_tlas_desc_from_mtl((MTLIndirectInstanceAccelerationStructureDescriptor*)d));
+    } else if ([d isKindOfClass:[MTL4PrimitiveAccelerationStructureDescriptor class]]) {
+        sz = gDevice->acceleration_structure_sizes(
+            build_blas_desc_from_mtl4((MTL4PrimitiveAccelerationStructureDescriptor*)d));
+    } else if ([d isKindOfClass:[MTL4InstanceAccelerationStructureDescriptor class]]) {
+        sz = gDevice->acceleration_structure_sizes(
+            build_tlas_desc_from_mtl4((MTL4InstanceAccelerationStructureDescriptor*)d));
+    } else if ([d isKindOfClass:[MTL4IndirectInstanceAccelerationStructureDescriptor class]]) {
+        sz = gDevice->acceleration_structure_sizes(
+            build_indirect_tlas_desc_from_mtl4((MTL4IndirectInstanceAccelerationStructureDescriptor*)d));
     } else {
         sz = {4096u, 4096u, 4096u};
     }
@@ -10976,7 +14800,13 @@ controlPointIndexBufferOffset:controlPointIndexBufferOffset
     SnapMTLFunctionHandle* h = [SnapMTLFunctionHandle new];
     h->_ftype = function.functionType;
     h->_fnName = [function.name copy] ?: @"";
-    h->_handleId = snap_function_handle_id(h->_fnName.UTF8String ? h->_fnName.UTF8String : "");
+    std::string hkey = h->_fnName.UTF8String ? h->_fnName.UTF8String : "";
+    if ([(id)function isKindOfClass:[SnapMTLFunction class]] && ((SnapMTLFunction*)function)->_fn) {
+        const auto& sf = ((SnapMTLFunction*)function)->_fn;
+        if (!sf->specialized_name.empty()) hkey = sf->specialized_name;
+        else if (!sf->name.empty()) hkey = sf->name;
+    }
+    h->_handleId = snap_function_handle_id(hkey);
     return h;
 }
 - (MTLSizeAndAlign)heapBufferSizeAndAlignWithLength:(NSUInteger)length options:(MTLResourceOptions)options {
@@ -10986,14 +14816,21 @@ controlPointIndexBufferOffset:controlPointIndexBufferOffset
 }
 - (MTLSizeAndAlign)heapTextureSizeAndAlignWithDescriptor:(MTLTextureDescriptor*)d {
     if (!d) return MTLSizeAndAlign{256u, 256u};
+    const uint32_t mtl_fmt = static_cast<uint32_t>(d.pixelFormat);
+    uint32_t ext_bw = 1u, ext_bh = 1u, ext_bpb = 0u;
+    const bool sw_dec =
+        snapmetal::runtime::sw_decoded_external_layout(mtl_fmt, &ext_bw, &ext_bh, &ext_bpb);
+    const bool is_pvrtc = sw_dec && snapmetal::runtime::is_pvrtc_mtl_format(mtl_fmt);
     snapmetal::gmem::PixelFormat pf = snapmetal::gmem::PixelFormat::Invalid;
     bool srgb = false;
-    uint32_t bpp = 4u;
-    const bool mapped = snapmetal::runtime::SnapDevice::map_mtl_pixel_format(
-        static_cast<uint32_t>(d.pixelFormat), &pf, &srgb, &bpp);
+    uint32_t bpp = sw_dec ? ext_bpb : 4u;
+    const bool mapped = !sw_dec && snapmetal::runtime::SnapDevice::map_mtl_pixel_format(
+                                       mtl_fmt, &pf, &srgb, &bpp);
     if (bpp == 0u) bpp = 4u;
     const bool compressed = mapped && snapmetal::runtime::SnapDevice::is_compressed_format(pf);
-    uint32_t bw = 1u, bh = 1u;
+    const bool blocked = compressed || sw_dec;
+    uint32_t bw = sw_dec ? ext_bw : 1u;
+    uint32_t bh = sw_dec ? ext_bh : 1u;
     if (compressed) {
         snapmetal::runtime::SnapDevice::compressed_block_dims(pf, &bw, &bh);
     }
@@ -11007,15 +14844,26 @@ controlPointIndexBufferOffset:controlPointIndexBufferOffset
     const NSUInteger arr = (d.arrayLength ? d.arrayLength : 1u) * faces;
     const NSUInteger samples = std::max<NSUInteger>(1u, d.sampleCount);
     const NSUInteger row_align =
-        compressed ? 64u : std::max<NSUInteger>(64u, 16u * static_cast<NSUInteger>(bpp));
+        blocked ? 64u : std::max<NSUInteger>(64u, 16u * static_cast<NSUInteger>(bpp));
 
+    if (compressed) {
+        const auto cl = snapmetal::a750::compute_compressed_mip_layout(
+            static_cast<uint32_t>(w0), static_cast<uint32_t>(h0), static_cast<uint32_t>(dp0),
+            bpp, bw, bh, static_cast<uint32_t>(mips), static_cast<uint32_t>(arr), 0u, is_3d);
+        const uint64_t ctot = ((cl.total_bytes * static_cast<uint64_t>(samples)) + 255ull) & ~255ull;
+        return MTLSizeAndAlign{static_cast<NSUInteger>(ctot ? ctot : 256u), 4096u};
+    }
     uint64_t layer_bytes = 0u;
     for (NSUInteger l = 0u; l < mips; ++l) {
         const NSUInteger lw = std::max<NSUInteger>(1u, (l < 64u) ? (w0 >> l) : 1u);
         const NSUInteger lh = std::max<NSUInteger>(1u, (l < 64u) ? (h0 >> l) : 1u);
         const NSUInteger ld = is_3d ? std::max<NSUInteger>(1u, (l < 64u) ? (dp0 >> l) : 1u) : 1u;
-        const NSUInteger cols = compressed ? ((lw + bw - 1u) / bw) : lw;
-        const NSUInteger rows = compressed ? ((lh + bh - 1u) / bh) : lh;
+        NSUInteger cols = blocked ? ((lw + bw - 1u) / bw) : lw;
+        NSUInteger rows = blocked ? ((lh + bh - 1u) / bh) : lh;
+        if (is_pvrtc) {
+            cols = std::max<NSUInteger>(2u, cols);
+            rows = std::max<NSUInteger>(2u, rows);
+        }
         const uint64_t pitch =
             (static_cast<uint64_t>(cols) * bpp + row_align - 1u) & ~(static_cast<uint64_t>(row_align) - 1u);
         const uint64_t lvl_bytes = pitch * static_cast<uint64_t>(rows) * static_cast<uint64_t>(ld);
@@ -11033,6 +14881,10 @@ controlPointIndexBufferOffset:controlPointIndexBufferOffset
     h->_offsetCursor.store(0u, std::memory_order_relaxed);
     h->_opts = d.resourceOptions;
     h->_heapType = d.type;
+    if (gDevice) {
+        gDevice->stat_heaps_live.fetch_add(1u, std::memory_order_relaxed);
+        gDevice->stat_heaps_declared_bytes.fetch_add(h->_size, std::memory_order_relaxed);
+    }
     return (id<MTLHeap>)h;
 }
 // ---- Additional MTLDeviceSPI selectors required by iOS 27 frameworks ----
@@ -11040,7 +14892,9 @@ controlPointIndexBufferOffset:controlPointIndexBufferOffset
 - (NSUInteger)doubleFPConfig { return 0u; }
 - (NSUInteger)singleFPConfig { return 0x3fu; }
 - (NSUInteger)halfFPConfig { return 0x3fu; }
-- (NSUInteger)featureProfile { return 10008u; /* Apple8 */ }
+- (NSUInteger)featureProfile {
+    return 10000u + static_cast<NSUInteger>(snapmetal_max_apple_family());
+}
 - (BOOL)metalAssertionsEnabled { return NO; }
 - (void)setMetalAssertionsEnabled:(BOOL)v { (void)v; }
 - (BOOL)supportsSampleCount:(NSUInteger)count { return [self supportsTextureSampleCount:count]; }
@@ -11074,15 +14928,31 @@ controlPointIndexBufferOffset:controlPointIndexBufferOffset
     IOSurfaceLock(surface, kIOSurfaceLockReadOnly, nullptr);
     void* base = IOSurfaceGetBaseAddress(surface);
     IOSurfaceUnlock(surface, kIOSurfaceLockReadOnly, nullptr);
-    if (!base) return [self newBufferWithLength:allocSize options:MTLResourceStorageModeShared];
+    if (!base) {
+        id<MTLBuffer> fallback = [self newBufferWithLength:allocSize options:MTLResourceStorageModeShared];
+        if (snap_is_cls((id)fallback, gClsSnapBuffer)) {
+            ((SnapMTLBuffer*)fallback)->_surface = (IOSurfaceRef)CFRetain(surface);
+        }
+        return fallback;
+    }
+    const uint32_t ios_id = IOSurfaceGetID(surface);
     CFRetain(surface);
-    return [self newBufferWithBytesNoCopy:base
-                                   length:allocSize
-                                  options:MTLResourceStorageModeShared
-                              deallocator:^(void* ptr, NSUInteger len) {
-                                  (void)ptr; (void)len;
-                                  CFRelease(surface);
-                              }];
+    std::shared_ptr<void> pin(
+        const_cast<void*>(static_cast<const void*>(surface)),
+        [](void* p) {
+            if (p) CFRelease(static_cast<CFTypeRef>(p));
+        });
+    auto b = gDevice->new_buffer_no_copy(base, allocSize,
+                                         static_cast<uint32_t>(MTLResourceStorageModeShared),
+                                         {}, ios_id, std::move(pin),
+                                         /*host_pin_is_iosurface_ref=*/true);
+    if (!b) return nil;
+    mark_once(gMarkBuf, 0x6704u);
+    SnapMTLBuffer* out = [SnapMTLBuffer new];
+    out->_buf = std::move(b);
+    out->_opts = MTLResourceStorageModeShared;
+    out->_surface = (IOSurfaceRef)CFRetain(surface);
+    return (id<MTLBuffer>)out;
 }
 - (id<MTLTexture>)newTiledTextureWithBytesNoCopy:(void*)pointer
                                           length:(NSUInteger)length
@@ -11114,6 +14984,198 @@ controlPointIndexBufferOffset:controlPointIndexBufferOffset
     (void)pageSize;
     return [self sparseTileSizeWithTextureType:textureType pixelFormat:pixelFormat sampleCount:sampleCount];
 }
+- (NSDictionary*)memoryInfo {
+    const uint64_t allocated = gDevice ? static_cast<uint64_t>(gDevice->current_allocated_size()) : 0ull;
+    const uint64_t recommended = [self recommendedMaxWorkingSetSize];
+    const uint64_t physical = [NSProcessInfo processInfo].physicalMemory;
+    return @{
+        @"AllocatedSize": @(allocated),
+        @"RecommendedMaxWorkingSetSize": @(recommended),
+        @"PhysicalMemory": @(physical),
+    };
+}
+- (BOOL)supportsBackgroundAppRole { return NO; }
+- (void)setDisableComputeEncoderCoalescing:(BOOL)disable { (void)disable; }
+- (BOOL)enableConsistentPerfState:(NSUInteger)level {
+    (void)level;
+    return NO;
+}
+- (void)disableConsistentPerfState {}
+- (BOOL)getConsistentPerfStateInfoAndReset:(uint64_t*)info {
+    if (info) *info = 0ull;
+    return NO;
+}
+- (id)getConsistentPerfStateMappingTable { return nil; }
+// ---- Metal 4 & MTLTensor public MTLDevice methods (Stage 3b) ----
+- (MTLSizeAndAlign)tensorSizeAndAlignWithDescriptor:(MTLTensorDescriptor*)d {
+    if (!d) return MTLSizeAndAlign{0u, 64u};
+    std::array<int64_t, snapmetal::mtl4::kMaxTensorRank> dims{};
+    size_t rank = 0u;
+    uint64_t sz = 0u, al = 64u;
+    if (!snap_extract_extents(d.dimensions, &dims, &rank) ||
+        !snapmetal::mtl4::compute_tensor_layout(dims.data(), rank,
+                                                static_cast<int64_t>(d.dataType),
+                                                &sz, &al, nullptr)) {
+        return MTLSizeAndAlign{0u, 64u};
+    }
+    return MTLSizeAndAlign{static_cast<NSUInteger>(sz), static_cast<NSUInteger>(al)};
+}
+- (nullable id<MTLTensor>)newTensorWithDescriptor:(MTLTensorDescriptor*)d error:(NSError**)error {
+    if (!d) { if (error) *error = make_mtl_error(@"nil MTLTensorDescriptor"); return nil; }
+    const MTLSizeAndAlign sa = [self tensorSizeAndAlignWithDescriptor:d];
+    if (sa.size == 0u) {
+        if (error) *error = make_mtl_error(@"Unsupported tensor data type or dimensions");
+        return nil;
+    }
+    id<MTLBuffer> buf = [self newBufferWithLength:sa.size options:d.resourceOptions];
+    if (!buf) {
+        if (error) *error = make_mtl_error(@"Failed to allocate tensor backing buffer");
+        return nil;
+    }
+    return [buf newTensorWithDescriptor:d offset:0u error:error];
+}
+- (nullable id<MTLTensor>)newTensorWithDescriptor:(MTLTensorDescriptor*)d
+                                      attachments:(MTLTensorBufferAttachments*)attachments
+                                            error:(NSError**)error {
+    if (!d || !attachments) {
+        if (error) *error = make_mtl_error(@"nil tensor descriptor or attachments");
+        return nil;
+    }
+    id<MTLBuffer> buf = [attachments bufferForPlane:MTLTensorPlaneTypeData];
+    const NSUInteger off = [attachments offsetForPlane:MTLTensorPlaneTypeData];
+    if (!buf) {
+        if (error) *error = make_mtl_error(@"Missing data-plane buffer attachment");
+        return nil;
+    }
+    return [buf newTensorWithDescriptor:d offset:off error:error];
+}
+- (nullable id<MTL4CommandAllocator>)newCommandAllocator {
+    return [self newCommandAllocatorWithDescriptor:nil error:nil];
+}
+- (nullable id<MTL4CommandAllocator>)newCommandAllocatorWithDescriptor:(MTL4CommandAllocatorDescriptor*)d
+                                                                 error:(NSError**)error {
+    SnapMTL4CommandAllocator* a = [SnapMTL4CommandAllocator new];
+    a->_label = (d && d.label) ? [d.label copy] : nil;
+    if (error) *error = nil;
+    return (id<MTL4CommandAllocator>)a;
+}
+- (nullable id<MTL4CommandQueue>)newMTL4CommandQueue {
+    return [self newMTL4CommandQueueWithDescriptor:nil error:nil];
+}
+- (nullable id<MTL4CommandQueue>)newMTL4CommandQueueWithDescriptor:(MTL4CommandQueueDescriptor*)d
+                                                             error:(NSError**)error {
+    id<MTLCommandQueue> base = [self newCommandQueue];
+    if (![base isKindOfClass:[SnapMTLCommandQueue class]]) {
+        if (error) *error = make_mtl_error(@"Failed to create underlying command queue");
+        return nil;
+    }
+    SnapMTL4CommandQueue* q4 = [SnapMTL4CommandQueue new];
+    q4->_inner = (SnapMTLCommandQueue*)base;
+    q4->_label = (d && d.label) ? [d.label copy] : nil;
+    q4->_feedbackQueue = d ? d.feedbackQueue : nil;
+    if (error) *error = nil;
+    return (id<MTL4CommandQueue>)q4;
+}
+- (nullable id<MTL4CommandBuffer>)newCommandBuffer {
+    if (!gDevice) return nil;
+    SnapMTL4CommandBuffer* cb4 = [SnapMTL4CommandBuffer new];
+    SnapMTLCommandQueue* q = [SnapMTLCommandQueue new];
+    q->_q = gDevice->new_command_queue();
+    if (!q->_q) return nil;
+    cb4->_inner = (SnapMTLCommandBuffer*)[q commandBuffer];
+    return (id<MTL4CommandBuffer>)cb4;
+}
+- (nullable id<MTL4ArgumentTable>)newArgumentTableWithDescriptor:(MTL4ArgumentTableDescriptor*)d
+                                                           error:(NSError**)error {
+    if (!d) { if (error) *error = make_mtl_error(@"nil MTL4ArgumentTableDescriptor"); return nil; }
+    SnapMTL4ArgumentTable* tbl = [SnapMTL4ArgumentTable new];
+    tbl->_label = d.label ? [d.label copy] : nil;
+    tbl->_maxBuf = std::min<NSUInteger>(d.maxBufferBindCount, 32u);
+    tbl->_maxTex = std::min<NSUInteger>(d.maxTextureBindCount, 128u);
+    tbl->_maxSamp = std::min<NSUInteger>(d.maxSamplerStateBindCount, 16u);
+    if (error) *error = nil;
+    return (id<MTL4ArgumentTable>)tbl;
+}
+- (nullable id<MTLTextureViewPool>)newTextureViewPoolWithDescriptor:(MTLResourceViewPoolDescriptor*)d
+                                                              error:(NSError**)error {
+    if (!d) { if (error) *error = make_mtl_error(@"nil MTLResourceViewPoolDescriptor"); return nil; }
+    SnapMTLTextureViewPool* p = [SnapMTLTextureViewPool new];
+    p->_label = d.label ? [d.label copy] : nil;
+    p->_count = d.resourceViewCount;
+    p->_slots.assign(static_cast<size_t>(d.resourceViewCount), 0ull);
+    if (error) *error = nil;
+    return (id<MTLTextureViewPool>)p;
+}
+- (nullable id<MTL4Compiler>)newCompilerWithDescriptor:(MTL4CompilerDescriptor*)d
+                                                 error:(NSError**)error {
+    SnapMTL4Compiler* c = [SnapMTL4Compiler new];
+    c->_label = (d && d.label) ? [d.label copy] : nil;
+    c->_serializer = d ? d.pipelineDataSetSerializer : nil;
+    if (error) *error = nil;
+    return (id<MTL4Compiler>)c;
+}
+- (nullable id<MTL4Archive>)newArchiveWithURL:(NSURL*)url error:(NSError**)error {
+    if (!url) { if (error) *error = make_mtl_error(@"nil archive URL"); return nil; }
+    SnapMTL4Archive* a = [SnapMTL4Archive new];
+    a->_url = [url copy];
+    a->_compiler = [SnapMTL4Compiler new];
+    if (gDevice && url.isFileURL && url.path.UTF8String) {
+        std::string berr;
+        auto ba = gDevice->new_binary_archive(url.path.UTF8String, "mtl4_archive", &berr);
+        if (ba) a->_ba = std::move(ba);
+    }
+    if (error) *error = nil;
+    return (id<MTL4Archive>)a;
+}
+- (nullable id<MTLBuffer>)newBufferWithLength:(NSUInteger)length
+                                      options:(MTLResourceOptions)options
+                      placementSparsePageSize:(MTLSparsePageSize)placementSparsePageSize {
+    (void)length; (void)options; (void)placementSparsePageSize;
+    // Honest: matches supportsPlacementSparse = NO (kernel lacks multi-VA page aliasing).
+    return nil;
+}
+- (nullable id<MTL4CounterHeap>)newCounterHeapWithDescriptor:(MTL4CounterHeapDescriptor*)d
+                                                       error:(NSError**)error {
+    if (!d) { if (error) *error = make_mtl_error(@"nil MTL4CounterHeapDescriptor"); return nil; }
+    SnapMTL4CounterHeap* h = [SnapMTL4CounterHeap new];
+    h->_store = std::make_unique<snapmetal::mtl4::TimestampCounterHeap>(
+        static_cast<int64_t>(d.type), static_cast<size_t>(d.count));
+    if (error) *error = nil;
+    return (id<MTL4CounterHeap>)h;
+}
+- (NSUInteger)sizeOfCounterHeapEntry:(MTL4CounterHeapType)type {
+    return (type == MTL4CounterHeapTypeTimestamp) ? sizeof(MTL4TimestampHeapEntry) : 0u;
+}
+- (nullable id<MTLFunctionHandle>)functionHandleWithBinaryFunction:(id<MTL4BinaryFunction>)function {
+    if (!function) return nil;
+    NSString* nm = function.name ?: @"";
+    if (!nm.length) return nil;
+    SnapMTLFunctionHandle* h = [SnapMTLFunctionHandle new];
+    h->_ftype = function.functionType;
+    h->_fnName = [nm copy];
+    h->_handleId = snap_function_handle_id(nm.UTF8String ? nm.UTF8String : "");
+    return (id<MTLFunctionHandle>)h;
+}
+- (id<MTL4PipelineDataSetSerializer>)newPipelineDataSetSerializerWithDescriptor:(MTL4PipelineDataSetSerializerDescriptor*)d {
+    SnapMTL4PipelineDataSetSerializer* s = [SnapMTL4PipelineDataSetSerializer new];
+    s->_config = d ? d.configuration : MTL4PipelineDataSetSerializerConfigurationCaptureDescriptors;
+    if (gDevice && (s->_config & MTL4PipelineDataSetSerializerConfigurationCaptureBinaries)) {
+        std::string berr;
+        s->_ba = gDevice->new_binary_archive("", "mtl4_dataset", &berr);
+    }
+    return (id<MTL4PipelineDataSetSerializer>)s;
+}
+// Optional shader-sample telemetry buffer SPIs referenced by AppleMetalGLRenderer.
+// SnapMetal does not emit hardware shader-sample records, so report unmapped safely.
+- (BOOL)mapShaderSampleBufferWithBuffer:(void*)buf
+                               capacity:(size_t)capacity
+                                   size:(size_t)size {
+    (void)buf;
+    (void)capacity;
+    (void)size;
+    return NO;
+}
+- (void)unmapShaderSampleBuffer {}
 @end
 
 namespace {
@@ -11760,6 +15822,114 @@ void* snapmetal_gop_scanout_thread(void* arg) {
 
 } // namespace
 
+// Shared by the device plugin entry point and the host harness.
+static void snap_register_wrapper_classes() {
+    gClsSnapBuffer = [SnapMTLBuffer class];
+    gClsSnapTexture = [SnapMTLTexture class];
+    gClsSnapSampler = [SnapMTLSampler class];
+    gClsSnapDepthStencil = [SnapMTLDepthStencil class];
+    gClsSnapFunction = [SnapMTLFunction class];
+    gClsSnapRenderPipeline = [SnapMTLRenderPipeline class];
+    gClsSnapTilePipeline = [SnapMTLTilePipeline class];
+    gClsSnapComputePipeline = [SnapMTLComputePipeline class];
+    gClsSnapEvent = [SnapMTLEvent class];
+    gClsSnapSharedEvent = [SnapMTLSharedEvent class];
+    gClsSnapFence = [SnapMTLFence class];
+    gClsSnapArgumentEncoder = [SnapMTLArgumentEncoder class];
+    gClsSnapIndirectCommandBuffer = [SnapMTLIndirectCommandBuffer class];
+    gClsSnapAccelerationStructure = [SnapMTLAccelerationStructure class];
+    gClsSnapVisibleFunctionTable = [SnapMTLVisibleFunctionTable class];
+    gClsSnapIntersectionFunctionTable = [SnapMTLIntersectionFunctionTable class];
+    gClsSnapFunctionHandle = [SnapMTLFunctionHandle class];
+    gClsSnapBinaryArchive = [SnapMTLBinaryArchive class];
+    gClsSnapDynamicLibrary = [SnapMTLDynamicLibrary class];
+    gClsSnapPipelineLibrary = [SnapMTLPipelineLibrary class];
+    gClsSnapCounterSampleBuffer = [SnapMTLCounterSampleBuffer class];
+    gClsSnapRasterizationRateMap = [SnapMTLRasterizationRateMap class];
+    gClsSnapResidencySet = [SnapMTLResidencySet class];
+    gClsSnapIOFileHandle = [SnapMTLIOFileHandle class];
+    gClsSnapHeap = [SnapMTLHeap class];
+
+    if (Protocol* pl = objc_getProtocol("MTLPipelineLibrary")) {
+        class_addProtocol(gClsSnapPipelineLibrary, pl);
+    }
+    if (Protocol* pl_spi = objc_getProtocol("MTLPipelineLibrarySPI")) {
+        class_addProtocol(gClsSnapPipelineLibrary, pl_spi);
+    }
+}
+
+/// Creates the MTLDevice object (`gDeviceObject`) for the already opened `gDevice`.
+static bool snap_create_device_object() {
+    Class base = objc_getClass("_MTLDevice");
+    if (!base) base = [NSObject class];
+    Class cls = objc_allocateClassPair(base, "SnapMetalDevice", 0);
+    if (!cls) return false;
+    unsigned count = 0;
+    Method* methods = class_copyMethodList([SnapMTLDeviceMethods class], &count);
+    for (unsigned i = 0; i < count; ++i) {
+        class_addMethod(cls, method_getName(methods[i]), method_getImplementation(methods[i]),
+                        method_getTypeEncoding(methods[i]));
+    }
+    free(methods);
+    class_addProtocol(cls, @protocol(MTLDevice));
+    if (Protocol* spi = objc_getProtocol("MTLDeviceSPI")) {
+        class_addProtocol(cls, spi);
+    }
+    objc_registerClassPair(cls);
+
+    gDeviceObject = [cls new];
+    if (!gDeviceObject) return false;
+    if ([gDeviceObject respondsToSelector:@selector(initLimits)]) {
+        [gDeviceObject initLimits];
+    }
+    if ([gDeviceObject respondsToSelector:@selector(initFeatureQueries)]) {
+        [gDeviceObject initFeatureQueries];
+    }
+    if ([gDeviceObject respondsToSelector:@selector(initGPUFamilySupport)]) {
+        [gDeviceObject initGPUFamilySupport];
+    }
+    return true;
+}
+
+#if defined(SNAPMETAL_HOST_HARNESS)
+// Host test entry (macOS, mock KMD): the same Objective-C device object the plugin hands to Metal,
+// over SnapDevice::open_mock(), so system frameworks (MPS ...) and tests can drive the bundle's
+// Metal layer on the build machine. Never compiled into the device build.
+extern "C" id snapmetal_host_harness_device(void) {
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        snap_register_wrapper_classes();
+        auto owned = snapmetal::runtime::SnapDevice::open_mock();
+        if (!owned) return;
+        gDevice = owned.release();
+        (void)snap_create_device_object();
+    });
+    return gDeviceObject;
+}
+extern "C" void* snapmetal_host_harness_runtime(void) { return gDevice; }
+/// Copies the bytes SnapMetal holds for one level / slice of a 4-byte-per-pixel texture (what the
+/// GPU would sample), `width * 4` bytes per row. False if `tex` is not such a SnapMetal texture.
+extern "C" bool snapmetal_host_harness_read_rgba8(id tex, uint32_t level, uint32_t slice, uint8_t* out,
+                                                  uint32_t out_pitch, int* out_srgb) {
+    if (!tex || ![tex isKindOfClass:[SnapMTLTexture class]] || !out) return false;
+    const auto& t = ((SnapMTLTexture*)tex)->_tex;
+    if (!t || snapmetal::gmem::pixel_format_cpp(t->snap_format) != 4u || t->is_tile3()) return false;
+    if (level >= t->effective_mip_levels() || slice >= t->total_slices()) return false;
+    const auto* base = static_cast<const uint8_t*>(t->cpu_base());
+    if (!base) return false;
+    const uint32_t w = t->mip_width(level);
+    const uint32_t h = t->mip_height(level);
+    const size_t off = static_cast<size_t>(t->mip_offset(level, slice));
+    const size_t pitch = static_cast<size_t>(t->mip_pitch(level));
+    if (out_pitch < w * 4u || off + (static_cast<size_t>(h) - 1u) * pitch + w * 4u > t->backing_bytes()) return false;
+    for (uint32_t y = 0u; y < h; ++y) {
+        std::memcpy(out + static_cast<size_t>(y) * out_pitch, base + off + static_cast<size_t>(y) * pitch, w * 4u);
+    }
+    if (out_srgb) *out_srgb = t->srgb ? 1 : 0;
+    return true;
+}
+#endif
+
 // ---- Plugin Entrypoint Class ----
 
 @interface NativeAdrenoMetalDevice : _MTLDevice
@@ -11780,38 +15950,7 @@ void* snapmetal_gop_scanout_thread(void* arg) {
 
     static dispatch_once_t once_token;
     dispatch_once(&once_token, ^{
-        gClsSnapBuffer = [SnapMTLBuffer class];
-        gClsSnapTexture = [SnapMTLTexture class];
-        gClsSnapSampler = [SnapMTLSampler class];
-        gClsSnapDepthStencil = [SnapMTLDepthStencil class];
-        gClsSnapFunction = [SnapMTLFunction class];
-        gClsSnapRenderPipeline = [SnapMTLRenderPipeline class];
-        gClsSnapTilePipeline = [SnapMTLTilePipeline class];
-        gClsSnapComputePipeline = [SnapMTLComputePipeline class];
-        gClsSnapEvent = [SnapMTLEvent class];
-        gClsSnapSharedEvent = [SnapMTLSharedEvent class];
-        gClsSnapFence = [SnapMTLFence class];
-        gClsSnapArgumentEncoder = [SnapMTLArgumentEncoder class];
-        gClsSnapIndirectCommandBuffer = [SnapMTLIndirectCommandBuffer class];
-        gClsSnapAccelerationStructure = [SnapMTLAccelerationStructure class];
-        gClsSnapVisibleFunctionTable = [SnapMTLVisibleFunctionTable class];
-        gClsSnapIntersectionFunctionTable = [SnapMTLIntersectionFunctionTable class];
-        gClsSnapFunctionHandle = [SnapMTLFunctionHandle class];
-        gClsSnapBinaryArchive = [SnapMTLBinaryArchive class];
-        gClsSnapDynamicLibrary = [SnapMTLDynamicLibrary class];
-        gClsSnapPipelineLibrary = [SnapMTLPipelineLibrary class];
-        gClsSnapCounterSampleBuffer = [SnapMTLCounterSampleBuffer class];
-        gClsSnapRasterizationRateMap = [SnapMTLRasterizationRateMap class];
-        gClsSnapResidencySet = [SnapMTLResidencySet class];
-        gClsSnapIOFileHandle = [SnapMTLIOFileHandle class];
-        gClsSnapHeap = [SnapMTLHeap class];
-
-        if (Protocol* pl = objc_getProtocol("MTLPipelineLibrary")) {
-            class_addProtocol(gClsSnapPipelineLibrary, pl);
-        }
-        if (Protocol* pl_spi = objc_getProtocol("MTLPipelineLibrarySPI")) {
-            class_addProtocol(gClsSnapPipelineLibrary, pl_spi);
-        }
+        snap_register_wrapper_classes();
 
         setenv("CA_DISABLE_FRAMEBUFFER_COMPRESSION", "1", 1);
         CFPreferencesSetAppValue(CFSTR("CAEnableDeepFramebuffer"), kCFBooleanFalse,
@@ -11849,32 +15988,9 @@ void* snapmetal_gop_scanout_thread(void* arg) {
         }
         gDevice = owned.release();
         gDevice->emit_marker(0x6801u);
+        snapmetal_install_maps_layer_probe();
 
-        Class base = objc_getClass("_MTLDevice");
-        if (!base) base = [NSObject class];
-        Class cls = objc_allocateClassPair(base, "SnapMetalDevice", 0);
-        if (!cls) return;
-        unsigned count = 0;
-        Method* methods = class_copyMethodList([SnapMTLDeviceMethods class], &count);
-        for (unsigned i = 0; i < count; ++i) {
-            class_addMethod(cls, method_getName(methods[i]), method_getImplementation(methods[i]),
-                            method_getTypeEncoding(methods[i]));
-        }
-        free(methods);
-        class_addProtocol(cls, @protocol(MTLDevice));
-        if (Protocol* spi = objc_getProtocol("MTLDeviceSPI")) {
-            class_addProtocol(cls, spi);
-        }
-        objc_registerClassPair(cls);
-
-        gDeviceObject = [cls new];
-        if (!gDeviceObject) return;
-        if ([gDeviceObject respondsToSelector:@selector(initLimits)]) {
-            [gDeviceObject initLimits];
-        }
-        if ([gDeviceObject respondsToSelector:@selector(initFeatureQueries)]) {
-            [gDeviceObject initFeatureQueries];
-        }
+        if (!snap_create_device_object()) return;
         gDevice->emit_marker(0x6802u);
         gDevice->emit_client_diag_row("INIT");
 

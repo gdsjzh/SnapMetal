@@ -48,10 +48,14 @@ public:
     [[nodiscard]] size_t capacity_dwords() const noexcept { return capacity_; }
     [[nodiscard]] size_t size_bytes() const noexcept { return size_ * sizeof(uint32_t); }
     [[nodiscard]] const uint32_t* data() const noexcept { return buffer_; }
+    [[nodiscard]] uint32_t wfi_count() const noexcept { return wfi_count_; }
+    [[nodiscard]] uint32_t uche_inval_count() const noexcept { return uche_inval_count_; }
 
     void reset() noexcept {
         size_ = 0;
         overflowed_ = false;
+        wfi_count_ = 0u;
+        uche_inval_count_ = 0u;
     }
 
     void rebind_grown(uint32_t* new_buffer, size_t new_capacity_dwords) noexcept {
@@ -81,6 +85,7 @@ public:
     bool emit_thread_control(a750::CpThread thread,
                              bool sync_threads = false,
                              bool concurrent_bin_disable = false) noexcept;
+    bool emit_bv_br_count_ops(a750::PipeCountOp op, uint32_t br_offset = 0u) noexcept;
     bool emit_indirect_buffer(uint64_t iova, uint32_t dwords) noexcept;
     bool emit_set_marker(a750::RenderMode mode) noexcept;
     bool emit_set_marker_flags(a750::RenderMode mode, uint32_t extra_flags) noexcept;
@@ -93,6 +98,7 @@ public:
                            uint64_t addr = 0,
                            uint32_t payload = 0,
                            bool write_enabled = false) noexcept;
+    bool emit_event_write7_flags(a750::A7xxEvent event, uint32_t extra_w0_bits) noexcept;
     bool emit_mem_write(uint64_t iova, const uint32_t* vals, uint16_t count) noexcept;
     bool emit_reg_to_mem(uint16_t reg, uint64_t iova, uint32_t count = 1) noexcept;
     bool emit_set_pseudo_reg(const uint32_t* ids, const uint64_t* addrs, uint32_t count) noexcept;
@@ -157,6 +163,8 @@ private:
     uint32_t* buffer_ = nullptr;
     size_t capacity_ = 0;
     size_t size_ = 0;
+    uint32_t wfi_count_ = 0;
+    uint32_t uche_inval_count_ = 0;
     bool overflowed_ = false;
 };
 

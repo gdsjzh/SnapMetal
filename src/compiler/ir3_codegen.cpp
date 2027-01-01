@@ -1,6 +1,7 @@
 #include "snapmetal/ir3_codegen.hpp"
 
 #include <algorithm>
+#include <bit>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
@@ -123,6 +124,13 @@ float f16_bits_to_f32(uint16_t h) noexcept {
     return out;
 }
 
+uint32_t f16_to_f32_bits(uint16_t h) noexcept {
+    const float f = f16_bits_to_f32(h);
+    uint32_t bits = 0u;
+    std::memcpy(&bits, &f, sizeof(bits));
+    return bits;
+}
+
 uint16_t f32_to_f16_bits_exact_pow2(float f, bool* ok) noexcept {
     *ok = false;
     uint32_t bits = 0u;
@@ -133,6 +141,41 @@ uint16_t f32_to_f16_bits_exact_pow2(float f, bool* ok) noexcept {
     if (mant != 0u || exp < -14 || exp > 15) return 0u;
     *ok = true;
     return static_cast<uint16_t>(sign | (static_cast<uint32_t>(exp + 15) << 10u));
+}
+
+uint16_t f32_to_f16_bits_rne(float f) noexcept {
+    uint32_t bits = 0u;
+    std::memcpy(&bits, &f, sizeof(bits));
+    const uint32_t sign = (bits >> 16u) & 0x8000u;
+    const int32_t exp = static_cast<int32_t>((bits >> 23u) & 0xffu) - 127;
+    const uint32_t mant = bits & 0x7fffffu;
+    if (exp == 128) {
+        if (mant == 0u) return static_cast<uint16_t>(sign | 0x7c00u);
+        return static_cast<uint16_t>(sign | 0x7e00u | ((mant >> 13u) & 0x3ffu));
+    }
+    if (exp > 15) return static_cast<uint16_t>(sign | 0x7c00u);
+    if (exp < -24) return static_cast<uint16_t>(sign);
+    if (exp < -14) {
+        const uint32_t full_m = 0x800000u | mant;
+        const uint32_t shift = static_cast<uint32_t>(-14 - exp) + 13u;
+        const uint32_t half = 1u << (shift - 1u);
+        const uint32_t rem = full_m & ((1u << shift) - 1u);
+        uint32_t q = full_m >> shift;
+        if (rem > half || (rem == half && (q & 1u) != 0u)) ++q;
+        return static_cast<uint16_t>(sign | q);
+    }
+    uint32_t q = mant >> 13u;
+    const uint32_t rem = mant & 0x1fffu;
+    if (rem > 0x1000u || (rem == 0x1000u && (q & 1u) != 0u)) {
+        ++q;
+        if (q == 0x400u) {
+            q = 0u;
+            const int32_t e2 = exp + 1;
+            if (e2 > 15) return static_cast<uint16_t>(sign | 0x7c00u);
+            return static_cast<uint16_t>(sign | (static_cast<uint32_t>(e2 + 15) << 10u));
+        }
+    }
+    return static_cast<uint16_t>(sign | (static_cast<uint32_t>(exp + 15) << 10u) | q);
 }
 
 bool is_cat4_efu_op(Op op) noexcept {
@@ -323,7 +366,12 @@ void opt_snapir_pass(SnapFunction& fn) {
         return false;
     };
 
-    // Pass A: Algebraic simplification + FDiv / F16-EFU decomposition.
+    // Fixed-point Pass A (Constant Folding + Algebraic Simplification + FDiv/EFU) + Pass B (CopyProp/CSE):
+    // Running Pass A a second time if Pass B exposed constants (e.g. uniform PHI constants -> FPExt/FMul)
+    // eliminates redundant cov.f16f32(const), mul(x, 1.0), zext(const), add(0, 0), and duplicate udiv/urem!
+    for (int ab_round = 0; ab_round < 2; ++ab_round) {
+    bool pass_b_changed = false;
+    // Pass A: Constant folding + Algebraic simplification + FDiv / F16-EFU decomposition.
     {
         OptMeta meta = collect_meta(true);
         auto& const_map = meta.consts;
@@ -331,6 +379,13 @@ void opt_snapir_pass(SnapFunction& fn) {
         std::vector<Inst> rebuilt;
         rebuilt.reserve(fn.insts.size() + fn.insts.size() / 8u + 16u);
 
+        auto record_const_fold = [&](const Inst& ci) noexcept {
+            if (ci.id < const_map.size()) {
+                if (ci.op == Op::ConstF32) const_map[ci.id] = {1u, ci.type, ci.imm_bits};
+                else if (ci.op == Op::ConstF16) const_map[ci.id] = {2u, ci.type, ci.imm_bits};
+                else if (ci.op == Op::ConstU32) const_map[ci.id] = {3u, ci.type, ci.imm_bits};
+            }
+        };
         auto make_const_f32 = [&](float val) -> uint32_t {
             uint32_t bits = 0u;
             std::memcpy(&bits, &val, sizeof(bits));
@@ -351,22 +406,201 @@ void opt_snapir_pass(SnapFunction& fn) {
             rebuilt.push_back(c);
             return c.id;
         };
+        // Track recent constant-divisor UDiv(x, d) -> q within the same BB to turn URem(x, d) -> x - q*d.
+        struct DivPairRec {
+            uint32_t x_id = 0u;
+            uint32_t d_val = 0u;
+            ValueType ty = ValueType::Void;
+            uint32_t q_id = 0u;
+            size_t pos = 0u;
+        };
+        std::vector<DivPairRec> recent_udivs;
+        recent_udivs.reserve(8u);
 
-        for (Inst& ins : fn.insts) {
+        for (size_t inst_pos = 0u; inst_pos < fn.insts.size(); ++inst_pos) {
+            Inst& ins = fn.insts[inst_pos];
             if (ins.dead) {
                 rebuilt.push_back(std::move(ins));
                 continue;
             }
+            if (ins.op == Op::Label || ins.op == Op::Branch || ins.op == Op::CondBranch ||
+                ins.op == Op::Return || ins.op == Op::Discard || ins.op == Op::Barrier ||
+                ins.op == Op::MemFence || (ins.op == Op::Mov && ins.aux_id != 0u)) {
+                recent_udivs.clear();
+            }
             const bool is_h = is_half_type(ins.type);
 
+            // 1. Constant folding for unary casts & float sign/abs ops (bit-exact IEEE-754 / 2's complement).
+            if (ins.operands.size() == 1u &&
+                (ins.op == Op::ZExt || ins.op == Op::SExt || ins.op == Op::ITrunc ||
+                 ins.op == Op::FPExt || ins.op == Op::FPTrunc ||
+                 ins.op == Op::UIToFP || ins.op == Op::SIToFP ||
+                 ins.op == Op::FNeg || ins.op == Op::FAbs)) {
+                bool is_f0 = false;
+                double v0 = 0.0;
+                uint32_t r0 = 0u;
+                if (get_const_f(const_map, ins.operands[0], &is_f0, &v0, &r0)) {
+                    const ValueType src_ty =
+                        (ins.operands[0] < meta.vtypes.size()) ? meta.vtypes[ins.operands[0]] : ValueType::U32;
+                    if (!is_f0 && (ins.op == Op::ZExt || ins.op == Op::SExt || ins.op == Op::ITrunc) &&
+                        ins.type != ValueType::Ptr64 && !is_float_type(ins.type)) {
+                        uint32_t out_u = r0;
+                        if (ins.op == Op::ZExt) {
+                            if (is_half_type(src_ty)) out_u = r0 & 0xffffu;
+                        } else if (ins.op == Op::SExt) {
+                            if (is_half_type(src_ty)) {
+                                out_u = static_cast<uint32_t>(static_cast<int32_t>(static_cast<int16_t>(r0 & 0xffffu)));
+                            }
+                        } else if (ins.op == Op::ITrunc) {
+                            if (is_half_type(ins.type)) out_u = r0 & 0xffffu;
+                        }
+                        if (is_half_type(ins.type)) out_u &= 0xffffu;
+                        ins.op = Op::ConstU32;
+                        ins.operands.clear();
+                        ins.imm_bits = out_u;
+                        record_const_fold(ins);
+                        rebuilt.push_back(std::move(ins));
+                        continue;
+                    } else if (is_f0 && ins.op == Op::FPExt && ins.type == ValueType::F32) {
+                        const float fval = static_cast<float>(v0);
+                        uint32_t fbits = 0u;
+                        std::memcpy(&fbits, &fval, sizeof(fbits));
+                        ins.op = Op::ConstF32;
+                        ins.operands.clear();
+                        ins.imm_bits = fbits;
+                        record_const_fold(ins);
+                        rebuilt.push_back(std::move(ins));
+                        continue;
+                    } else if (is_f0 && ins.op == Op::FPTrunc && ins.type == ValueType::F16) {
+                        const uint16_t hbits = f32_to_f16_bits_rne(static_cast<float>(v0));
+                        ins.op = Op::ConstF16;
+                        ins.operands.clear();
+                        ins.imm_bits = hbits;
+                        record_const_fold(ins);
+                        rebuilt.push_back(std::move(ins));
+                        continue;
+                    } else if (!is_f0 && (ins.op == Op::UIToFP || ins.op == Op::SIToFP) &&
+                               (ins.type == ValueType::F32 || ins.type == ValueType::F16)) {
+                        float fval = 0.0f;
+                        if (ins.op == Op::UIToFP) {
+                            fval = static_cast<float>(is_half_type(src_ty) ? (r0 & 0xffffu) : r0);
+                        } else {
+                            fval = static_cast<float>(
+                                is_half_type(src_ty) ? static_cast<int32_t>(static_cast<int16_t>(r0 & 0xffffu))
+                                                     : static_cast<int32_t>(r0));
+                        }
+                        if (ins.type == ValueType::F16) {
+                            ins.op = Op::ConstF16;
+                            ins.imm_bits = f32_to_f16_bits_rne(fval);
+                        } else {
+                            uint32_t fbits = 0u;
+                            std::memcpy(&fbits, &fval, sizeof(fbits));
+                            ins.op = Op::ConstF32;
+                            ins.imm_bits = fbits;
+                        }
+                        ins.operands.clear();
+                        record_const_fold(ins);
+                        rebuilt.push_back(std::move(ins));
+                        continue;
+                    } else if (is_f0 && (ins.op == Op::FNeg || ins.op == Op::FAbs) &&
+                               (ins.type == ValueType::F32 || ins.type == ValueType::F16)) {
+                        const bool is_neg = (ins.op == Op::FNeg);
+                        if (ins.type == ValueType::F16) {
+                            const uint16_t hb = static_cast<uint16_t>(r0 & 0xffffu);
+                            ins.op = Op::ConstF16;
+                            ins.imm_bits = is_neg ? (hb ^ 0x8000u) : (hb & 0x7fffu);
+                        } else {
+                            ins.op = Op::ConstF32;
+                            ins.imm_bits = is_neg ? (r0 ^ 0x80000000u) : (r0 & 0x7fffffffu);
+                        }
+                        ins.operands.clear();
+                        record_const_fold(ins);
+                        rebuilt.push_back(std::move(ins));
+                        continue;
+                    }
+                }
+            }
+
+            // 2. FMad constant identities (x*0+c -> c, x*y+0 -> x*y, 1*y+c -> y+c).
+            if (ins.op == Op::FMad && ins.operands.size() == 3u) {
+                bool f0 = false, f1 = false, f2 = false;
+                double v0 = 0.0, v1 = 0.0, v2 = 0.0;
+                uint32_t r0 = 0u, r1 = 0u, r2 = 0u;
+                const bool c0 = get_const_f(const_map, ins.operands[0], &f0, &v0, &r0) && f0;
+                const bool c1 = get_const_f(const_map, ins.operands[1], &f1, &v1, &r1) && f1;
+                const bool c2 = get_const_f(const_map, ins.operands[2], &f2, &v2, &r2) && f2;
+                if (c0 && c1 && c2 && std::isfinite(v0) && std::isfinite(v1) && std::isfinite(v2)) {
+                    const float res = std::fma(static_cast<float>(v0), static_cast<float>(v1), static_cast<float>(v2));
+                    if (std::isfinite(res)) {
+                        if (is_h) {
+                            ins.op = Op::ConstF16;
+                            ins.imm_bits = f32_to_f16_bits_rne(res);
+                        } else {
+                            uint32_t fb = 0u;
+                            std::memcpy(&fb, &res, sizeof(fb));
+                            ins.op = Op::ConstF32;
+                            ins.imm_bits = fb;
+                        }
+                        ins.operands.clear();
+                        record_const_fold(ins);
+                        rebuilt.push_back(std::move(ins));
+                        continue;
+                    }
+                } else if ((c0 && v0 == 0.0) || (c1 && v1 == 0.0)) {
+                    ins.op = Op::Mov;
+                    ins.operands = {ins.operands[2]};
+                    rebuilt.push_back(std::move(ins));
+                    continue;
+                } else if (c2 && v2 == 0.0) {
+                    ins.op = Op::FMul;
+                    ins.operands = {ins.operands[0], ins.operands[1]};
+                    // Fall through to FMul algebraic folding!
+                } else if (c0 && v0 == 1.0) {
+                    ins.op = Op::FAdd;
+                    ins.operands = {ins.operands[1], ins.operands[2]};
+                } else if (c1 && v1 == 1.0) {
+                    ins.op = Op::FAdd;
+                    ins.operands = {ins.operands[0], ins.operands[2]};
+                }
+            }
+
             if ((ins.op == Op::FAdd || ins.op == Op::FSub || ins.op == Op::FMul ||
-                 ins.op == Op::FDiv) &&
+                 ins.op == Op::FDiv || ins.op == Op::FMin || ins.op == Op::FMax) &&
                 ins.operands.size() == 2u) {
                 bool is_f0 = false, is_f1 = false;
                 double v0 = 0.0, v1 = 0.0;
                 uint32_t r0 = 0u, r1 = 0u;
                 const bool c0 = get_const_f(const_map, ins.operands[0], &is_f0, &v0, &r0) && is_f0;
                 const bool c1 = get_const_f(const_map, ins.operands[1], &is_f1, &v1, &r1) && is_f1;
+
+                // Fold binary float op of two finite constants.
+                if (c0 && c1 && std::isfinite(v0) && std::isfinite(v1) &&
+                    !(ins.op == Op::FDiv && v1 == 0.0)) {
+                    const float a = static_cast<float>(v0);
+                    const float b = static_cast<float>(v1);
+                    float res = 0.0f;
+                    if (ins.op == Op::FAdd) res = a + b;
+                    else if (ins.op == Op::FSub) res = a - b;
+                    else if (ins.op == Op::FMul) res = a * b;
+                    else if (ins.op == Op::FDiv) res = a / b;
+                    else if (ins.op == Op::FMin) res = std::min(a, b);
+                    else res = std::max(a, b);
+                    if (std::isfinite(res)) {
+                        if (is_h) {
+                            ins.op = Op::ConstF16;
+                            ins.imm_bits = f32_to_f16_bits_rne(res);
+                        } else {
+                            uint32_t fb = 0u;
+                            std::memcpy(&fb, &res, sizeof(fb));
+                            ins.op = Op::ConstF32;
+                            ins.imm_bits = fb;
+                        }
+                        ins.operands.clear();
+                        record_const_fold(ins);
+                        rebuilt.push_back(std::move(ins));
+                        continue;
+                    }
+                }
 
                 if (ins.op == Op::FAdd) {
                     if (c0 && v0 == 0.0) {
@@ -539,6 +773,80 @@ void opt_snapir_pass(SnapFunction& fn) {
                 }
             }
 
+            // Range-reduce Adreno Cat4 sin/cos inputs into [-pi, pi] using F32 arithmetic
+            // before F16 EFU decomposition and CSE so sin(x)+cos(x) share the reduced angle.
+            if ((ins.op == Op::FSin || ins.op == Op::FCos) && !ins.flag && ins.operands.size() == 1u) {
+                uint32_t x32 = ins.operands[0];
+                if (is_h) {
+                    Inst ext{};
+                    ext.id = next_id++;
+                    ext.op = Op::FPExt;
+                    ext.type = ValueType::F32;
+                    ext.operands = {x32};
+                    x32 = ext.id;
+                    rebuilt.push_back(ext);
+                }
+                const uint32_t c_inv2pi = make_const_f32(0.15915494309189534f); // 1 / (2*pi)
+                const uint32_t c_half = make_const_f32(0.5f);
+                const uint32_t c_2pi = make_const_f32(6.283185307179586f);      // 2*pi
+                const uint32_t c_neg_pi = make_const_f32(-3.141592653589793f);  // -pi
+                Inst mul0{};
+                mul0.id = next_id++;
+                mul0.op = Op::FMul;
+                mul0.type = ValueType::F32;
+                mul0.operands = {x32, c_inv2pi};
+                rebuilt.push_back(mul0);
+                Inst add0{};
+                add0.id = next_id++;
+                add0.op = Op::FAdd;
+                add0.type = ValueType::F32;
+                add0.operands = {mul0.id, c_half};
+                rebuilt.push_back(add0);
+                Inst fl{};
+                fl.id = next_id++;
+                fl.op = Op::FFloor;
+                fl.type = ValueType::F32;
+                fl.operands = {add0.id};
+                rebuilt.push_back(fl);
+                Inst frac{};
+                frac.id = next_id++;
+                frac.op = Op::FSub;
+                frac.type = ValueType::F32;
+                frac.operands = {add0.id, fl.id};
+                rebuilt.push_back(frac);
+                Inst mul1{};
+                mul1.id = next_id++;
+                mul1.op = Op::FMul;
+                mul1.type = ValueType::F32;
+                mul1.operands = {frac.id, c_2pi};
+                rebuilt.push_back(mul1);
+                Inst xred{};
+                xred.id = next_id++;
+                xred.op = Op::FAdd;
+                xred.type = ValueType::F32;
+                xred.operands = {mul1.id, c_neg_pi};
+                rebuilt.push_back(xred);
+                if (is_h) {
+                    Inst trig{};
+                    trig.id = next_id++;
+                    trig.op = ins.op;
+                    trig.type = ValueType::F32;
+                    trig.flag = true;
+                    trig.operands = {xred.id};
+                    rebuilt.push_back(trig);
+                    ins.op = Op::FPTrunc;
+                    ins.type = ValueType::F16;
+                    ins.flag = false;
+                    ins.operands = {trig.id};
+                    rebuilt.push_back(std::move(ins));
+                } else {
+                    ins.flag = true;
+                    ins.operands = {xred.id};
+                    rebuilt.push_back(std::move(ins));
+                }
+                continue;
+            }
+
             // Decompose F16 Cat4 EFU ops into explicit FPExt -> F32 EFU -> FPTrunc so scheduler
             // hides the 6-cycle Cat1->Cat4 delay and batches independent SFU ops.
             if (is_cat4_efu_op(ins.op) && is_h && ins.operands.size() == 1u) {
@@ -576,7 +884,7 @@ void opt_snapir_pass(SnapFunction& fn) {
                 }
             }
 
-            // Integer algebraic identities.
+            // Integer constant folding + algebraic identities.
             if ((ins.op == Op::IAdd || ins.op == Op::ISub || ins.op == Op::IMul ||
                  ins.op == Op::BitAnd || ins.op == Op::BitOr || ins.op == Op::BitXor ||
                  ins.op == Op::Shl || ins.op == Op::Shr || ins.op == Op::AShr) &&
@@ -586,6 +894,32 @@ void opt_snapir_pass(SnapFunction& fn) {
                 uint32_t r0 = 0u, r1 = 0u;
                 const bool c0 = get_const_f(const_map, ins.operands[0], &is_f0, &v0, &r0) && !is_f0;
                 const bool c1 = get_const_f(const_map, ins.operands[1], &is_f1, &v1, &r1) && !is_f1;
+                if (c0 && c1 && ins.type != ValueType::Ptr64 && !is_float_type(ins.type)) {
+                    const uint32_t mask = is_h ? 0xffffu : 0xffffffffu;
+                    const uint32_t a = r0 & mask;
+                    const uint32_t b = r1 & mask;
+                    const uint32_t sh_mask = is_h ? 15u : 31u;
+                    uint32_t out_u = 0u;
+                    if (ins.op == Op::IAdd) out_u = (a + b) & mask;
+                    else if (ins.op == Op::ISub) out_u = (a - b) & mask;
+                    else if (ins.op == Op::IMul) out_u = (a * b) & mask;
+                    else if (ins.op == Op::BitAnd) out_u = (a & b) & mask;
+                    else if (ins.op == Op::BitOr) out_u = (a | b) & mask;
+                    else if (ins.op == Op::BitXor) out_u = (a ^ b) & mask;
+                    else if (ins.op == Op::Shl) out_u = (a << (b & sh_mask)) & mask;
+                    else if (ins.op == Op::Shr) out_u = (a >> (b & sh_mask)) & mask;
+                    else {
+                        const int32_t sa = is_h ? static_cast<int32_t>(static_cast<int16_t>(a))
+                                                : static_cast<int32_t>(a);
+                        out_u = static_cast<uint32_t>(sa >> (b & sh_mask)) & mask;
+                    }
+                    ins.op = Op::ConstU32;
+                    ins.operands.clear();
+                    ins.imm_bits = out_u;
+                    record_const_fold(ins);
+                    rebuilt.push_back(std::move(ins));
+                    continue;
+                }
                 if (ins.op == Op::IAdd || ins.op == Op::BitOr || ins.op == Op::BitXor) {
                     if (c0 && r0 == 0u) {
                         ins.op = Op::Mov;
@@ -611,14 +945,48 @@ void opt_snapir_pass(SnapFunction& fn) {
                         ins.op = Op::ConstU32;
                         ins.operands.clear();
                         ins.imm_bits = 0u;
-                        if (ins.id < const_map.size()) const_map[ins.id] = {3u, ins.type, 0ull};
+                        record_const_fold(ins);
                     }
                 } else if (ins.op == Op::BitAnd) {
                     if ((c0 && r0 == 0u) || (c1 && r1 == 0u)) {
                         ins.op = Op::ConstU32;
                         ins.operands.clear();
                         ins.imm_bits = 0u;
-                        if (ins.id < const_map.size()) const_map[ins.id] = {3u, ins.type, 0ull};
+                        record_const_fold(ins);
+                    }
+                }
+            }
+
+            // Pair UDiv(x, const_d) + URem(x, const_d) in same BB -> URem = x - q * d (saves 2nd magic div!).
+            if ((ins.op == Op::UDiv || ins.op == Op::URem) && ins.operands.size() == 2u &&
+                !is_float_type(ins.type) && ins.type != ValueType::Ptr64) {
+                bool is_f1 = false;
+                double v1 = 0.0;
+                uint32_t r1 = 0u;
+                if (get_const_f(const_map, ins.operands[1], &is_f1, &v1, &r1) && !is_f1) {
+                    const uint32_t d_val = is_h ? (r1 & 0xffffu) : r1;
+                    if (d_val >= 3u && (d_val & (d_val - 1u)) != 0u) {
+                        if (ins.op == Op::UDiv && ins.id != 0u &&
+                            (ins.id >= meta.is_phi_target.size() || !meta.is_phi_target[ins.id])) {
+                            if (recent_udivs.size() >= 8u) recent_udivs.erase(recent_udivs.begin());
+                            recent_udivs.push_back(DivPairRec{
+                                ins.operands[0], d_val, ins.type, ins.id, inst_pos});
+                        } else if (ins.op == Op::URem) {
+                            for (auto it = recent_udivs.rbegin(); it != recent_udivs.rend(); ++it) {
+                                if (it->x_id == ins.operands[0] && it->d_val == d_val &&
+                                    it->ty == ins.type && (inst_pos - it->pos) <= 64u) {
+                                    Inst mul{};
+                                    mul.id = next_id++;
+                                    mul.op = Op::IMul;
+                                    mul.type = ins.type;
+                                    mul.operands = {it->q_id, ins.operands[1]};
+                                    rebuilt.push_back(mul);
+                                    ins.op = Op::ISub;
+                                    ins.operands = {ins.operands[0], mul.id};
+                                    break;
+                                }
+                            }
+                        }
                     }
                 }
             }
@@ -748,6 +1116,102 @@ void opt_snapir_pass(SnapFunction& fn) {
             }
         }
 
+        // 1b. Entry-block CSE for pure non-bindless TexQueryEx(GetSize, lod=0):
+        // texture dimensions are invariant across the entire shader invocation, so a BB0
+        // getsize strictly dominates all later identical queries (eliminates duplicate
+        // getsize + (rpt4)nop + (sy) stalls in QuartzCore compute kernels!).
+        {
+            struct GetSizeKey {
+                uint8_t slot = 0u;
+                uint8_t tex_flags = 0u;
+                uint8_t ty = 0u;
+                bool operator==(const GetSizeKey& o) const noexcept {
+                    return slot == o.slot && tex_flags == o.tex_flags && ty == o.ty;
+                }
+            };
+            struct GetSizeKeyHash {
+                size_t operator()(const GetSizeKey& k) const noexcept {
+                    return (static_cast<size_t>(k.slot) << 16u) |
+                           (static_cast<size_t>(k.tex_flags) << 8u) |
+                           static_cast<size_t>(k.ty);
+                }
+            };
+            auto is_zero_lod_getsize = [&](const Inst& ins) noexcept -> bool {
+                if (ins.dead || ins.op != Op::TexQueryEx) return false;
+                if (static_cast<TexQuerySubOp>(ins.subop) != TexQuerySubOp::GetSize) return false;
+                if ((ins.tex_flags & kTexFlagBindless) != 0u) return false;
+                if (ins.id == 0u || ins.id >= id_cap || meta.is_phi_target[ins.id]) return false;
+                for (uint32_t d : ins.vector_defs) {
+                    if (d != 0u && (d >= id_cap || meta.is_phi_target[d])) return false;
+                }
+                if (ins.operands.empty()) return true;
+                if (ins.operands.size() != 1u) return false;
+                const uint32_t lod_op = ins.operands[0];
+                return lod_op < id_cap && meta.consts[lod_op].kind != 0u &&
+                       meta.consts[lod_op].imm_bits == 0ull;
+            };
+            std::unordered_map<GetSizeKey, std::pair<uint32_t, std::array<uint32_t, 4>>,
+                               GetSizeKeyHash>
+                bb0_getsize;
+            bool in_entry_bb = true;
+            bool seen_entry_label = false;
+            bool getsize_changed = false;
+            std::unordered_set<uint32_t> dead_unpack_ids;
+            for (size_t i = 0u; i < fn.insts.size(); ++i) {
+                Inst& ins = fn.insts[i];
+                if (ins.dead) continue;
+                if (in_entry_bb) {
+                    if (ins.op == Op::Label) {
+                        if (seen_entry_label) {
+                            in_entry_bb = false;
+                        } else {
+                            seen_entry_label = true;
+                        }
+                    } else if (ins.op == Op::CondBranch || ins.op == Op::Branch ||
+                               ins.op == Op::Return || ins.op == Op::Discard) {
+                        in_entry_bb = false;
+                    }
+                }
+                if (!is_zero_lod_getsize(ins)) continue;
+                const GetSizeKey gk{ins.slot, ins.tex_flags, static_cast<uint8_t>(ins.type)};
+                auto it = bb0_getsize.find(gk);
+                if (it != bb0_getsize.end()) {
+                    bool all_lanes_present = true;
+                    for (size_t c = 0u; c < 4u; ++c) {
+                        if (ins.vector_defs[c] != 0u && it->second.second[c] == 0u) {
+                            all_lanes_present = false;
+                            break;
+                        }
+                    }
+                    if (all_lanes_present) {
+                        copy_of[ins.id] = it->second.first;
+                        for (size_t c = 0u; c < 4u; ++c) {
+                            if (ins.vector_defs[c] != 0u) {
+                                copy_of[ins.vector_defs[c]] = it->second.second[c];
+                                dead_unpack_ids.insert(ins.vector_defs[c]);
+                            }
+                        }
+                        ins.dead = true;
+                        getsize_changed = true;
+                    }
+                } else if (in_entry_bb) {
+                    bb0_getsize.emplace(gk, std::make_pair(ins.id, ins.vector_defs));
+                }
+            }
+            if (getsize_changed) {
+                for (Inst& ins : fn.insts) {
+                    if (ins.dead) continue;
+                    if (ins.op == Op::Mov && ins.aux_id == 0u && dead_unpack_ids.count(ins.id)) {
+                        ins.dead = true;
+                        continue;
+                    }
+                    for (uint32_t& op_id : ins.operands) {
+                        op_id = resolve_copy(op_id);
+                    }
+                }
+            }
+        }
+
         // 2. Windowed intra-BB CSE (max distance = 64 insts so register pressure & THREAD128 stay flat!).
         struct CseKey {
             uint8_t op = 0;
@@ -816,7 +1280,10 @@ void opt_snapir_pass(SnapFunction& fn) {
                 cse_tbl[key] = {ins.id, i};
             }
         }
+        if (any_copy || cse_changed) pass_b_changed = true;
         if (!cse_changed) break;
+    }
+    if (!pass_b_changed) break;
     }
 }
 
@@ -864,7 +1331,11 @@ void unroll_const_loops_pass(SnapFunction& fn) {
     }();
     if (disabled || fn.insts.empty()) return;
     constexpr uint32_t kMaxTrips = 32u;
-    constexpr size_t kMaxUnrolledInsts = 1536u;
+    // Cap Fragment loop unrolling when SIMD-shuffle constant deltas aren't needed so multi-tap
+    // blur/refraction shaders (e.g. Liquid Glass `glass_background`) stay inside SP L1 icache
+    // and <= 24 vec4 regs (THREAD128) instead of bloating to 176 blocks / THREAD64.
+    const size_t kMaxUnrolledInsts =
+        (fn.stage == ShaderStage::Fragment && !fn.uses_simd_ops) ? 384u : 1536u;
     constexpr size_t kMaxBodyInsts = 192u;
 
     auto int_width = [](ValueType t) noexcept -> uint32_t {
@@ -936,6 +1407,10 @@ void unroll_const_loops_pass(SnapFunction& fn) {
             }
         }
         uint32_t next_id = compute_max_inst_id(fn) + 1u;
+        size_t live_insts = 0u;
+        for (const Inst& ins : fn.insts) {
+            if (!ins.dead) ++live_insts;
+        }
         std::unordered_set<uint32_t> base_const;
         for (const auto& [id, cv] : cval) base_const.insert(id);
 
@@ -1062,6 +1537,7 @@ void unroll_const_loops_pass(SnapFunction& fn) {
             // dynamic shuffle deltas, dynamically indexed loads). Loops whose IV only counts
             // iterations are left alone so register pressure / occupancy stay unchanged.
             bool benefit = false;
+            bool has_simd_shuffle = false;
             uint32_t trips = 0u;
             for (; trips < kMaxTrips && !bad; ++trips) {
                 ren.clear();
@@ -1216,6 +1692,17 @@ void unroll_const_loops_pass(SnapFunction& fn) {
                             if (ni.op == Op::Mov && orig.op == Op::SimdOp) benefit = true;
                         }
                     }
+                    if (!has_simd_shuffle &&
+                        (orig.op == Op::SimdOp || orig.op == Op::QuadOp)) {
+                        for (size_t oi = 0u; oi < orig.operands.size() && oi < no; ++oi) {
+                            if (!base_const.count(orig.operands[oi]) &&
+                                cval.count(ni.operands[oi])) {
+                                has_simd_shuffle = true;
+                                break;
+                            }
+                        }
+                        if (ni.op == Op::Mov && orig.op == Op::SimdOp) has_simd_shuffle = true;
+                    }
                     out.push_back(std::move(ni));
                 }
                 // Branch decision for this iteration.
@@ -1266,6 +1753,13 @@ void unroll_const_loops_pass(SnapFunction& fn) {
                 }
             }
             if (bad || !done || !benefit || out.size() > kMaxUnrolledInsts) continue;
+            // Keep large Fragment shaders inside Adreno 750 SP L0 I-cache (~16 KB / 127 blocks)
+            // unless unrolling specifically eliminates an IV-dependent SimdOp/QuadOp shuffle.
+            // (~900 SnapIR insts expands ~2x into ~1800 IR3 insts = ~112-120 blocks <= 127.)
+            if (fn.stage == ShaderStage::Fragment && !has_simd_shuffle) {
+                const size_t growth = (out.size() > body.size()) ? (out.size() - body.size()) : 0u;
+                if (live_insts + growth > 900u) continue;
+            }
 
             // Rebuild: [.. pre) + unrolled + br E + (latch_br ..]
             const size_t region_begin = pre.empty() ? pbr : pre.front();
@@ -1326,10 +1820,8 @@ void licm_pass(SnapFunction& fn) {
     auto is_pure_hoistable_op = [](Op op, uint32_t aux_id) noexcept -> bool {
         if (aux_id != 0u) return false;
         switch (op) {
-            case Op::ConstF16:
-            case Op::ConstF32:
-            case Op::ConstU32:
-            case Op::PtrAddImm:
+            // Never hoist Const* or PtrAddImm out of loops — they are free/cheap to
+            // rematerialize and hoisting them inflates cross-loop register pressure!
             case Op::PtrAdd:
             case Op::FAdd:
             case Op::FSub:
@@ -1572,8 +2064,21 @@ void fold_const_branches_pass(SnapFunction& fn) {
             if (ins.op == Op::Return) break;
         }
     }
+    // The AIR reader shares one constant definition between every use in the function, wherever
+    // the first use happened to be. A constant defined inside a block that is unreachable now may
+    // therefore still feed reachable code; it has no dependencies, so it stays.
+    std::unordered_set<uint32_t> used_by_reachable;
     for (size_t i = 0u; i < n; ++i) {
-        if (!reach[i] && !fn.insts[i].dead) fn.insts[i].dead = true;
+        if (!reach[i] || fn.insts[i].dead) continue;
+        for (uint32_t op_id : fn.insts[i].operands) used_by_reachable.insert(op_id);
+    }
+    for (size_t i = 0u; i < n; ++i) {
+        Inst& ins = fn.insts[i];
+        if (reach[i] || ins.dead) continue;
+        const bool is_const =
+            ins.op == Op::ConstU32 || ins.op == Op::ConstF16 || ins.op == Op::ConstF32;
+        if (is_const && used_by_reachable.count(ins.id) != 0u) continue;
+        ins.dead = true;
     }
 
     // 3. Merge `br L ; label L` when that is L's only reference.
@@ -1761,6 +2266,19 @@ void fold_ptr_add_imm_pass(SnapFunction& fn) {
         return PtrOff{cur, total};
     };
 
+    std::vector<uint32_t> ptr_add_idx(cap, UINT32_MAX);
+    std::vector<uint32_t> ptr_add_uses(cap, 0u);
+    for (size_t i = 0u; i < fn.insts.size(); ++i) {
+        const Inst& ins = fn.insts[i];
+        if (ins.dead) continue;
+        if (ins.op == Op::PtrAdd && ins.operands.size() >= 2u && ins.aux_id == 0u && !mutated[ins.id]) {
+            ptr_add_idx[ins.id] = static_cast<uint32_t>(i);
+        }
+        for (uint32_t op_id : ins.operands) {
+            if (op_id < cap) ++ptr_add_uses[op_id];
+        }
+    }
+
     for (Inst& ins : fn.insts) {
         if (ins.dead) continue;
         if (ins.op == Op::LoadGlobal && ins.operands.size() >= 1u) {
@@ -1770,12 +2288,38 @@ void fold_ptr_add_imm_pass(SnapFunction& fn) {
                 ins.operands[0] = po.root;
                 ins.offset_bytes = static_cast<int32_t>(total);
             }
+            // Commute `LoadGlobal(PtrAdd(PtrAddImm(root, K), dyn_off), off0)` ->
+            // `LoadGlobal(PtrAdd(root, dyn_off), off0 + K)` when the PtrAdd is single-use:
+            // eliminates per-field 64-bit PtrAddImm carry chains and lets Dominator CSE
+            // collapse repeated `base + idx * stride` calculations (e.g. backdrop_capture_compute_tile)!
+            const uint32_t cur_ptr = ins.operands[0];
+            if (cur_ptr < cap && ptr_add_idx[cur_ptr] != UINT32_MAX && ptr_add_uses[cur_ptr] == 1u) {
+                Inst& pa = fn.insts[ptr_add_idx[cur_ptr]];
+                const PtrOff bo = resolve(pa.operands[0]);
+                const int64_t ctot = static_cast<int64_t>(ins.offset_bytes) + bo.off;
+                if (bo.root != pa.operands[0] && ctot >= 0 && ctot <= 4095) {
+                    pa.operands[0] = bo.root;
+                    ins.offset_bytes = static_cast<int32_t>(ctot);
+                }
+            }
         } else if (ins.op == Op::StoreGlobal && ins.operands.size() >= 2u) {
             const PtrOff po = resolve(ins.operands[0]);
             const int64_t total = static_cast<int64_t>(ins.offset_bytes) + po.off;
+            // On A750 silicon, stg.imm's signed byte-offset field [39:32] is 8 bits (-128..+127);
+            // bit 7 sign-extends negative and bits [13:9] are ignored, so NEVER fold > 127.
             if (po.root != ins.operands[0] && total >= 0 && total <= 127) {
                 ins.operands[0] = po.root;
                 ins.offset_bytes = static_cast<int32_t>(total);
+            }
+            const uint32_t cur_ptr = ins.operands[0];
+            if (cur_ptr < cap && ptr_add_idx[cur_ptr] != UINT32_MAX && ptr_add_uses[cur_ptr] == 1u) {
+                Inst& pa = fn.insts[ptr_add_idx[cur_ptr]];
+                const PtrOff bo = resolve(pa.operands[0]);
+                const int64_t ctot = static_cast<int64_t>(ins.offset_bytes) + bo.off;
+                if (bo.root != pa.operands[0] && ctot >= 0 && ctot <= 127) {
+                    pa.operands[0] = bo.root;
+                    ins.offset_bytes = static_cast<int32_t>(ctot);
+                }
             }
         } else if (ins.op == Op::PtrAddImm && ins.operands.size() >= 1u) {
             const PtrOff po = resolve(ins.operands[0]);
@@ -1786,6 +2330,947 @@ void fold_ptr_add_imm_pass(SnapFunction& fn) {
             }
         }
     }
+
+    // Dominator-Tree CSE for expensive address arithmetic (`Op::IMul` and `Op::PtrAdd`):
+    // collapses repeated `idx * stride` and `base + idx * stride` across chained short-circuit
+    // blocks inside loops (e.g. 8 rect bounds checks in `backdrop_capture_compute_tile_lph`).
+    {
+        const size_t n = fn.insts.size();
+        if (n >= 4u) {
+            std::vector<uint32_t> const_val(cap, 0u);
+            std::vector<uint8_t> is_const(cap, 0u);
+            for (const Inst& ins : fn.insts) {
+                if (ins.dead || ins.id >= cap) continue;
+                if (ins.op == Op::ConstU32 && ins.aux_id == 0u && !mutated[ins.id]) {
+                    is_const[ins.id] = 1u;
+                    const_val[ins.id] = static_cast<uint32_t>(ins.imm_bits);
+                }
+            }
+            std::vector<size_t> bb_start;
+            std::vector<uint32_t> inst_bb(n, 0u);
+            std::unordered_map<uint32_t, uint32_t> lbl_to_bb;
+            bool start_new = true;
+            for (size_t i = 0u; i < n; ++i) {
+                const Inst& ins = fn.insts[i];
+                if (ins.dead) {
+                    inst_bb[i] = bb_start.empty() ? 0u : static_cast<uint32_t>(bb_start.size() - 1u);
+                    continue;
+                }
+                if (start_new || ins.op == Op::Label) {
+                    bb_start.push_back(i);
+                    start_new = false;
+                }
+                const uint32_t b = static_cast<uint32_t>(bb_start.size() - 1u);
+                inst_bb[i] = b;
+                if (ins.op == Op::Label) lbl_to_bb[ins.aux_id] = b;
+                if (ins.op == Op::Branch || ins.op == Op::CondBranch ||
+                    ins.op == Op::Return || ins.op == Op::Discard) {
+                    start_new = true;
+                }
+            }
+            const size_t nb = bb_start.size();
+            if (nb >= 2u && nb <= 512u) {
+                std::vector<size_t> bb_end(nb, n);
+                for (size_t b = 0u; b + 1u < nb; ++b) bb_end[b] = bb_start[b + 1u];
+                std::vector<std::vector<uint32_t>> succ(nb), pred(nb);
+                auto add_edge = [&](uint32_t u, uint32_t v) {
+                    if (v < nb) {
+                        succ[u].push_back(v);
+                        pred[v].push_back(u);
+                    }
+                };
+                for (uint32_t b = 0u; b < nb; ++b) {
+                    size_t last = bb_end[b];
+                    while (last > bb_start[b] && fn.insts[last - 1u].dead) --last;
+                    if (last == bb_start[b]) {
+                        if (b + 1u < nb) add_edge(b, b + 1u);
+                        continue;
+                    }
+                    const Inst& term = fn.insts[last - 1u];
+                    if (term.op == Op::Branch) {
+                        if (auto it = lbl_to_bb.find(term.aux_id); it != lbl_to_bb.end()) add_edge(b, it->second);
+                    } else if (term.op == Op::CondBranch) {
+                        if (auto it = lbl_to_bb.find(term.param_index); it != lbl_to_bb.end()) add_edge(b, it->second);
+                        if (auto it = lbl_to_bb.find(term.aux_id); it != lbl_to_bb.end()) add_edge(b, it->second);
+                    } else if (term.op != Op::Return && term.op != Op::Discard) {
+                        if (b + 1u < nb) add_edge(b, b + 1u);
+                    }
+                }
+                // Compute exact dominator bitsets (nb <= 512 -> 8 uint64_t words/block).
+                const size_t nwords = (nb + 63u) / 64u;
+                std::vector<uint64_t> dom(nb * nwords, ~0ull);
+                std::vector<uint8_t> reach(nb, 0u);
+                {
+                    std::vector<uint32_t> q = {0u};
+                    reach[0] = 1u;
+                    for (size_t qi = 0u; qi < q.size(); ++qi) {
+                        for (uint32_t s : succ[q[qi]]) {
+                            if (!reach[s]) {
+                                reach[s] = 1u;
+                                q.push_back(s);
+                            }
+                        }
+                    }
+                }
+                for (size_t w = 0u; w < nwords; ++w) dom[w] = 0ull;
+                dom[0] = 1ull;
+                bool dchg = true;
+                for (int it = 0; it < 64 && dchg; ++it) {
+                    dchg = false;
+                    for (uint32_t b = 1u; b < nb; ++b) {
+                        if (!reach[b]) continue;
+                        uint64_t tmp[8];
+                        for (size_t w = 0u; w < nwords; ++w) tmp[w] = ~0ull;
+                        bool any_p = false;
+                        for (uint32_t p : pred[b]) {
+                            if (!reach[p]) continue;
+                            any_p = true;
+                            for (size_t w = 0u; w < nwords; ++w) tmp[w] &= dom[p * nwords + w];
+                        }
+                        if (!any_p) {
+                            for (size_t w = 0u; w < nwords; ++w) tmp[w] = 0ull;
+                        }
+                        tmp[b >> 6u] |= (1ull << (b & 63u));
+                        for (size_t w = 0u; w < nwords; ++w) {
+                            if (dom[b * nwords + w] != tmp[w]) {
+                                dom[b * nwords + w] = tmp[w];
+                                dchg = true;
+                            }
+                        }
+                    }
+                }
+                auto dominates = [&](uint32_t d, uint32_t b) noexcept -> bool {
+                    return reach[b] && ((dom[b * nwords + (d >> 6u)] >> (d & 63u)) & 1ull) != 0ull;
+                };
+                // Track which blocks mutate any vreg via Mov(aux_id) / PtrAddImm(aux_id).
+                std::unordered_map<uint32_t, std::vector<size_t>> mut_sites;
+                for (size_t i = 0u; i < n; ++i) {
+                    const Inst& ins = fn.insts[i];
+                    if (!ins.dead && (ins.op == Op::Mov || ins.op == Op::PtrAddImm) && ins.aux_id != 0u) {
+                        mut_sites[ins.aux_id].push_back(i);
+                    }
+                }
+                auto op_unmutated_between = [&](uint32_t op_id, size_t def_i, size_t use_i) -> bool {
+                    if (op_id >= cap || !mutated[op_id]) return true;
+                    auto mit = mut_sites.find(op_id);
+                    if (mit == mut_sites.end()) return true;
+                    const uint32_t db = inst_bb[def_i];
+                    const uint32_t ub = inst_bb[use_i];
+                    if (db == ub) {
+                        for (size_t mi : mit->second) {
+                            if (mi > def_i && mi < use_i) return false;
+                        }
+                        return true;
+                    }
+                    // BFS forward from db (not re-entering db; do NOT stop at ub so loop latches
+                    // reachable from ub are included) and backward from pred[ub] (NOT marking
+                    // bwd[ub] upfront, walking p != db so bwd[ub] becomes 1 iff ub lies on a
+                    // directed cycle not passing through db!).
+                    std::vector<uint8_t> fwd(nb, 0u), bwd(nb, 0u);
+                    std::vector<uint32_t> fq = {db}, bq;
+                    fwd[db] = 1u;
+                    for (size_t qi = 0u; qi < fq.size(); ++qi) {
+                        const uint32_t u = fq[qi];
+                        for (uint32_t v : succ[u]) {
+                            if (v != db && !fwd[v]) {
+                                fwd[v] = 1u;
+                                fq.push_back(v);
+                            }
+                        }
+                    }
+                    for (uint32_t p : pred[ub]) {
+                        if (p != db && !bwd[p]) {
+                            bwd[p] = 1u;
+                            bq.push_back(p);
+                        }
+                    }
+                    for (size_t qi = 0u; qi < bq.size(); ++qi) {
+                        const uint32_t u = bq[qi];
+                        for (uint32_t p : pred[u]) {
+                            if (p != db && !bwd[p]) {
+                                bwd[p] = 1u;
+                                bq.push_back(p);
+                            }
+                        }
+                    }
+                    for (size_t mi : mit->second) {
+                        const uint32_t mb = inst_bb[mi];
+                        if (mb == db) {
+                            if (mi > def_i) return false;
+                        } else if (mb == ub) {
+                            if (mi < use_i || bwd[ub]) return false;
+                        } else if (fwd[mb] && bwd[mb]) {
+                            return false;
+                        }
+                    }
+                    return true;
+                };
+
+                struct DomKey {
+                    uint8_t op = 0u, ty = 0u, c0 = 0u, c1 = 0u;
+                    uint32_t a = 0u, b = 0u;
+                    bool operator==(const DomKey& o) const noexcept {
+                        return op == o.op && ty == o.ty && c0 == o.c0 && c1 == o.c1 && a == o.a && b == o.b;
+                    }
+                };
+                struct DomKeyHash {
+                    size_t operator()(const DomKey& k) const noexcept {
+                        uint64_t h = (uint64_t(k.op) << 24u) | (uint64_t(k.ty) << 16u) |
+                                     (uint64_t(k.c0) << 8u) | k.c1;
+                        h = (h * 0x9e3779b97f4a7c15ull) ^ (uint64_t(k.a) << 32u) ^ k.b;
+                        return static_cast<size_t>(h ^ (h >> 33u));
+                    }
+                };
+                std::vector<uint32_t> copy_map(cap, 0u);
+                auto resolve_cp = [&](uint32_t id) -> uint32_t {
+                    for (int d = 0; d < 16 && id < cap && copy_map[id] != 0u; ++d) id = copy_map[id];
+                    return id;
+                };
+                for (int round = 0; round < 2; ++round) {
+                    std::unordered_map<DomKey, std::vector<std::pair<uint32_t, size_t>>, DomKeyHash> seen;
+                    bool any_cse = false;
+                    for (size_t i = 0u; i < n; ++i) {
+                        Inst& ins = fn.insts[i];
+                        if (ins.dead) continue;
+                        for (uint32_t& op_id : ins.operands) op_id = resolve_cp(op_id);
+                        if ((ins.op != Op::IMul && ins.op != Op::PtrAdd) ||
+                            ins.aux_id != 0u || ins.operands.size() != 2u ||
+                            ins.id >= cap || mutated[ins.id]) {
+                            continue;
+                        }
+                        uint32_t oa = ins.operands[0], ob = ins.operands[1];
+                        uint8_t ca = (oa < cap) ? is_const[oa] : 0u;
+                        uint8_t cb = (ob < cap) ? is_const[ob] : 0u;
+                        uint32_t va = ca ? const_val[oa] : oa;
+                        uint32_t vb = cb ? const_val[ob] : ob;
+                        if (ins.op == Op::IMul && (ca > cb || (ca == cb && va > vb))) {
+                            std::swap(ca, cb);
+                            std::swap(va, vb);
+                        }
+                        const DomKey k{static_cast<uint8_t>(ins.op), static_cast<uint8_t>(ins.type),
+                                       ca, cb, va, vb};
+                        const uint32_t cur_bb = inst_bb[i];
+                        bool matched = false;
+                        auto it = seen.find(k);
+                        if (it != seen.end()) {
+                            for (const auto& [def_id, def_i] : it->second) {
+                                if (dominates(inst_bb[def_i], cur_bb) &&
+                                    (i - def_i) <= 192u &&
+                                    op_unmutated_between(oa, def_i, i) &&
+                                    op_unmutated_between(ob, def_i, i)) {
+                                    copy_map[ins.id] = def_id;
+                                    ins.op = Op::Mov;
+                                    ins.operands = {def_id};
+                                    ins.aux_id = 0u;
+                                    any_cse = true;
+                                    matched = true;
+                                    break;
+                                }
+                            }
+                        }
+                        if (!matched) {
+                            seen[k].push_back({ins.id, i});
+                        }
+                    }
+                    if (!any_cse) break;
+                }
+            }
+        }
+    }
+}
+
+/// Moves values that are live but idle where registers run out to private memory: every definition
+/// stores, every use loads. `target` is the pressure to stay under, in half registers (the file holds
+/// 384). The spill blocks of all threads follow the private-array blocks of all threads. Returns false
+/// when there is nothing left to spill or the frame would outgrow the load/store offset field.
+bool spill_to_private_memory_pass(SnapFunction& fn, uint32_t target) {
+    if (fn.private_memory == PrivateMemory::Registers || !fn.outlined_helpers.empty()) return false;
+    // Load/store offset fields stop at 4095: farther slots get their address computed first. Threadgroup
+    // memory holds at most 32 KiB for all threads, so the runtime only picks it for small frames anyway.
+    constexpr uint32_t kMaxSpillBytes = 65536u;
+    constexpr uint32_t kMaxImmOffset = 4000u;
+    uint32_t next_id = 1u;
+    for (const Inst& ins : fn.insts) {
+        next_id = std::max({next_id, ins.id + 1u, ins.aux_id + 1u});
+        for (uint32_t d : ins.vector_defs) next_id = std::max(next_id, d + 1u);
+        next_id = std::max(next_id, ins.vector_def4 + 1u);
+    }
+    std::unordered_map<uint32_t, uint32_t> slot_of; // spilled value -> byte offset
+    std::unordered_map<uint32_t, ValueType> spill_type;
+    uint32_t base_id = 0u, spill_bytes = 0u;
+    const auto def_of = [](const Inst& i) -> uint32_t {
+        if (i.op == Op::Mov && i.aux_id != 0u) return i.aux_id;
+        switch (i.op) {
+            case Op::Label: case Op::Branch: case Op::CondBranch: case Op::Return: return 0u;
+            default: return i.type == ValueType::Void ? 0u : i.id;
+        }
+    };
+    const auto weight = [](ValueType t) -> uint32_t {
+        return t == ValueType::Ptr64 ? 4u : (is_half_type(t) ? 1u : 2u);
+    };
+    // Every value an instruction defines: its result, and for multi-lane instructions (texture
+    // fetches, vector loads) each lane, which lives on its own and can be spilled on its own.
+    const auto for_defs = [&](const Inst& ins, auto&& f) {
+        const uint32_t d = def_of(ins);
+        if (d != 0u) f(d);
+        if (!has_multi_def_lanes(ins)) return;
+        for (uint32_t l : ins.vector_defs) if (l != 0u && l != d) f(l);
+        if (ins.vector_def4 != 0u && ins.vector_def4 != d) f(ins.vector_def4);
+    };
+    // Lanes that cannot be stored on their own: mixed-type results (ray intersection) and 64-bit atomics.
+    const auto lanes_fixed = [](const Inst& ins) {
+        return ins.op == Op::RayIntersect ||
+               (is_atomic_op(ins.op) && ins.subop == static_cast<uint8_t>(AtomicTypeMode::U64));
+    };
+    // Half registers are their own limit (48 half vec4, sharing storage with the low full registers): a
+    // weighted total under `target` can still hold more half values than hr0..hr47 do.
+    const uint32_t half_target = target / 2u;
+
+    for (int round = 0; round < 48; ++round) {
+        std::erase_if(fn.insts, [](const Inst& i) { return i.dead; });
+        const size_t n = fn.insts.size();
+        // Values: dense index, type, spillable?
+        std::vector<uint32_t> index(next_id, UINT32_MAX), ids;
+        std::vector<ValueType> types;
+        std::vector<uint8_t> fixed;
+        std::unordered_set<uint32_t> lanes; // lanes that must stay in registers
+        for (const Inst& ins : fn.insts) {
+            if (!has_multi_def_lanes(ins) || !lanes_fixed(ins)) continue;
+            lanes.insert(ins.id);
+            for (uint32_t d : ins.vector_defs) if (d != 0u) lanes.insert(d);
+            if (ins.vector_def4 != 0u) lanes.insert(ins.vector_def4);
+        }
+        std::unordered_map<uint32_t, const Inst*> const_def; // constants: rebuilt at each use, not stored
+        std::unordered_map<uint32_t, uint32_t> def_count;
+        for (const Inst& ins : fn.insts) for_defs(ins, [&](uint32_t d) { ++def_count[d]; });
+        const auto single = [&](uint32_t v) { const auto it = def_count.find(v); return it != def_count.end() && it->second == 1u; };
+        // Addresses base + immediate (2328 of 2440 live pointers in MPS conv2d_a18) are rebuilt at each use
+        // like constants; their base must be defined once (and be rebuildable or kept itself).
+        std::unordered_map<uint32_t, const Inst*> ptr_remat;
+        for (const Inst& ins : fn.insts) {
+            if (ins.dead || ins.op != Op::PtrAddImm || ins.operands.size() != 1u || !single(ins.id) || !single(ins.operands[0])) continue;
+            ptr_remat[ins.id] = &ins;
+        }
+        for (const Inst& ins : fn.insts) {
+            const uint32_t d0 = def_of(ins);
+            if (d0 != 0u && (ins.op == Op::ConstU32 || ins.op == Op::ConstF16 || ins.op == Op::ConstF32) && d0 == ins.id) {
+                const_def[d0] = &ins;
+            }
+            for_defs(ins, [&](uint32_t d) {
+                if (d >= index.size()) return;
+                if (index[d] == UINT32_MAX) {
+                    index[d] = static_cast<uint32_t>(ids.size());
+                    ids.push_back(d);
+                    types.push_back(ins.type);
+                    fixed.push_back(0u);
+                }
+                const uint32_t v = index[d];
+                if ((ins.type == ValueType::Ptr64 && ptr_remat.count(d) == 0u) || ins.op == Op::Param ||
+                    ins.op == Op::SysValue || lanes.count(d) != 0u || types[v] != ins.type) {
+                    fixed[v] = 1u;
+                }
+            });
+        }
+        const size_t nv = ids.size(), words = (nv + 63u) / 64u;
+        if (nv == 0u) return false;
+        // Blocks.
+        std::vector<size_t> starts;
+        std::unordered_map<uint32_t, size_t> block_of_label;
+        for (size_t i = 0u; i < n; ++i) {
+            const bool after_jump = i > 0u && (fn.insts[i - 1u].op == Op::Branch || fn.insts[i - 1u].op == Op::CondBranch ||
+                                               fn.insts[i - 1u].op == Op::Return);
+            if (i == 0u || fn.insts[i].op == Op::Label || after_jump) starts.push_back(i);
+            if (fn.insts[i].op == Op::Label) block_of_label[fn.insts[i].aux_id] = starts.size() - 1u;
+        }
+        const size_t nb = starts.size();
+        std::vector<uint32_t> depth(n + 1u, 0u);
+        std::vector<std::vector<size_t>> succ(nb);
+        for (size_t b = 0u; b < nb; ++b) {
+            const size_t end = (b + 1u < nb) ? starts[b + 1u] : n;
+            const Inst& last = fn.insts[end - 1u];
+            const auto jump = [&](uint32_t label) {
+                const auto it = block_of_label.find(label);
+                if (it == block_of_label.end()) return;
+                succ[b].push_back(it->second);
+                if (starts[it->second] < end) {
+                    for (size_t i = starts[it->second]; i < end; ++i) ++depth[i];
+                }
+            };
+            if (last.op == Op::Branch) jump(last.aux_id);
+            else if (last.op == Op::CondBranch) { jump(last.param_index); jump(last.aux_id); }
+            else if (last.op != Op::Return && b + 1u < nb) succ[b].push_back(b + 1u);
+        }
+        const auto used = [&](const Inst& ins, auto&& f) {
+            for (uint32_t o : ins.operands) if (o < index.size() && index[o] != UINT32_MAX) f(index[o]);
+        };
+        std::vector<uint64_t> gen(nb * words), kill(nb * words), in(nb * words), out(nb * words);
+        for (size_t b = 0u; b < nb; ++b) {
+            const size_t end = (b + 1u < nb) ? starts[b + 1u] : n;
+            for (size_t i = end; i-- > starts[b];) {
+                for_defs(fn.insts[i], [&](uint32_t d) {
+                    if (d >= index.size() || index[d] == UINT32_MAX) return;
+                    kill[b * words + index[d] / 64u] |= 1ull << (index[d] % 64u);
+                    gen[b * words + index[d] / 64u] &= ~(1ull << (index[d] % 64u));
+                });
+                used(fn.insts[i], [&](uint32_t v) { gen[b * words + v / 64u] |= 1ull << (v % 64u); });
+            }
+        }
+        for (bool changed = true; changed;) {
+            changed = false;
+            for (size_t b = nb; b-- > 0u;) {
+                for (size_t w = 0u; w < words; ++w) {
+                    uint64_t o = 0ull;
+                    for (size_t s : succ[b]) o |= in[s * words + w];
+                    out[b * words + w] = o;
+                    const uint64_t i2 = gen[b * words + w] | (o & ~kill[b * words + w]);
+                    if (i2 != in[b * words + w]) { in[b * words + w] = i2; changed = true; }
+                }
+            }
+        }
+        // Pressure at every instruction, how long each value is live, how much its uses cost.
+        std::vector<uint64_t> live(words);
+        std::vector<uint32_t> span(nv, 0u);
+        std::vector<double> cost(nv, 1.0);
+        uint32_t peak = 0u, peak_half = 0u;
+        for (size_t b = 0u; b < nb; ++b) {
+            const size_t end = (b + 1u < nb) ? starts[b + 1u] : n;
+            std::copy_n(out.begin() + static_cast<ptrdiff_t>(b * words), words, live.begin());
+            for (size_t i = end; i-- > starts[b];) {
+                uint32_t p = 0u, ph = 0u;
+                for (size_t w = 0u; w < words; ++w) {
+                    for (uint64_t m = live[w]; m != 0ull; m &= m - 1ull) {
+                        const uint32_t v = static_cast<uint32_t>(w * 64u) + static_cast<uint32_t>(std::countr_zero(m));
+                        p += weight(types[v]);
+                        if (is_half_type(types[v])) ++ph;
+                        ++span[v];
+                    }
+                }
+                peak = std::max(peak, p);
+                peak_half = std::max(peak_half, ph);
+                const double c = std::pow(8.0, std::min(depth[i], 4u));
+                for_defs(fn.insts[i], [&](uint32_t d) {
+                    if (d >= index.size() || index[d] == UINT32_MAX) return;
+                    live[index[d] / 64u] &= ~(1ull << (index[d] % 64u));
+                    cost[index[d]] += c;
+                });
+                used(fn.insts[i], [&](uint32_t v) {
+                    live[v / 64u] |= 1ull << (v % 64u);
+                    cost[v] += c;
+                });
+            }
+        }
+        if (peak <= target && peak_half <= half_target) {
+            fn.private_mem_bytes += (spill_bytes + 15u) & ~15u;
+            if (spill_bytes == 0u) return false;
+            // The spill block's address: base + threads * array bytes + thread * spill bytes.
+            const bool buffer = fn.private_memory == PrivateMemory::Device;
+            const uint32_t array_bytes = fn.private_mem_bytes - ((spill_bytes + 15u) & ~15u);
+            std::vector<Inst> pre;
+            const auto emit = [&](Op op, ValueType ty) -> Inst& {
+                Inst i{};
+                i.id = next_id++;
+                i.op = op;
+                i.type = ty;
+                pre.push_back(std::move(i));
+                return pre.back();
+            };
+            const auto sysval = [&](SysValueKind k) { Inst& i = emit(Op::SysValue, ValueType::U32); i.sysval = k; return i.id; };
+            const auto constant = [&](uint32_t v) { Inst& i = emit(Op::ConstU32, ValueType::U32); i.imm_bits = v; return i.id; };
+            const auto op2 = [&](Op op, uint32_t x, uint32_t y) { Inst& i = emit(op, ValueType::U32); i.operands = {x, y}; return i.id; };
+            uint32_t thread = 0u, threads = 0u;
+            if (buffer) {
+                thread = sysval(SysValueKind::PrivateThreadIndex);
+                threads = sysval(SysValueKind::PrivateThreadCount);
+            } else {
+                thread = sysval(SysValueKind::LocalIndex);
+                const uint32_t lx = sysval(SysValueKind::LocalSizeX), ly = sysval(SysValueKind::LocalSizeY), lz = sysval(SysValueKind::LocalSizeZ);
+                threads = op2(Op::IMul, op2(Op::IMul, lx, ly), lz);
+            }
+            const uint32_t skip = op2(Op::IMul, threads, constant(array_bytes));
+            const uint32_t mine = op2(Op::IMul, thread, constant((spill_bytes + 15u) & ~15u));
+            const uint32_t off = op2(Op::IAdd, skip, mine);
+            uint32_t mem = 0u;
+            {
+                Inst& i = emit(Op::SysValue, buffer ? ValueType::Ptr64 : ValueType::U32);
+                i.sysval = buffer ? SysValueKind::PrivateMemPtr : SysValueKind::PrivateMemBase;
+                mem = i.id;
+            }
+            Inst& addr = emit(buffer ? Op::PtrAdd : Op::IAdd, buffer ? ValueType::Ptr64 : ValueType::U32);
+            addr.id = base_id;
+            addr.operands = {mem, off};
+            size_t at = 0u;
+            while (at < n && (fn.insts[at].op == Op::Param || fn.insts[at].op == Op::SysValue ||
+                              fn.insts[at].op == Op::ConstU32)) {
+                ++at;
+            }
+            fn.insts.insert(fn.insts.begin() + static_cast<ptrdiff_t>(at), std::make_move_iterator(pre.begin()),
+                            std::make_move_iterator(pre.end()));
+            return true;
+        }
+        // Walk the program again and, wherever more than `target` is live, pick values live there that
+        // are not touched there: constants first (rebuilt at each use), then the longest idle per access.
+        std::vector<uint32_t> order;
+        for (uint32_t v = 0u; v < nv; ++v) {
+            if (fixed[v] == 0u && slot_of.count(ids[v]) == 0u) order.push_back(v);
+        }
+        std::sort(order.begin(), order.end(), [&](uint32_t a, uint32_t b) {
+            const bool ka = const_def.count(ids[a]) != 0u || ptr_remat.count(ids[a]) != 0u;
+            const bool kb = const_def.count(ids[b]) != 0u || ptr_remat.count(ids[b]) != 0u;
+            if (ka != kb) return ka;
+            const double sa = span[a] * weight(types[a]) / cost[a], sb = span[b] * weight(types[b]) / cost[b];
+            return sa != sb ? sa > sb : a < b;
+        });
+        // Precompute rank[v] = position in `order` (smaller rank = higher spill priority)
+        // and use flat timestamp array + live-set iteration instead of O(nv) scan + heap hash set!
+        std::vector<uint32_t> rank(nv, nv);
+        for (uint32_t ri = 0u; ri < static_cast<uint32_t>(order.size()); ++ri) {
+            rank[order[ri]] = ri;
+        }
+        std::vector<uint8_t> chosen(nv, 0u);
+        std::vector<uint32_t> here_stamp(nv, 0u);
+        uint32_t cur_stamp = 0u;
+        std::vector<uint32_t> cand;
+        std::vector<uint32_t> live_cands;
+        live_cands.reserve(128u);
+        for (size_t b = 0u; b < nb; ++b) {
+            const size_t end = (b + 1u < nb) ? starts[b + 1u] : n;
+            std::copy_n(out.begin() + static_cast<ptrdiff_t>(b * words), words, live.begin());
+            uint32_t p = 0u, ph = 0u;
+            for (size_t w = 0u; w < words; ++w) {
+                for (uint64_t m = live[w]; m != 0ull; m &= m - 1ull) {
+                    const uint32_t v = static_cast<uint32_t>(w * 64u) + static_cast<uint32_t>(std::countr_zero(m));
+                    if (chosen[v] != 0u) continue;
+                    p += weight(types[v]);
+                    if (is_half_type(types[v])) ++ph;
+                }
+            }
+            for (size_t i = end; i-- > starts[b];) {
+                if (p > target || ph > half_target) {
+                    ++cur_stamp;
+                    used(fn.insts[i], [&](uint32_t v) { here_stamp[v] = cur_stamp; });
+                    for_defs(fn.insts[i], [&](uint32_t dv) {
+                        if (dv < index.size() && index[dv] != UINT32_MAX) {
+                            here_stamp[index[dv]] = cur_stamp;
+                        }
+                    });
+                    live_cands.clear();
+                    for (size_t w = 0u; w < words; ++w) {
+                        for (uint64_t m = live[w]; m != 0ull; m &= m - 1ull) {
+                            const uint32_t v = static_cast<uint32_t>(w * 64u) +
+                                               static_cast<uint32_t>(std::countr_zero(m));
+                            if (chosen[v] == 0u && here_stamp[v] != cur_stamp && rank[v] < nv) {
+                                live_cands.push_back(v);
+                            }
+                        }
+                    }
+                    std::sort(live_cands.begin(), live_cands.end(),
+                              [&](uint32_t a, uint32_t b) { return rank[a] < rank[b]; });
+                    for (uint32_t v : live_cands) {
+                        if (p <= target && ph <= half_target) break;
+                        const bool half = is_half_type(types[v]);
+                        if (p <= target && !half) continue;
+                        chosen[v] = 1u;
+                        cand.push_back(v);
+                        p -= weight(types[v]);
+                        if (half) --ph;
+                    }
+                }
+                for_defs(fn.insts[i], [&](uint32_t d) {
+                    if (d < index.size() && index[d] != UINT32_MAX) {
+                        const uint32_t v = index[d];
+                        const uint64_t bit = 1ull << (v & 63u);
+                        if ((live[v >> 6u] & bit) != 0ull) {
+                            live[v >> 6u] &= ~bit;
+                            if (chosen[v] == 0u) {
+                                p -= weight(types[v]);
+                                if (is_half_type(types[v])) --ph;
+                            }
+                        }
+                    }
+                });
+                used(fn.insts[i], [&](uint32_t v) {
+                    const uint64_t bit = 1ull << (v & 63u);
+                    if ((live[v >> 6u] & bit) == 0ull) {
+                        live[v >> 6u] |= bit;
+                        if (chosen[v] == 0u) {
+                            p += weight(types[v]);
+                            if (is_half_type(types[v])) ++ph;
+                        }
+                    }
+                });
+            }
+        }
+        if (cand.empty()) return false;
+        if (base_id == 0u) base_id = next_id++;
+        std::unordered_set<uint32_t> now;
+        std::unordered_map<uint32_t, Inst> remat; // constant value -> its definition, copied before each use
+        for (uint32_t v : cand) {
+            if (auto k = const_def.find(ids[v]); k != const_def.end()) {
+                remat[ids[v]] = *k->second;
+            } else if (auto pk = ptr_remat.find(ids[v]); pk != ptr_remat.end()) {
+                remat[ids[v]] = *pk->second;
+            } else {
+                if (spill_bytes + 4u > kMaxSpillBytes) return false;
+                slot_of[ids[v]] = spill_bytes;
+                spill_type[ids[v]] = types[v];
+                spill_bytes += 4u;
+            }
+            now.insert(ids[v]);
+        }
+        const bool buffer = fn.private_memory == PrivateMemory::Device;
+        std::vector<Inst> res;
+        res.reserve(n + now.size() * 4u);
+        // Address for a slot beyond what the instruction's offset field holds.
+        const auto slot_base = [&](uint32_t& slot, uint32_t limit) -> uint32_t {
+            if (slot <= limit) return base_id;
+            if (buffer) {
+                Inst pa{};
+                pa.id = next_id++;
+                pa.op = Op::PtrAddImm;
+                pa.type = ValueType::Ptr64;
+                pa.operands = {base_id};
+                pa.offset_bytes = static_cast<int32_t>(slot);
+                slot = 0u;
+                const uint32_t id = pa.id;
+                res.push_back(std::move(pa));
+                return id;
+            }
+            Inst c{};
+            c.id = next_id++;
+            c.op = Op::ConstU32;
+            c.type = ValueType::U32;
+            c.imm_bits = slot;
+            const uint32_t cid = c.id;
+            res.push_back(std::move(c));
+            Inst add{};
+            add.id = next_id++;
+            add.op = Op::IAdd;
+            add.type = ValueType::U32;
+            add.operands = {base_id, cid};
+            slot = 0u;
+            const uint32_t id = add.id;
+            res.push_back(std::move(add));
+            return id;
+        };
+        const auto store = [&](uint32_t value, uint32_t slot) {
+            // stg.imm's signed byte-offset field is 8-bit (-128..+127) on A750 silicon; stl.imm is 13-bit.
+            const uint32_t to = slot_base(slot, buffer ? 124u : kMaxImmOffset);
+            Inst st{};
+            st.id = next_id++;
+            st.op = buffer ? Op::StoreGlobal : Op::StoreLocal;
+            st.type = ValueType::Void;
+            st.operands = {to, value};
+            st.offset_bytes = static_cast<int32_t>(slot);
+            res.push_back(std::move(st));
+        };
+        // Spilled lanes of the last multi-lane instruction: stored once its unpack movs (a Mov per lane
+        // carrying the lane's own id, bundled with the instruction) are behind, not between them.
+        std::vector<uint32_t> pending_lanes;
+        std::unordered_set<uint32_t> bundle_lanes;
+        const auto flush_lanes = [&]() {
+            for (uint32_t l : pending_lanes) store(l, slot_of[l]);
+            pending_lanes.clear();
+            bundle_lanes.clear();
+        };
+        for (Inst& ins : fn.insts) {
+            const bool unpack = ins.op == Op::Mov && ins.aux_id == 0u && bundle_lanes.count(ins.id) != 0u;
+            if (!unpack) flush_lanes();
+            if (unpack) {
+                res.push_back(std::move(ins)); // keeps its id: it is how the lane gets its value
+                continue;
+            }
+            if (remat.count(def_of(ins)) != 0u && def_of(ins) == ins.id) continue; // every use has its own copy
+            std::unordered_map<uint32_t, uint32_t> loaded;
+            // A rebuilt value's own operands may be rebuilt (or spilled) values too: an address built on
+            // an address chosen in the same round.
+            const auto rebuild = [&](auto&& self, uint32_t v) -> uint32_t {
+                auto [it, fresh] = loaded.emplace(v, 0u);
+                if (!fresh) return it->second;
+                Inst c = remat[v];
+                for (uint32_t& co : c.operands) {
+                    if (now.count(co) == 0u) continue;
+                    if (remat.count(co) != 0u) {
+                        co = self(self, co);
+                    } else {
+                        uint32_t slot = slot_of[co];
+                        const uint32_t from = slot_base(slot, kMaxImmOffset);
+                        Inst ld{};
+                        ld.id = next_id++;
+                        ld.op = buffer ? Op::LoadGlobal : Op::LoadLocal;
+                        ld.type = spill_type[co];
+                        ld.operands = {from};
+                        ld.offset_bytes = static_cast<int32_t>(slot);
+                        co = ld.id;
+                        res.push_back(std::move(ld));
+                    }
+                }
+                c.id = next_id++;
+                const uint32_t id = c.id;
+                res.push_back(std::move(c));
+                loaded[v] = id;
+                return id;
+            };
+            for (uint32_t& o : ins.operands) {
+                if (now.count(o) == 0u) continue;
+                if (remat.count(o) != 0u) {
+                    o = rebuild(rebuild, o);
+                    continue;
+                }
+                auto [it, fresh] = loaded.emplace(o, 0u);
+                if (fresh) {
+                    uint32_t slot = slot_of[o];
+                    const uint32_t from = slot_base(slot, kMaxImmOffset);
+                    Inst ld{};
+                    ld.id = next_id++;
+                    ld.op = buffer ? Op::LoadGlobal : Op::LoadLocal;
+                    ld.type = spill_type[o];
+                    ld.operands = {from};
+                    ld.offset_bytes = static_cast<int32_t>(slot);
+                    it->second = ld.id;
+                    res.push_back(std::move(ld));
+                }
+                o = it->second;
+            }
+            const uint32_t d = def_of(ins);
+            if (has_multi_def_lanes(ins)) {
+                // Lanes keep their ids (they occupy consecutive registers): each spilled one is stored
+                // right after the instruction, and its later uses load it back.
+                std::vector<uint32_t> spilled;
+                for_defs(ins, [&](uint32_t l) { if (now.count(l) != 0u && slot_of.count(l) != 0u) spilled.push_back(l); });
+                for (uint32_t l : ins.vector_defs) if (l != 0u) bundle_lanes.insert(l);
+                if (ins.vector_def4 != 0u) bundle_lanes.insert(ins.vector_def4);
+                res.push_back(std::move(ins));
+                pending_lanes = std::move(spilled);
+            } else if (d == 0u || now.count(d) == 0u) {
+                res.push_back(std::move(ins));
+            } else {
+                if (ins.op == Op::Mov) ins.aux_id = 0u; // one of several definitions: the slot joins them
+                ins.id = next_id++;
+                const uint32_t v = ins.id;
+                res.push_back(std::move(ins));
+                store(v, slot_of[d]);
+            }
+        }
+        flush_lanes();
+        fn.insts = std::move(res);
+    }
+    return false;
+}
+
+// Private memory in a device buffer is shared by the groups running at the same time rather than
+// sized for the whole grid: the buffer has a number of group slots, and each group takes a free one
+// for as long as it runs. Thread 0 claims a slot in the slot bitmap (atomic or, starting from a
+// place spread by the group id), passes its number on through threadgroup memory, and after a
+// barrier at the end, once every thread is done with it, gives it back (atomic and). A thread's
+// place in the buffer (PrivateThreadIndex) is then slot * threads per group + local index. No
+// batches, no waits between them, and indirect dispatches work (the grid size is not needed).
+void private_slot_pass(SnapFunction& fn) {
+    if (fn.private_memory != PrivateMemory::Device || fn.private_mem_bytes == 0u) return;
+    bool uses_index = false;
+    for (const Inst& ins : fn.insts) {
+        if (!ins.dead && ins.op == Op::SysValue && ins.sysval == SysValueKind::PrivateThreadIndex) uses_index = true;
+    }
+    if (!uses_index) return;
+    bool own_barrier = false;
+    for (const Inst& ins : fn.insts) own_barrier |= !ins.dead && ins.op == Op::Barrier;
+    uint32_t next_id = 1u, next_label = 1u;
+    for (const Inst& ins : fn.insts) {
+        next_id = std::max({next_id, ins.id + 1u, ins.aux_id + 1u, ins.vector_def4 + 1u});
+        for (uint32_t d : ins.vector_defs) next_id = std::max(next_id, d + 1u);
+        if (ins.op == Op::Label || ins.op == Op::Branch || ins.op == Op::CondBranch) {
+            next_label = std::max(next_label, ins.aux_id + 1u);
+            if (ins.op == Op::CondBranch) next_label = std::max(next_label, ins.param_index + 1u);
+        }
+    }
+    // Labels and values share no number space in SnapIR, but stay clear of both anyway.
+    next_label = std::max(next_label, next_id);
+    next_id = next_label + 16u;
+    std::vector<Inst> pro, epi;
+    const auto emit = [&](std::vector<Inst>& out, Op op, ValueType ty) -> Inst& {
+        Inst i{};
+        i.id = (ty == ValueType::Void) ? 0u : next_id++;
+        i.op = op;
+        i.type = ty;
+        out.push_back(std::move(i));
+        return out.back();
+    };
+    const auto sysval = [&](std::vector<Inst>& out, SysValueKind k, ValueType ty = ValueType::U32) {
+        Inst& i = emit(out, Op::SysValue, ty);
+        i.sysval = k;
+        return i.id;
+    };
+    const auto constant = [&](std::vector<Inst>& out, uint32_t v) {
+        Inst& i = emit(out, Op::ConstU32, ValueType::U32);
+        i.imm_bits = v;
+        return i.id;
+    };
+    const auto op2 = [&](std::vector<Inst>& out, Op op, uint32_t x, uint32_t y) {
+        Inst& i = emit(out, op, ValueType::U32);
+        i.operands = {x, y};
+        return i.id;
+    };
+    const auto label = [&](std::vector<Inst>& out, uint32_t l) { emit(out, Op::Label, ValueType::Void).aux_id = l; };
+    const auto branch = [&](std::vector<Inst>& out, uint32_t l) { emit(out, Op::Branch, ValueType::Void).aux_id = l; };
+    const auto cond_branch = [&](std::vector<Inst>& out, uint32_t c, uint32_t t, uint32_t f) {
+        Inst& b = emit(out, Op::CondBranch, ValueType::Void);
+        b.operands = {c};
+        b.param_index = t;
+        b.aux_id = f;
+    };
+    const auto cmp = [&](std::vector<Inst>& out, CmpPred p, uint32_t x, uint32_t y) {
+        Inst& c = emit(out, Op::ICmp, ValueType::U32);
+        c.comp = static_cast<uint8_t>(p);
+        c.flag = true; // unsigned
+        c.operands = {x, y};
+        return c.id;
+    };
+    const uint32_t l_claim = next_label++, l_try = next_label++, l_next = next_label++, l_got = next_label++,
+                   l_join = next_label++, l_exit = next_label++, l_give = next_label++, l_done = next_label++,
+                   l_body = next_label++;
+    // Prologue.
+    const uint32_t li = sysval(pro, SysValueKind::LocalIndex);
+    const uint32_t zero = constant(pro, 0u);
+    const uint32_t first = cmp(pro, CmpPred::Eq, li, zero);
+    const uint32_t mailbox = sysval(pro, SysValueKind::PrivateSlotMailbox);
+    const uint32_t map = sysval(pro, SysValueKind::PrivateSlotMap, ValueType::Ptr64);
+    const uint32_t count = sysval(pro, SysValueKind::PrivateSlotCount);
+    const uint32_t cur = next_id++; // the slot being tried (assigned in several places)
+    cond_branch(pro, first, l_claim, l_join);
+    label(pro, l_claim);
+    {
+        const uint32_t wx = sysval(pro, SysValueKind::WorkgroupIdX);
+        const uint32_t wy = sysval(pro, SysValueKind::WorkgroupIdY);
+        const uint32_t wz = sysval(pro, SysValueKind::WorkgroupIdZ);
+        const uint32_t h = op2(pro, Op::IAdd, op2(pro, Op::IAdd, wx, op2(pro, Op::IMul, wy, constant(pro, 7u))),
+                               op2(pro, Op::IMul, wz, constant(pro, 13u)));
+        const uint32_t start = op2(pro, Op::URem, h, count);
+        Inst& m = emit(pro, Op::Mov, ValueType::U32); // operands first: emit() may move the vector
+        m.aux_id = cur;
+        m.operands = {start};
+    }
+    branch(pro, l_try);
+    label(pro, l_try);
+    {
+        const uint32_t word = op2(pro, Op::Shr, cur, constant(pro, 5u));
+        const uint32_t bit = op2(pro, Op::Shl, constant(pro, 1u), op2(pro, Op::BitAnd, cur, constant(pro, 31u)));
+        const uint32_t byte_off = op2(pro, Op::IMul, word, constant(pro, 4u));
+        Inst& pa = emit(pro, Op::PtrAdd, ValueType::Ptr64);
+        pa.operands = {map, byte_off};
+        const uint32_t addr = pa.id;
+        Inst& at = emit(pro, Op::AtomicGlobal, ValueType::U32);
+        at.comp = 0x19u; // ir3::AtomicOp::Or: the old word comes back
+        at.subop = static_cast<uint8_t>(AtomicTypeMode::U32);
+        at.operands = {addr, bit};
+        const uint32_t old_word = at.id;
+        const uint32_t was_free = cmp(pro, CmpPred::Eq, op2(pro, Op::BitAnd, old_word, bit), zero);
+        cond_branch(pro, was_free, l_got, l_next);
+    }
+    label(pro, l_next);
+    {
+        const uint32_t nxt = op2(pro, Op::IAdd, cur, constant(pro, 1u));
+        const uint32_t wrap = cmp(pro, CmpPred::Ge, nxt, count);
+        Inst& sel = emit(pro, Op::Select, ValueType::U32);
+        sel.operands = {wrap, zero, nxt};
+        const uint32_t wrapped = sel.id;
+        Inst& m = emit(pro, Op::Mov, ValueType::U32);
+        m.aux_id = cur;
+        m.operands = {wrapped};
+    }
+    branch(pro, l_try);
+    label(pro, l_got);
+    {
+        Inst& st = emit(pro, Op::StoreLocal, ValueType::Void);
+        st.operands = {mailbox, cur};
+    }
+    branch(pro, l_join);
+    label(pro, l_join);
+    {
+        Inst& bar = emit(pro, Op::Barrier, ValueType::Void);
+        bar.flag = true;
+    }
+    // The slot stays in the mailbox (threadgroup memory nothing else uses) for the whole kernel:
+    // every use reads it again, so no register holds it (or the map address) from here to the end.
+    const auto read_slot = [&](std::vector<Inst>& out) {
+        const uint32_t mb = sysval(out, SysValueKind::PrivateSlotMailbox);
+        Inst& ld = emit(out, Op::LoadLocal, ValueType::U32);
+        ld.operands = {mb};
+        return ld.id;
+    };
+    // dispatchThreads with a grid that is not a whole number of groups: threads past the grid skip
+    // the kernel (code generation's own early exit is off once there is a barrier) but still reach
+    // the closing barrier. A kernel with barriers of its own keeps running them all, as before.
+    if (fn.uses_non_uniform_grid && !own_barrier) {
+        uint32_t oob = 0u;
+        const SysValueKind pos[3] = {SysValueKind::ThreadPosX, SysValueKind::ThreadPosY, SysValueKind::ThreadPosZ};
+        const SysValueKind size[3] = {SysValueKind::GridSizeX, SysValueKind::GridSizeY, SysValueKind::GridSizeZ};
+        for (uint32_t c = 0u; c < 3u; ++c) {
+            const uint32_t out_c = cmp(pro, CmpPred::Ge, sysval(pro, pos[c]), sysval(pro, size[c]));
+            oob = c == 0u ? out_c : op2(pro, Op::BitOr, oob, out_c);
+        }
+        cond_branch(pro, oob, l_exit, l_body);
+        label(pro, l_body);
+    }
+    // Epilogue: every thread arrives, then thread 0 frees the slot.
+    label(epi, l_exit);
+    {
+        Inst& bar = emit(epi, Op::Barrier, ValueType::Void);
+        bar.flag = true;
+    }
+    const uint32_t first_e = cmp(epi, CmpPred::Eq, sysval(epi, SysValueKind::LocalIndex), constant(epi, 0u));
+    cond_branch(epi, first_e, l_give, l_done);
+    label(epi, l_give);
+    {
+        const uint32_t slot = read_slot(epi);
+        const uint32_t map_e = sysval(epi, SysValueKind::PrivateSlotMap, ValueType::Ptr64);
+        const uint32_t word = op2(epi, Op::Shr, slot, constant(epi, 5u));
+        const uint32_t bit = op2(epi, Op::Shl, constant(epi, 1u), op2(epi, Op::BitAnd, slot, constant(epi, 31u)));
+        const uint32_t keep = op2(epi, Op::BitXor, bit, constant(epi, 0xffffffffu));
+        const uint32_t byte_off = op2(epi, Op::IMul, word, constant(epi, 4u));
+        Inst& pa = emit(epi, Op::PtrAdd, ValueType::Ptr64);
+        pa.operands = {map_e, byte_off};
+        const uint32_t addr = pa.id;
+        Inst& at = emit(epi, Op::AtomicGlobal, ValueType::Void);
+        at.comp = 0x18u; // ir3::AtomicOp::And
+        at.subop = static_cast<uint8_t>(AtomicTypeMode::U32);
+        at.operands = {addr, keep};
+    }
+    branch(epi, l_done);
+    label(epi, l_done);
+    emit(epi, Op::Return, ValueType::Void);
+    // Splice: prologue after the leading parameters, returns into the epilogue, PrivateThreadIndex lowered.
+    std::vector<Inst> out;
+    out.reserve(fn.insts.size() + pro.size() + epi.size());
+    size_t i = 0u;
+    while (i < fn.insts.size() && (fn.insts[i].dead || fn.insts[i].op == Op::Param)) out.push_back(fn.insts[i++]);
+    for (Inst& p : pro) out.push_back(std::move(p));
+    for (; i < fn.insts.size(); ++i) {
+        Inst ins = fn.insts[i];
+        if (!ins.dead && ins.op == Op::Return) {
+            Inst b{};
+            b.op = Op::Branch;
+            b.type = ValueType::Void;
+            b.aux_id = l_exit;
+            out.push_back(std::move(b));
+            continue;
+        }
+        if (!ins.dead && ins.op == Op::SysValue && ins.sysval == SysValueKind::PrivateThreadIndex) {
+            std::vector<Inst> at;
+            const uint32_t tpg = op2(at, Op::IMul,
+                                     op2(at, Op::IMul, sysval(at, SysValueKind::LocalSizeX),
+                                         sysval(at, SysValueKind::LocalSizeY)),
+                                     sysval(at, SysValueKind::LocalSizeZ));
+            const uint32_t slot_base = op2(at, Op::IMul, read_slot(at), tpg);
+            const uint32_t li_here = sysval(at, SysValueKind::LocalIndex);
+            for (Inst& a : at) out.push_back(std::move(a));
+            ins.op = Op::IAdd;
+            ins.sysval = SysValueKind::None;
+            ins.operands = {slot_base, li_here};
+            ins.type = ValueType::U32;
+        }
+        out.push_back(std::move(ins));
+    }
+    for (Inst& e : epi) out.push_back(std::move(e));
+    fn.insts = std::move(out);
 }
 
 bool has_side_effect(const Inst& ins,
@@ -1916,13 +3401,28 @@ void dce_pass(SnapFunction& fn) {
         for (size_t i = fn.insts.size(); i-- > 0u;) {
             Inst& ins = fn.insts[i];
             if (ins.dead) continue;
-            if (ins.op == Op::ColorFetch) {
+            if (ins.op == Op::ColorFetch || ins.op == Op::TexQueryEx) {
                 bool any_lane_used = false;
+                uint32_t unpack_uses_of_id = 0u;
                 for (uint32_t lid : ins.vector_defs) {
-                    if (lid != 0u && use_count[lid] > 0u) {
-                        any_lane_used = true;
-                        break;
+                    if (lid != 0u) {
+                        if (use_count[lid] > 0u) {
+                            any_lane_used = true;
+                            break;
+                        }
+                        if (lid != ins.id) {
+                            const uint32_t lidx = id_to_idx[lid];
+                            if (lidx != UINT32_MAX && !fn.insts[lidx].dead &&
+                                fn.insts[lidx].op == Op::Mov) {
+                                for (uint32_t mop : fn.insts[lidx].operands) {
+                                    if (mop == ins.id) ++unpack_uses_of_id;
+                                }
+                            }
+                        }
                     }
+                }
+                if (ins.op == Op::TexQueryEx && use_count[ins.id] > unpack_uses_of_id) {
+                    any_lane_used = true;
                 }
                 if (!any_lane_used) {
                     ins.dead = true;
@@ -2058,7 +3558,7 @@ uint32_t snapir_op_latency(Op op) noexcept {
 /// Pressure-aware intra-basic-block SSA list scheduler & Cat5 `sam` batcher.
 /// Only reorders pure SSA instructions between side-effect/CFG/PHI barriers while keeping
 /// texture ops atomically paired with their vector_defs Mov unpackers.
-void schedule_snapir_pass(SnapFunction& fn) {
+void schedule_snapir_pass(SnapFunction& fn, bool tight_pressure = false) {
     static const bool sched_disabled = []() noexcept {
         const char* v = std::getenv("SNAPMETAL_NO_SCHED");
         return v && v[0] == '1';
@@ -2214,14 +3714,33 @@ void schedule_snapir_pass(SnapFunction& fn) {
         std::vector<uint32_t> order;
         order.reserve(nodes.size());
         std::vector<uint32_t> rem_succ_uses = live_out_uses;
+        std::vector<int32_t> node_reg_units(nodes.size(), 0);
+        for (uint32_t i = 0u; i < nodes.size(); ++i) {
+            if (nodes[i].is_const_or_param) {
+                node_reg_units[i] = 0;
+            } else {
+                const Inst& ni = fn.insts[nodes[i].inst_indices[0]];
+                const int32_t per_lane = is_half_type(ni.type) ? 1 : 2;
+                node_reg_units[i] = nodes[i].is_tex ? (per_lane * 4) : per_lane;
+            }
+        }
+        int32_t live_reg_units = 0; // active region-local register units (half=1, full=2)
+        // Pressure threshold tuned for FD750 THREAD128 6-wave occupancy cliff (8 full vec4 = 64 half-units):
+        // stay latency-driven while local pressure is low, and actively drain live values once local
+        // pressure crosses 24..32 half-units so Liquid Glass & game shaders hold 6 waves/SP instead of 4!
+        const int32_t soft_pressure_units =
+            tight_pressure ? 6 : ((fn.insts.size() > 300u) ? 20 : 28);
+        const int32_t hard_pressure_units =
+            tight_pressure ? 12 : ((fn.insts.size() > 300u) ? 30 : 40);
         uint32_t cur_cyc = 0u;
         uint32_t inflight_tex = 0u;
         uint32_t inflight_sfu = 0u;
         std::vector<uint32_t> active_tex_nodes;
         std::vector<uint32_t> active_sfu_nodes;
         const uint32_t max_inflight_tex =
-            (region_tex_count >= 6u && nodes.size() <= 420u) ? 8u
-            : ((fn.insts.size() > 120u) ? 3u : 4u);
+            tight_pressure ? 2u
+                           : ((region_tex_count >= 6u && nodes.size() <= 420u) ? 8u
+                              : ((fn.insts.size() > 120u) ? 3u : 4u));
 
         while (!ready.empty()) {
             // Retire inflight tex/sfu nodes whose consumers have all been scheduled.
@@ -2253,25 +3772,42 @@ void schedule_snapir_pass(SnapFunction& fn) {
                     score -= static_cast<int64_t>(nd.earliest_cyc - cur_cyc) * 25;
                 }
                 // Batch concurrent texture ops to collapse (sy) stalls without blowing RA or THREAD128.
+                const bool high_pressure = (live_reg_units >= hard_pressure_units);
                 if (nd.is_tex) {
-                    score += (inflight_tex < max_inflight_tex) ? 210 : -120;
+                    const uint32_t eff_max_tex = high_pressure ? 2u : max_inflight_tex;
+                    score += (inflight_tex < eff_max_tex) ? 210 : -160;
                 }
                 // Batch concurrent Cat4 SFU ops (rcp/rsq/sqrt/exp2/log2) to collapse (ss) stalls!
                 if (nd.is_sfu) {
-                    score += (inflight_sfu < 4u) ? 140 : -80;
+                    const uint32_t eff_max_sfu = high_pressure ? 2u : 4u;
+                    score += (inflight_sfu < eff_max_sfu) ? 140 : -110;
                 }
                 // Lift Cat1/Cat2 feeders of async Cat4/Cat5 ops early to hide 6-cycle ALU->SFU/TEX latency!
-                if (nd.feeds_async && !nd.is_const_or_param) {
+                if (nd.feeds_async && !nd.is_const_or_param && !high_pressure) {
                     score += 35;
                 }
-                // Reward instructions that kill last uses of active nodes (reduces live register pressure!),
-                // but avoid pulling tex consumers ahead while still building a blur texture batch.
-                const int64_t tex_kill_bonus = (inflight_tex < max_inflight_tex && region_tex_count >= 6u) ? 25 : 90;
+                // Compute net live-register delta for pressure-aware scheduling.
+                int32_t killed_units = 0;
+                const int64_t tex_kill_bonus = (inflight_tex < max_inflight_tex && region_tex_count >= 6u && !high_pressure) ? 25 : 90;
+                if (++mark_gen == 0u) {
+                    std::fill(pred_mark.begin(), pred_mark.end(), 0u);
+                    mark_gen = 1u;
+                }
                 for (uint32_t op_id : nd.uses) {
                     const uint32_t pn = def_to_node[op_id];
-                    if (pn != UINT32_MAX && rem_succ_uses[pn] == 1u) {
-                        score += nodes[pn].is_tex ? tex_kill_bonus : (nodes[pn].is_sfu ? 55 : 35);
+                    if (pn != UINT32_MAX && pred_mark[pn] != mark_gen) {
+                        pred_mark[pn] = mark_gen;
+                        if (rem_succ_uses[pn] == 1u) {
+                            score += nodes[pn].is_tex ? tex_kill_bonus : (nodes[pn].is_sfu ? 55 : 35);
+                            killed_units += node_reg_units[pn];
+                        }
                     }
+                }
+                const int32_t own_u = (rem_succ_uses[nid] > 0u) ? node_reg_units[nid] : 0;
+                const int32_t delta_u = own_u - killed_units;
+                if (live_reg_units >= soft_pressure_units) {
+                    const int64_t scale = high_pressure ? 70 : 35;
+                    score -= static_cast<int64_t>(delta_u) * scale;
                 }
                 // Break ties by critical path height, then original order.
                 score += static_cast<int64_t>(nd.height) * 4;
@@ -2289,6 +3825,7 @@ void schedule_snapir_pass(SnapFunction& fn) {
             cur_cyc = std::max(cur_cyc, pnd.earliest_cyc) + (pnd.is_const_or_param ? 0u : 1u);
             if (pnd.is_tex) active_tex_nodes.push_back(pick);
             if (pnd.is_sfu) active_sfu_nodes.push_back(pick);
+            if (rem_succ_uses[pick] > 0u) live_reg_units += node_reg_units[pick];
 
             if (++mark_gen == 0u) {
                 std::fill(pred_mark.begin(), pred_mark.end(), 0u);
@@ -2298,7 +3835,12 @@ void schedule_snapir_pass(SnapFunction& fn) {
                 const uint32_t pn = def_to_node[op_id];
                 if (pn != UINT32_MAX && pred_mark[pn] != mark_gen) {
                     pred_mark[pn] = mark_gen;
-                    if (rem_succ_uses[pn] > 0u) --rem_succ_uses[pn];
+                    if (rem_succ_uses[pn] > 0u) {
+                        --rem_succ_uses[pn];
+                        if (rem_succ_uses[pn] == 0u) {
+                            live_reg_units = std::max<int32_t>(0, live_reg_units - node_reg_units[pn]);
+                        }
+                    }
                 }
             }
             for (uint32_t s : pnd.succs) {
@@ -2492,7 +4034,27 @@ std::optional<ir3::Reg> find_half_vec4(const RegMask& busy) noexcept {
     return std::nullopt;
 }
 
-std::optional<ir3::Reg> find_full_scalar(const RegMask& busy, bool prefer_high) noexcept {
+std::optional<ir3::Reg> find_full_scalar(const RegMask& busy,
+                                         bool prefer_high,
+                                         bool reserve_low_for_half = false) noexcept {
+    if (reserve_low_for_half) {
+        // Prioritize r24..r47 (disjoint from hr0..hr47 under MERGEDREGS=1).
+        for (uint32_t f = 96u; f < 192u; ++f) {
+            if (!busy.test_range(f * 2u, 2u)) {
+                return ir3::make_full_reg(static_cast<uint8_t>(f >> 2u),
+                                          static_cast<uint8_t>(f & 0x3u));
+            }
+        }
+        // Pack downward from r23 toward r0 so lowest hr registers stay free longest.
+        for (int f = 95; f >= 0; --f) {
+            const uint32_t uf = static_cast<uint32_t>(f);
+            if (!busy.test_range(uf * 2u, 2u)) {
+                return ir3::make_full_reg(static_cast<uint8_t>(uf >> 2u),
+                                          static_cast<uint8_t>(uf & 0x3u));
+            }
+        }
+        return std::nullopt;
+    }
     if (prefer_high) {
         // 1. Prefer r12..r23 (stays above low hr regs while keeping footprint <= 24 for THREAD128).
         for (uint32_t f = 48u; f < 96u; ++f) {
@@ -2527,15 +4089,28 @@ std::optional<ir3::Reg> find_full_scalar(const RegMask& busy, bool prefer_high) 
     return std::nullopt;
 }
 
-std::optional<std::pair<ir3::Reg, ir3::Reg>> find_full_vec2_in_cap(const RegMask& busy,
-                                                                   bool prefer_high,
-                                                                   uint32_t cap_vec4) noexcept {
+std::optional<std::pair<ir3::Reg, ir3::Reg>> find_full_vec2_in_cap(
+    const RegMask& busy,
+    bool prefer_high,
+    uint32_t cap_vec4,
+    bool reserve_low_for_half = false) noexcept {
     const uint32_t q_cap = std::min<uint32_t>(96u, cap_vec4 * 2u);
     auto make_pair = [](uint32_t q) -> std::pair<ir3::Reg, ir3::Reg> {
         const uint8_t p = static_cast<uint8_t>(q >> 1u);
         const uint8_t c0 = static_cast<uint8_t>((q & 1u) * 2u);
         return {ir3::make_full_reg(p, c0), ir3::make_full_reg(p, static_cast<uint8_t>(c0 + 1u))};
     };
+    if (reserve_low_for_half) {
+        for (uint32_t q = 48u; q < q_cap; ++q) {
+            if (!busy.test_range(q * 4u, 4u)) return make_pair(q);
+        }
+        const int lo_start = static_cast<int>(std::min<uint32_t>(48u, q_cap)) - 1;
+        for (int q = lo_start; q >= 0; --q) {
+            const uint32_t uq = static_cast<uint32_t>(q);
+            if (!busy.test_range(uq * 4u, 4u)) return make_pair(uq);
+        }
+        return std::nullopt;
+    }
     if (prefer_high) {
         const uint32_t hi_end = std::min<uint32_t>(48u, q_cap);
         for (uint32_t q = 24u; q < hi_end; ++q) {
@@ -2557,12 +4132,28 @@ std::optional<std::pair<ir3::Reg, ir3::Reg>> find_full_vec2_in_cap(const RegMask
     return std::nullopt;
 }
 
-std::optional<std::pair<ir3::Reg, ir3::Reg>> find_full_vec2(const RegMask& busy,
-                                                            bool prefer_high) noexcept {
-    return find_full_vec2_in_cap(busy, prefer_high, 48u);
+std::optional<std::pair<ir3::Reg, ir3::Reg>> find_full_vec2(
+    const RegMask& busy,
+    bool prefer_high,
+    bool reserve_low_for_half = false) noexcept {
+    return find_full_vec2_in_cap(busy, prefer_high, 48u, reserve_low_for_half);
 }
 
-std::optional<ir3::Reg> find_full_vec4(const RegMask& busy, bool prefer_high) noexcept {
+std::optional<ir3::Reg> find_full_vec4(const RegMask& busy,
+                                       bool prefer_high,
+                                       bool reserve_low_for_half = false) noexcept {
+    if (reserve_low_for_half) {
+        for (uint32_t p = 24u; p < 48u; ++p) {
+            if (!busy.test_range(p * 8u, 8u)) return ir3::make_full_reg(static_cast<uint8_t>(p), 0u);
+        }
+        for (int p = 23; p >= 0; --p) {
+            const uint32_t up = static_cast<uint32_t>(p);
+            if (!busy.test_range(up * 8u, 8u)) {
+                return ir3::make_full_reg(static_cast<uint8_t>(up), 0u);
+            }
+        }
+        return std::nullopt;
+    }
     if (prefer_high) {
         for (uint32_t p = 12u; p < 24u; ++p) {
             if (!busy.test_range(p * 8u, 8u)) return ir3::make_full_reg(static_cast<uint8_t>(p), 0u);
@@ -2603,6 +4194,8 @@ struct SyncInsnMeta {
     bool is_end = false;
     bool is_jump = false;
     bool is_br = false;
+    bool writes_p0 = false;
+    bool reads_p0 = false;
     int32_t branch_rel = 0;
 };
 
@@ -2657,12 +4250,16 @@ SyncInsnMeta decode_sync_meta(ir3::Insn w) noexcept {
             const bool hi = ((w >> 49u) & 1ull) != 0ull;
             if (!hi && opc == 0x6u) {
                 m.is_end = true;
+            } else if (!hi && opc == 0x5u) {
+                // kill p0.x
+                m.reads_p0 = true;
             } else if (!hi && opc == 0x2u) {
                 m.is_jump = true;
                 m.branch_rel = static_cast<int32_t>(static_cast<uint32_t>(w & 0xffffffffull));
             } else if ((!hi && opc == 0x1u) || (hi && (opc == 0x4u || opc == 0x5u))) {
                 // br / bany / ball / getlast.w8 / getone
                 m.is_br = true;
+                if (!hi && opc == 0x1u) m.reads_p0 = true;
                 m.branch_rel = static_cast<int32_t>(static_cast<uint32_t>(w & 0xffffffffull));
             }
             break;
@@ -2674,21 +4271,25 @@ SyncInsnMeta decode_sync_meta(ir3::Insn w) noexcept {
             const uint32_t src_dt = static_cast<uint32_t>((w >> 50u) & 0x7u);
             const uint32_t dst_dt = static_cast<uint32_t>((w >> 46u) & 0x7u);
             const uint8_t dst_id = static_cast<uint8_t>((w >> 32u) & 0xffu);
+            const uint32_t rpt = static_cast<uint32_t>((w >> 40u) & 0x3u);
             if (opc == 3u) {
                 // movmsk.w{32,64,96,128} shared_dst
-                const uint32_t cnt = static_cast<uint32_t>((w >> 40u) & 0x3u) + 1u;
+                const uint32_t cnt = rpt + 1u;
                 add_dst(dst_id, false, cnt);
                 m.is_ss_prod = true;
             } else {
-                add_dst(dst_id, (dst_dt & 1u) == 0u, 1u);
+                const bool is_movs = (form == 0u && ((w >> 31u) & 1ull) != 0ull);
+                const uint32_t cnt = is_movs ? 1u : (rpt + 1u);
+                add_dst(dst_id, (dst_dt & 1u) == 0u, cnt);
                 if (m.shared_dsts != 0u) {
                     // All shared register file writes (r48..r55) are (ss) producers on A750.
                     m.is_ss_prod = true;
                 }
                 if (form == 0u) {
                     const uint8_t src_id = static_cast<uint8_t>(w & 0xffu);
-                    add_src(src_id, (src_dt & 1u) == 0u, 1u);
-                    if (((w >> 31u) & 1ull) != 0ull) {
+                    const bool src_r = !is_movs && (rpt > 0u) && (((w >> 43u) & 1ull) != 0ull);
+                    add_src(src_id, (src_dt & 1u) == 0u, src_r ? cnt : 1u);
+                    if (is_movs) {
                         // movs (imm or a0)
                         m.is_ss_prod = true;
                         m.is_war_ss = true;
@@ -2704,20 +4305,29 @@ SyncInsnMeta decode_sync_meta(ir3::Insn w) noexcept {
             const bool dst_conv = ((w >> 46u) & 1ull) != 0ull;
             const bool dst_half = (full_src == dst_conv);
             const uint8_t dst_id = static_cast<uint8_t>((w >> 32u) & 0xffu);
-            add_dst(dst_id, dst_half, 1u);
+            const uint32_t rpt = static_cast<uint32_t>((w >> 40u) & 0x3u);
+            const uint32_t cnt = rpt + 1u;
+            const bool src1_r = (rpt > 0u) && (((w >> 43u) & 1ull) != 0ull);
+            const bool src2_r = (rpt > 0u) && (((w >> 51u) & 1ull) != 0ull);
+            add_dst(dst_id, dst_half, cnt);
+            if (dst_id >= 248u && dst_id <= 251u) m.writes_p0 = true;
             const uint16_t s1 = static_cast<uint16_t>(w & 0xffffu);
             const uint16_t s2 = static_cast<uint16_t>((w >> 16u) & 0xffffu);
             if (((s1 >> 11u) & 0x7u) == 0u) {
-                add_src(static_cast<uint8_t>(s1 & 0xffu), !full_src, 1u);
+                const uint8_t s1_id = static_cast<uint8_t>(s1 & 0xffu);
+                if (s1_id >= 248u && s1_id <= 251u) m.reads_p0 = true;
+                add_src(s1_id, !full_src, src1_r ? cnt : 1u);
             }
             const bool one_src = (opc == 0x04u || opc == 0x06u || opc == 0x09u || opc == 0x0au ||
                                   opc == 0x0bu || opc == 0x0cu || opc == 0x0du || opc == 0x1au ||
                                   opc == 0x1eu || opc == 0x33u || opc == 0x34u || opc == 0x35u ||
                                   opc == 0x3cu || opc == 0x3du);
             if (!one_src && ((s2 >> 11u) & 0x7u) == 0u) {
-                const uint32_t cnt =
-                    (opc == static_cast<uint8_t>(ir3::Cat2Op::BaryF)) ? 2u : 1u;
-                add_src(static_cast<uint8_t>(s2 & 0xffu), !full_src, cnt);
+                const uint8_t s2_id = static_cast<uint8_t>(s2 & 0xffu);
+                if (s2_id >= 248u && s2_id <= 251u) m.reads_p0 = true;
+                const uint32_t cnt2 =
+                    (opc == static_cast<uint8_t>(ir3::Cat2Op::BaryF)) ? 2u : (src2_r ? cnt : 1u);
+                add_src(s2_id, !full_src, cnt2);
             }
             break;
         }
@@ -2734,13 +4344,18 @@ SyncInsnMeta decode_sync_meta(ir3::Insn w) noexcept {
                  opc == static_cast<uint8_t>(ir3::Cat3Op::SelF32));
             const bool dst_conv = ((w >> 46u) & 1ull) != 0ull;
             const bool dst_half = (src_full == dst_conv);
-            add_dst(static_cast<uint8_t>((w >> 32u) & 0xffu), dst_half, 1u);
+            const uint32_t rpt = static_cast<uint32_t>((w >> 40u) & 0x3u);
+            const uint32_t cnt = rpt + 1u;
+            const bool src1_r = (rpt > 0u) && (((w >> 43u) & 1ull) != 0ull);
+            const bool src2_r = (rpt > 0u) && (((w >> 15u) & 1ull) != 0ull);
+            const bool src3_r = (rpt > 0u) && (((w >> 29u) & 1ull) != 0ull);
+            add_dst(static_cast<uint8_t>((w >> 32u) & 0xffu), dst_half, cnt);
             if ((w & (1ull << 12u)) == 0ull) {
-                add_src(static_cast<uint8_t>(w & 0xffu), !src_full, 1u);
+                add_src(static_cast<uint8_t>(w & 0xffu), !src_full, src1_r ? cnt : 1u);
             }
-            add_src(static_cast<uint8_t>((w >> 47u) & 0xffu), !src_full, 1u);
+            add_src(static_cast<uint8_t>((w >> 47u) & 0xffu), !src_full, src2_r ? cnt : 1u);
             if (((w >> 16u) & (1ull << 12u)) == 0ull) {
-                add_src(static_cast<uint8_t>((w >> 16u) & 0xffu), !src_full, 1u);
+                add_src(static_cast<uint8_t>((w >> 16u) & 0xffu), !src_full, src3_r ? cnt : 1u);
             }
             break;
         }
@@ -3077,7 +4692,9 @@ void schedule_ir3_basic_blocks(std::vector<ir3::Insn>& code, uint32_t* out_nop_c
                 const uint8_t opc = static_cast<uint8_t>((w >> 53u) & 0x3fu);
                 const uint8_t dst_id = static_cast<uint8_t>((w >> 32u) & 0xffu);
                 const uint32_t rpt = static_cast<uint32_t>((w >> 40u) & 0x3u);
-                if (opc == static_cast<uint8_t>(ir3::Cat2Op::BaryF) || dst_id >= 192u || rpt != 0u) {
+                const bool is_p0_dst = (dst_id == 248u);
+                if (opc == static_cast<uint8_t>(ir3::Cat2Op::BaryF) ||
+                    (dst_id >= 192u && !is_p0_dst) || rpt != 0u) {
                     return false;
                 }
                 const uint16_t s1 = static_cast<uint16_t>(w & 0xffffu);
@@ -3106,13 +4723,106 @@ void schedule_ir3_basic_blocks(std::vector<ir3::Insn>& code, uint32_t* out_nop_c
             case ir3::Category::Cat5: {
                 const uint32_t opc6 = static_cast<uint32_t>((w >> 53u) & 0x3fu);
                 if (opc6 == 0x3eu || opc6 == 0x3fu) return false; // brcst.active / quad_shuffle
-                if (((w >> 50u) & 0x7ull) != 0ull) return false;  // shadow / bindless / offset
+                static const bool disable_cat5_ext = []() noexcept {
+                    const char* v = std::getenv("SNAPMETAL_DISABLE_IR3_CAT5_EXT_SCHED");
+                    return v && v[0] == '1';
+                }();
+                if (disable_cat5_ext && (((w >> 50u) & 0x7ull) != 0ull)) return false;
                 const uint32_t opc = static_cast<uint32_t>((w >> 54u) & 0x1fu);
-                const uint8_t dst_id = static_cast<uint8_t>((w >> 32u) & 0xffu);
-                if (dst_id >= 192u) return false;
-                // Only reorder pure read-only bindful texture sample/fetch instructions (isam/isaml/sam/samb/saml;
+                // Only reorder pure read-only texture sample/fetch instructions
+                // (isam/isaml/sam/samb/saml, including .o offset / .s shadow / bindless;
                 // exclude dsx/dsy/getsize/getinfo/gather4/samgq/wave ops).
-                return (opc == 0x00u || opc == 0x01u || opc == 0x03u || opc == 0x04u || opc == 0x05u);
+                if (opc != 0x00u && opc != 0x01u && opc != 0x03u && opc != 0x04u && opc != 0x05u) {
+                    return false;
+                }
+                const uint8_t dst_id = static_cast<uint8_t>((w >> 32u) & 0xffu);
+                const uint32_t wrmask = static_cast<uint32_t>((w >> 40u) & 0xfu);
+                for (uint32_t c = 0u; c < 4u; ++c) {
+                    if ((wrmask & (1u << c)) != 0u && static_cast<uint32_t>(dst_id) + c >= 192u) {
+                        return false;
+                    }
+                }
+                const bool is_3d_tex = ((w >> 48u) & 1ull) != 0ull;
+                const bool is_array_tex = ((w >> 49u) & 1ull) != 0ull;
+                const bool is_shadow_tex = ((w >> 50u) & 1ull) != 0ull;
+                const bool is_bindless = ((w >> 51u) & 1ull) != 0ull;
+                const bool has_offset = ((w >> 52u) & 1ull) != 0ull;
+                uint32_t coord_regs = is_3d_tex ? 3u : 2u;
+                if (opc == 0x00u && !is_3d_tex && !is_array_tex && ((w >> 18u) & 1ull) != 0ull) {
+                    coord_regs = 1u;
+                }
+                if (is_array_tex) ++coord_regs;
+                if (is_shadow_tex && opc != 0x00u) ++coord_regs;
+                const uint32_t uv_id = static_cast<uint32_t>((w >> 1u) & 0xffu);
+                if (uv_id + coord_regs > 192u) return false;
+                if (opc == 0x05u || opc == 0x01u || opc == 0x04u) {
+                    const uint32_t src2_id = static_cast<uint32_t>((w >> 9u) & 0xffu);
+                    const uint32_t src2_cnt = has_offset ? (is_3d_tex ? 4u : 3u) : 1u;
+                    if (src2_id + src2_cnt > 192u) return false;
+                } else if (has_offset) {
+                    const uint32_t src2_id = static_cast<uint32_t>((w >> 9u) & 0xffu);
+                    const uint32_t src2_cnt = is_3d_tex ? 3u : 2u;
+                    if (src2_id + src2_cnt > 192u) return false;
+                }
+                if (is_bindless) {
+                    const uint32_t dmode = static_cast<uint32_t>((w >> 29u) & 0x7u);
+                    if (dmode < 6u) {
+                        const uint32_t src3_id = static_cast<uint32_t>((w >> 21u) & 0xffu);
+                        const uint32_t src3_cnt =
+                            (dmode == 1u || dmode == 2u || dmode == 3u || dmode == 5u) ? 2u : 1u;
+                        if (src3_id + src3_cnt > 192u) return false;
+                    }
+                }
+                return true;
+            }
+            case ir3::Category::Cat6: {
+                static const bool disable_cat6 = []() noexcept {
+                    const char* v = std::getenv("SNAPMETAL_DISABLE_IR3_CAT6_SCHED");
+                    return v && v[0] == '1';
+                }();
+                if (disable_cat6) return false;
+                // Only reorder pure read-only memory loads (`ldg.imm`, `ldl.imm`/`ldlw.imm`,
+                // `ldib.b`) with private/general GPR operands < 192. All stores (`stg`/`stl`/
+                // `stlw`/`stib`), atomics, shfl, ray_intersection, and Cat7 barriers terminate
+                // the schedulable span so loads NEVER reorder across any store or barrier!
+                const uint32_t sub = static_cast<uint32_t>((w >> 52u) & 0x3u);
+                const uint32_t opc = static_cast<uint32_t>((w >> 54u) & 0x1fu);
+                if (sub == 0u && opc == 0x0u) {
+                    // ldg.imm
+                    const uint32_t dwords = std::max(1u, static_cast<uint32_t>((w >> 24u) & 0x7u));
+                    const uint32_t dst_id = static_cast<uint32_t>((w >> 32u) & 0xffu);
+                    const uint32_t addr_id = static_cast<uint32_t>((w >> 14u) & 0xffu);
+                    return dwords <= 4u && (dst_id + dwords <= 192u) && (addr_id + 2u <= 192u);
+                }
+                if (sub == 0u && (opc == 0x1u || opc == 0xau)) {
+                    // ldl.imm / ldlw.imm
+                    const uint32_t elems = std::max(1u, static_cast<uint32_t>((w >> 24u) & 0xffu));
+                    const uint32_t dst_id = static_cast<uint32_t>((w >> 32u) & 0xffu);
+                    const uint32_t addr_id = static_cast<uint32_t>((w >> 14u) & 0xffu);
+                    return elems <= 4u && (dst_id + elems <= 192u) && (addr_id < 192u);
+                }
+                if (sub == 2u && ((w >> 20u) & 0x7u) == 0x6u && ((w >> 14u) & 0x3fu) == 0x06u) {
+                    // A6xx/A7xx ldib.b (read-only image/buffer load)
+                    const uint32_t comps = static_cast<uint32_t>(((w >> 12u) & 0x3u) + 1u);
+                    const uint32_t dims = static_cast<uint32_t>(((w >> 9u) & 0x3u) + 1u);
+                    const uint32_t dst_id = static_cast<uint32_t>((w >> 32u) & 0xffu);
+                    const uint32_t coord_id = static_cast<uint32_t>((w >> 24u) & 0xffu);
+                    if (dst_id + comps > 192u || coord_id + dims > 192u) return false;
+                    if (((w >> 6u) & 0x3u) != 0u) {
+                        const uint32_t uav_id = static_cast<uint32_t>((w >> 41u) & 0xffu);
+                        if (uav_id >= 192u) return false;
+                    }
+                    return true;
+                }
+                if (sub == 2u && opc == 0x1bu && (((w >> 23u) & 1ull) != 0ull)) {
+                    // Register-only immediate-delta wave shuffle (`shfl.{xor,up,down,rup,rdown}`):
+                    // pure register op with constant exec mask inside a straight-line basic block.
+                    // Scheduling across taps pipelines Cat6 shfl with adjacent tap ALU/FMA!
+                    const uint32_t dst_id = static_cast<uint32_t>((w >> 32u) & 0xffu);
+                    const uint32_t src1_id = static_cast<uint32_t>((w >> 1u) & 0xffu);
+                    return dst_id < 192u && src1_id < 192u;
+                }
+                return false;
             }
             default:
                 return false;
@@ -3122,8 +4832,8 @@ void schedule_ir3_basic_blocks(std::vector<ir3::Insn>& code, uint32_t* out_nop_c
     auto strip_delay_and_sync = [](ir3::Insn w) noexcept -> ir3::Insn {
         const ir3::Category cat = ir3::decode_category(w);
         w &= ~(1ull << 60u); // clear (sy)
-        if (cat != ir3::Category::Cat5) {
-            w &= ~(1ull << 44u); // clear (ss)
+        if (cat != ir3::Category::Cat5 && cat != ir3::Category::Cat6) {
+            w &= ~(1ull << 44u); // clear (ss) — bit 44 is NOT (ss) on Cat5/Cat6!
         }
         if (cat == ir3::Category::Cat2 && ((w >> 40u) & 0x3ull) == 0ull) {
             w &= ~((1ull << 43u) | (1ull << 51u));
@@ -3244,14 +4954,16 @@ void schedule_ir3_basic_blocks(std::vector<ir3::Insn>& code, uint32_t* out_nop_c
             ++rem_preds[b];
         };
 
+        int32_t last_def_p0 = -1;
         for (uint32_t u = 0u; u < K; ++u) {
-            const bool u_async = (cats[u] == ir3::Category::Cat4 || cats[u] == ir3::Category::Cat5);
+            const bool u_async = (cats[u] == ir3::Category::Cat4 || cats[u] == ir3::Category::Cat5 ||
+                                  cats[u] == ir3::Category::Cat6);
             // RAW edges: last writer -> u
             for_each_slot_in_mask(metas[u].srcs, [&](size_t s) {
                 if (last_def[s] >= 0) {
                     const uint32_t d = static_cast<uint32_t>(last_def[s]);
                     add_edge(d, u);
-                    if (u_async) feeds_async[d] = 1u;
+                    if (u_async || metas[u].writes_p0) feeds_async[d] = 1u;
                 }
             });
             // WAW + WAR edges: last writer & all readers since last writer -> u
@@ -3263,6 +4975,10 @@ void schedule_ir3_basic_blocks(std::vector<ir3::Insn>& code, uint32_t* out_nop_c
                     if (r != u) add_edge(r, u);
                 }
             });
+            if (metas[u].writes_p0) {
+                if (last_def_p0 >= 0) add_edge(static_cast<uint32_t>(last_def_p0), u);
+                last_def_p0 = static_cast<int32_t>(u);
+            }
             // Update state: record reads first, then writes (for self-read-modify-write).
             for_each_slot_in_mask(metas[u].srcs, [&](size_t s) {
                 mark_slot(s);
@@ -3285,8 +5001,7 @@ void schedule_ir3_basic_blocks(std::vector<ir3::Insn>& code, uint32_t* out_nop_c
         height.assign(K, 0u);
         for (int64_t u = static_cast<int64_t>(K) - 1; u >= 0; --u) {
             const uint32_t own =
-                (cats[u] == ir3::Category::Cat5) ? 12u
-                : ((cats[u] == ir3::Category::Cat4) ? 8u : 3u);
+                metas[u].is_sy_prod ? 12u : (metas[u].is_ss_prod ? 8u : (metas[u].writes_p0 ? 9u : 3u));
             uint32_t h = own;
             for (uint32_t v : succs[u]) {
                 h = std::max(h, height[v] + own);
@@ -3301,6 +5016,7 @@ void schedule_ir3_basic_blocks(std::vector<ir3::Insn>& code, uint32_t* out_nop_c
         int32_t last_wr_full[384];
         int32_t last_wr_half[384];
         int32_t last_alu_wr[384];
+        int32_t last_wr_p0 = -100;
         for (int s = 0; s < 384; ++s) {
             last_wr_full[s] = -100;
             last_wr_half[s] = -100;
@@ -3312,10 +5028,12 @@ void schedule_ir3_basic_blocks(std::vector<ir3::Insn>& code, uint32_t* out_nop_c
                                         size_t end_idx,
                                         size_t min_idx,
                                         int32_t init_back_cyc,
-                                        const RegMask& init_seen_wr) {
+                                        const RegMask& init_seen_wr,
+                                        bool init_seen_p0) {
                 if (cur_cyc - init_back_cyc >= 6) return;
                 int32_t back_cyc = init_back_cyc;
                 RegMask seen_wr = init_seen_wr;
+                bool seen_p0 = init_seen_p0;
                 for (size_t back = 0u; back < 8u && end_idx > min_idx + back; ++back) {
                     const ir3::Insn pw = stream[end_idx - 1u - back];
                     const ir3::Category pcat = ir3::decode_category(pw);
@@ -3328,8 +5046,8 @@ void schedule_ir3_basic_blocks(std::vector<ir3::Insn>& code, uint32_t* out_nop_c
                             if (cur_cyc - back_cyc >= 6) break;
                             continue;
                         }
-                        if (!hi && opc == 0x1u) {
-                            // Conditional `br` can fall through to the immediately following insn.
+                        if (!hi && (opc == 0x1u || opc == 0x5u)) {
+                            // Conditional `br` or `kill` can fall through to the immediately following insn.
                             back_cyc -= 1;
                             if (cur_cyc - back_cyc >= 6) break;
                             continue;
@@ -3347,6 +5065,10 @@ void schedule_ir3_basic_blocks(std::vector<ir3::Insn>& code, uint32_t* out_nop_c
                     back_cyc -= (1 + nop_after);
                     if (cur_cyc - back_cyc >= 6) break;
                     const SyncInsnMeta pm = decode_sync_meta(pw);
+                    if (pm.writes_p0 && !seen_p0) {
+                        last_wr_p0 = std::max(last_wr_p0, back_cyc);
+                        seen_p0 = true;
+                    }
                     const bool p_is_long_alu =
                         (pcat == ir3::Category::Cat2 || pcat == ir3::Category::Cat3);
                     const bool p_is_async = pm.is_sy_prod || pm.is_ss_prod;
@@ -3373,21 +5095,22 @@ void schedule_ir3_basic_blocks(std::vector<ir3::Insn>& code, uint32_t* out_nop_c
             };
 
             // 1. Fallthrough predecessor path in `rebuilt`.
-            scan_pred_stream(rebuilt, rebuilt.size(), main_start, cur_cyc, RegMask{});
+            scan_pred_stream(rebuilt, rebuilt.size(), main_start, cur_cyc, RegMask{}, false);
 
             // 2. Incoming taken branches/jumps targeting `span_s` (or any preceding non-branching
             //    instruction such as `(jp)nop`, `(jp)mov`, `(jp)add`, or short span within 6 cycles).
             int32_t lead_cyc = 0;
             size_t probe_tgt = span_s;
             RegMask lead_shadowed{};
+            bool lead_p0_shadowed = false;
             for (int hop = 0; hop < 6 && lead_cyc < 6; ++hop) {
                 for (size_t br_pc : incoming_br_preds[probe_tgt]) {
                     if (br_pc < span_s) {
                         scan_pred_stream(rebuilt, old_to_new[br_pc], main_start,
-                                         cur_cyc - lead_cyc - 1, lead_shadowed);
+                                         cur_cyc - lead_cyc - 1, lead_shadowed, lead_p0_shadowed);
                     } else if (br_pc >= span_e) {
                         scan_pred_stream(code, br_pc, main_start,
-                                         cur_cyc - lead_cyc - 1, lead_shadowed);
+                                         cur_cyc - lead_cyc - 1, lead_shadowed, lead_p0_shadowed);
                     }
                 }
                 if (probe_tgt <= main_start) break;
@@ -3407,7 +5130,7 @@ void schedule_ir3_basic_blocks(std::vector<ir3::Insn>& code, uint32_t* out_nop_c
                         const uint32_t popc = static_cast<uint32_t>((prev_w >> 55u) & 0xfu);
                         if (!phi && popc == 0x0u) {
                             lead_cyc += 1 + static_cast<int32_t>((prev_w >> 40u) & 0x7u);
-                        } else if (!phi && popc == 0x1u) {
+                        } else if (!phi && (popc == 0x1u || popc == 0x5u)) {
                             lead_cyc += 1;
                         } else {
                             can_fallthrough = false;
@@ -3424,7 +5147,9 @@ void schedule_ir3_basic_blocks(std::vector<ir3::Insn>& code, uint32_t* out_nop_c
                                                         (((prev_w >> 15u) & 1ull) << 1u));
                         }
                         lead_cyc += 1 + pnop;
-                        lead_shadowed.or_with(decode_sync_meta(prev_w).dsts);
+                        const SyncInsnMeta pm = decode_sync_meta(prev_w);
+                        lead_shadowed.or_with(pm.dsts);
+                        if (pm.writes_p0) lead_p0_shadowed = true;
                     }
                     if (lead_cyc >= 6) break;
                 }
@@ -3523,6 +5248,11 @@ void schedule_ir3_basic_blocks(std::vector<ir3::Insn>& code, uint32_t* out_nop_c
             }
         };
 
+        ir3::Category prev_cat = ir3::Category::Cat0;
+        int32_t prev_dst = -10;
+        uint32_t prev_cat1_form = 0u;
+        uint64_t prev_cat1_imm = 0ull;
+        uint32_t prev_alu_opc = 0xffffffffu;
         while (!ready.empty()) {
             size_t best_pos = 0u;
             int64_t best_score = INT64_MIN;
@@ -3533,14 +5263,48 @@ void schedule_ir3_basic_blocks(std::vector<ir3::Insn>& code, uint32_t* out_nop_c
                 int64_t score = 0;
                 if (def == 0u && !need_sy && !need_ss) {
                     score += 340;
+                    // (rptN)-friendly tie-breaking: keep identical ops targeting consecutive
+                    // ascending scalar lanes together so post-RA repeat packing fuses 2-4x.
+                    const ir3::Insn ow = ops[u];
+                    const uint32_t d_enc = static_cast<uint32_t>((ow >> 32u) & 0xffu);
+                    if (cats[u] == ir3::Category::Cat1) {
+                        const uint32_t form = static_cast<uint32_t>((ow >> 53u) & 0x3u);
+                        if (prev_cat == ir3::Category::Cat1 &&
+                            static_cast<int32_t>(d_enc) == prev_dst + 1 &&
+                            form == prev_cat1_form &&
+                            (form != 2u || (ow & 0xffffffffull) == prev_cat1_imm)) {
+                            score += 48;
+                        } else if (form == 2u) {
+                            score -= static_cast<int64_t>(d_enc & 3u) * 2;
+                        }
+                    } else if (cats[u] == ir3::Category::Cat2 && prev_cat == ir3::Category::Cat2) {
+                        const uint32_t opc = static_cast<uint32_t>((ow >> 52u) & 0x7fu);
+                        if (static_cast<int32_t>(d_enc) == prev_dst + 1 && opc == prev_alu_opc) {
+                            score += 56;
+                        }
+                    } else if (cats[u] == ir3::Category::Cat3 && prev_cat == ir3::Category::Cat3) {
+                        const uint32_t opc = static_cast<uint32_t>((ow >> 55u) & 0xfu);
+                        if (static_cast<int32_t>(d_enc) == prev_dst + 1 && opc == prev_alu_opc) {
+                            score += 56;
+                        }
+                    }
                 } else {
                     score -= static_cast<int64_t>(def) * 50;
                 }
                 if (need_sy) score -= 300;
                 if (need_ss) score -= 190;
-                if (cats[u] == ir3::Category::Cat5 && !need_sy) score += 150;
-                if (cats[u] == ir3::Category::Cat4 && !need_ss) score += 120;
+                if ((cats[u] == ir3::Category::Cat5 ||
+                     (cats[u] == ir3::Category::Cat6 && metas[u].is_sy_prod)) &&
+                    !need_sy) {
+                    score += 150;
+                }
+                if ((cats[u] == ir3::Category::Cat4 ||
+                     (cats[u] == ir3::Category::Cat6 && metas[u].is_ss_prod)) &&
+                    !need_ss) {
+                    score += 120;
+                }
                 if (feeds_async[u]) score += 95;
+                if (metas[u].writes_p0) score += 110;
                 if (cats[u] == ir3::Category::Cat1) score += 20;
                 score += static_cast<int64_t>(height[u]) * 3;
                 score -= static_cast<int64_t>(u) / 16;
@@ -3568,6 +5332,19 @@ void schedule_ir3_basic_blocks(std::vector<ir3::Insn>& code, uint32_t* out_nop_c
                 }
             }
             rebuilt.push_back(out_w);
+            prev_cat = cats[u];
+            prev_dst = static_cast<int32_t>((out_w >> 32u) & 0xffu);
+            if (prev_cat == ir3::Category::Cat1) {
+                prev_cat1_form = static_cast<uint32_t>((out_w >> 53u) & 0x3u);
+                prev_cat1_imm = out_w & 0xffffffffull;
+                prev_alu_opc = 0xffffffffu;
+            } else if (prev_cat == ir3::Category::Cat2) {
+                prev_alu_opc = static_cast<uint32_t>((out_w >> 52u) & 0x7fu);
+            } else if (prev_cat == ir3::Category::Cat3) {
+                prev_alu_opc = static_cast<uint32_t>((out_w >> 55u) & 0xfu);
+            } else {
+                prev_alu_opc = 0xffffffffu;
+            }
 
             const bool is_long_alu = (cats[u] == ir3::Category::Cat2 || cats[u] == ir3::Category::Cat3);
             const bool is_async_wr = metas[u].is_sy_prod || metas[u].is_ss_prod;
@@ -3588,6 +5365,9 @@ void schedule_ir3_basic_blocks(std::vector<ir3::Insn>& code, uint32_t* out_nop_c
                     last_wr_half[s] = -100;
                     if (is_long_alu) last_alu_wr[s] = cur_cyc;
                 });
+            }
+            if (metas[u].writes_p0) {
+                last_wr_p0 = cur_cyc;
             }
             ++cur_cyc;
 
@@ -3622,6 +5402,10 @@ void schedule_ir3_basic_blocks(std::vector<ir3::Insn>& code, uint32_t* out_nop_c
                 const ir3::Category ecat = ir3::decode_category(ew);
                 if (ecat == ir3::Category::Cat0) return;
                 const SyncInsnMeta em = decode_sync_meta(ew);
+                if (em.reads_p0 && last_wr_p0 > -100) {
+                    const int32_t d = (cur_cyc + at_fwd_cyc) - last_wr_p0;
+                    if (d < 6) tail_def = std::max(tail_def, 6 - d);
+                }
                 const bool is_456 =
                     (ecat == ir3::Category::Cat4 || ecat == ir3::Category::Cat5 ||
                      ecat == ir3::Category::Cat6);
@@ -3694,6 +5478,16 @@ void schedule_ir3_basic_blocks(std::vector<ir3::Insn>& code, uint32_t* out_nop_c
                             }
                             if (!thi && topc == 0x6u) {
                                 break; // `end`
+                            }
+                            if (!thi && (topc == 0x1u || topc == 0x5u) && last_wr_p0 > -100) {
+                                const int32_t d = (cur_cyc + t_cyc) - last_wr_p0;
+                                if (d < 6) tail_def = std::max(tail_def, 6 - d);
+                            }
+                            if (!thi && topc == 0x5u) {
+                                // `kill` does not jump; continue scanning following `br`/ALU ops.
+                                ++t_cyc;
+                                ++rp;
+                                continue;
                             }
                             const bool is_jump = (!thi && topc == 0x2u);
                             const bool is_br =
@@ -3784,9 +5578,20 @@ void schedule_ir3_basic_blocks(std::vector<ir3::Insn>& code, uint32_t* out_nop_c
                         if (!thi && topc == 0x6u) {
                             break; // `end`
                         }
+                        if (!thi && (topc == 0x1u || topc == 0x5u) && last_wr_p0 > -100) {
+                            const int32_t d = (cur_cyc + t_cyc) - last_wr_p0;
+                            if (d < 6) tail_def = std::max(tail_def, 6 - d);
+                        }
+                        if (!thi && topc == 0x5u) {
+                            // `kill` does not jump; continue scanning following `br`/ALU ops.
+                            ++t_cyc;
+                            ++tp;
+                            continue;
+                        }
                         const bool is_jump = (!thi && topc == 0x2u);
                         const bool is_br =
-                            (!thi && topc == 0x1u) || (thi && (topc == 0x5u || topc == 0x7u));
+                            (!thi && topc == 0x1u) ||
+                            (thi && (topc == 0x4u || topc == 0x5u || topc == 0x7u));
                         if (is_jump || is_br) {
                             if (depth < 2) {
                                 const int32_t rel = static_cast<int32_t>(
@@ -3892,6 +5697,11 @@ void schedule_ir3_basic_blocks(std::vector<ir3::Insn>& code, uint32_t* out_nop_c
                         const bool is_br =
                             (!hi && opc == 0x1u) ||
                             (hi && (opc == 0x4u || opc == 0x5u || opc == 0x7u));
+                        if (!hi && (opc == 0x1u || opc == 0x5u) && last_wr_p0 > -100) {
+                            // Adreno A750: predicate write (cmps p0.x) -> br/kill p0.x requires 6 cycles!
+                            const int32_t d = (cur_cyc + fwd_cyc) - last_wr_p0;
+                            if (d < 6) tail_def = std::max(tail_def, 6 - d);
+                        }
                         if (is_jump || is_br) {
                             if (follow_branches) {
                                 const int32_t rel =
@@ -3993,6 +5803,424 @@ void schedule_ir3_basic_blocks(std::vector<ir3::Insn>& code, uint32_t* out_nop_c
         }
         *out_nop_cycles = ncyc;
     }
+}
+
+// Post-schedule Adreno A750 `(rptN)` ALU vectorization pass.
+// Fuses 2..4 consecutive identical-opcode scalar Cat1 (`mov`/`cov`), Cat2 (`add.f`/`mul.f`/etc.),
+// and Cat3 (`mad.*`/`sel.*`) instructions with contiguous destinations into a single `(rpt1..3)`
+// instruction using hardware-verified `ir3-cat{1,2,3}.xml` source-repeat `(r)` bits:
+//   - Cat1: `REPEAT=[41:40]`, `SRC_R=bit 43`
+//   - Cat2: `REPEAT=[41:40]`, `SRC1_R=bit 43`, `SRC2_R=bit 51`
+//   - Cat3: `REPEAT=[41:40]`, `SRC1_R=bit 43`, `SRC2_R=bit 15`, `SRC3_R=bit 29`
+// Because Adreno executes lane `k` at `t + k` (total `count` cycles = original scalar cycles)
+// and any trailing inline `(nopN)` on the last fused lane is preserved as an explicit `nop`
+// (fusing only when `count >= 3 || tail_nop == 0`), EVERY RAW/WAW/WAR delay cycle is preserved
+// identically while shrinking I-cache footprint and instruction fetch bandwidth.
+void vectorize_ir3_alu_rpt(std::vector<ir3::Insn>& code) {
+    static const bool disabled = []() noexcept {
+        const char* v = std::getenv("SNAPMETAL_DISABLE_IR3_RPT");
+        return v && v[0] == '1';
+    }();
+    if (disabled) return;
+    const size_t n = code.size();
+    if (n < 4u) return;
+
+    size_t main_start = 0u;
+    for (size_t i = 0u; i < n; ++i) {
+        const ir3::Insn w = code[i];
+        if (ir3::decode_category(w) == ir3::Category::Cat0 &&
+            ((w >> 49u) & 1ull) != 0ull && (((w >> 55u) & 0xfu) == 0x8u)) {
+            main_start = i + 1u;
+            break;
+        }
+    }
+    if (main_start >= n) return;
+
+    std::vector<uint8_t> is_target(n + 1u, 0u);
+    is_target[main_start] = 1u;
+    for (size_t i = 0u; i < n; ++i) {
+        const ir3::Insn w = code[i];
+        if (((w >> 59u) & 1ull) != 0ull) is_target[i] = 1u;
+        if (ir3::decode_category(w) == ir3::Category::Cat0) {
+            const uint32_t opc = static_cast<uint32_t>((w >> 55u) & 0xfu);
+            const bool hi = ((w >> 49u) & 1ull) != 0ull;
+            const bool has_rel =
+                (!hi && (opc == 0x1u || opc == 0x2u)) ||
+                (hi && (opc == 0x4u || opc == 0x5u || opc == 0x7u));
+            if (has_rel) {
+                const int32_t rel = static_cast<int32_t>(static_cast<uint32_t>(w & 0xffffffffull));
+                const int64_t tgt = static_cast<int64_t>(i) + rel;
+                if (tgt >= 0 && tgt <= static_cast<int64_t>(n)) {
+                    is_target[static_cast<size_t>(tgt)] = 1u;
+                }
+            }
+        }
+    }
+
+    auto inline_nop_of = [](ir3::Insn w) noexcept -> uint32_t {
+        const ir3::Category cat = ir3::decode_category(w);
+        if (((w >> 40u) & 0x3ull) != 0ull) return 0u;
+        if (cat == ir3::Category::Cat2) {
+            return static_cast<uint32_t>(((w >> 43u) & 1ull) | (((w >> 51u) & 1ull) << 1u));
+        }
+        if (cat == ir3::Category::Cat3) {
+            return static_cast<uint32_t>(((w >> 43u) & 1ull) | (((w >> 15u) & 1ull) << 1u));
+        }
+        return 0u;
+    };
+
+    auto is_rpt_candidate_base = [](ir3::Insn w) noexcept -> bool {
+        const ir3::Category cat = ir3::decode_category(w);
+        if (((w >> 40u) & 0x3ull) != 0ull) return false; // already repeated
+        const uint8_t dst_id = static_cast<uint8_t>((w >> 32u) & 0xffu);
+        if (dst_id >= 192u) return false; // never fuse shared (r48..55) or special (a0/p0)
+        switch (cat) {
+            case ir3::Category::Cat1: {
+                const uint32_t opc = static_cast<uint32_t>((w >> 57u) & 0x3u);
+                const uint32_t form = static_cast<uint32_t>((w >> 53u) & 0x3u);
+                if (opc != 0u || form == 3u) return false;
+                if (((w >> 43u) & 1ull) != 0ull) return false;
+                if (form == 0u) {
+                    if (((w >> 31u) & 1ull) != 0ull) return false; // movs
+                    if ((w & 0xffu) >= 192u) return false;
+                }
+                return true;
+            }
+            case ir3::Category::Cat2: {
+                const uint8_t opc = static_cast<uint8_t>((w >> 53u) & 0x3fu);
+                if (opc == static_cast<uint8_t>(ir3::Cat2Op::BaryF) ||
+                    opc == static_cast<uint8_t>(ir3::Cat2Op::CmpsF) ||
+                    opc == static_cast<uint8_t>(ir3::Cat2Op::CmpvF) ||
+                    opc == static_cast<uint8_t>(ir3::Cat2Op::CmpsU) ||
+                    opc == static_cast<uint8_t>(ir3::Cat2Op::CmpsS) ||
+                    opc == 0x3cu) {
+                    return false;
+                }
+                const uint16_t s1 = static_cast<uint16_t>(w & 0xffffu);
+                const uint16_t s2 = static_cast<uint16_t>((w >> 16u) & 0xffffu);
+                if (((s1 >> 11u) & 0x7u) == 0u && (s1 & 0xffu) >= 192u) return false;
+                if (((s2 >> 11u) & 0x7u) == 0u && (s2 & 0xffu) >= 192u) return false;
+                return true;
+            }
+            case ir3::Category::Cat3: {
+                if (((w >> 29u) & 1ull) != 0ull) return false; // SRC3_R must be 0 when rpt==0
+                if ((w & (1ull << 12u)) == 0ull && (w & 0xffu) >= 192u) return false;
+                if (((w >> 47u) & 0xffu) >= 192u) return false;
+                if (((w >> 16u) & (1ull << 12u)) == 0ull && ((w >> 16u) & 0xffu) >= 192u) {
+                    return false;
+                }
+                return true;
+            }
+            default:
+                return false;
+        }
+    };
+
+    // Tri-state source repeat mode: -1 = undecided (1 lane so far), 0 = broadcast, 1 = increment (+k).
+    auto match_multisrc_lane = [](uint16_t s0, uint16_t sk, uint32_t k, int& r_mode) noexcept -> bool {
+        // Mask out LAST bit (bit 10) for GPR comparison; preserve mod[15:14] and tag[13:11].
+        const uint16_t tag0 = static_cast<uint16_t>((s0 >> 11u) & 0x7u);
+        const uint16_t tagk = static_cast<uint16_t>((sk >> 11u) & 0x7u);
+        if (tag0 != tagk) return false;
+        if (((s0 >> 14u) & 0x3u) != ((sk >> 14u) & 0x3u)) return false; // absneg modifiers must match
+        if (tag0 == 0u) {
+            // GPR: [9:8] must match (0), [7:0] = reg_id < 192
+            if (((s0 >> 8u) & 0x3u) != ((sk >> 8u) & 0x3u)) return false;
+            const uint32_t id0 = static_cast<uint32_t>(s0 & 0xffu);
+            const uint32_t idk = static_cast<uint32_t>(sk & 0xffu);
+            if (idk >= 192u) return false;
+            if (idk == id0) {
+                if (r_mode == 1) return false;
+                r_mode = 0;
+                return true;
+            }
+            if (idk == id0 + k && id0 + k < 192u) {
+                if (r_mode == 0) return false;
+                r_mode = 1;
+                return true;
+            }
+            return false;
+        }
+        if (tag0 == 2u || tag0 == 3u) {
+            // Const: [10:0] = const_id (0..2047)
+            const uint32_t cid0 = static_cast<uint32_t>(s0 & 0x7ffu);
+            const uint32_t cidk = static_cast<uint32_t>(sk & 0x7ffu);
+            if (cidk == cid0) {
+                if (r_mode == 1) return false;
+                r_mode = 0;
+                return true;
+            }
+            if (cidk == cid0 + k && cid0 + k < 2048u) {
+                if (r_mode == 0) return false;
+                r_mode = 1;
+                return true;
+            }
+            return false;
+        }
+        // Imm11 (tag==4) or Flut (tag==5): broadcast only!
+        if (s0 != sk) return false;
+        if (r_mode == 1) return false;
+        r_mode = 0;
+        return true;
+    };
+
+    auto match_cat3src_lane = [](uint16_t raw0, uint16_t rawk, uint32_t k, int& r_mode) noexcept -> bool {
+        const bool c0 = (raw0 & (1u << 12u)) != 0u;
+        const bool ck = (rawk & (1u << 12u)) != 0u;
+        if (c0 != ck) return false;
+        if (c0) {
+            if ((raw0 & (1u << 11u)) != (rawk & (1u << 11u))) return false;
+            const uint32_t cid0 = static_cast<uint32_t>(raw0 & 0x7ffu);
+            const uint32_t cidk = static_cast<uint32_t>(rawk & 0x7ffu);
+            if (cidk == cid0) {
+                if (r_mode == 1) return false;
+                r_mode = 0;
+                return true;
+            }
+            if (cidk == cid0 + k && cid0 + k < 2048u) {
+                if (r_mode == 0) return false;
+                r_mode = 1;
+                return true;
+            }
+            return false;
+        }
+        if (((raw0 >> 8u) & 0x3u) != ((rawk >> 8u) & 0x3u)) return false;
+        const uint32_t id0 = static_cast<uint32_t>(raw0 & 0xffu);
+        const uint32_t idk = static_cast<uint32_t>(rawk & 0xffu);
+        if (idk >= 192u) return false;
+        if (idk == id0) {
+            if (r_mode == 1) return false;
+            r_mode = 0;
+            return true;
+        }
+        if (idk == id0 + k && id0 + k < 192u) {
+            if (r_mode == 0) return false;
+            r_mode = 1;
+            return true;
+        }
+        return false;
+    };
+
+    std::vector<size_t> old_to_new(n + 1u, 0u);
+    std::vector<ir3::Insn> rebuilt;
+    rebuilt.reserve(n);
+
+    for (size_t i = 0u; i < main_start; ++i) {
+        old_to_new[i] = rebuilt.size();
+        rebuilt.push_back(code[i]);
+    }
+
+    size_t i = main_start;
+    bool any_fused = false;
+    while (i < n) {
+        const ir3::Insn w0 = code[i];
+        if (!is_rpt_candidate_base(w0) || inline_nop_of(w0) != 0u) {
+            old_to_new[i] = rebuilt.size();
+            rebuilt.push_back(w0);
+            ++i;
+            continue;
+        }
+
+        const ir3::Category cat = ir3::decode_category(w0);
+        const uint32_t dst0 = static_cast<uint32_t>((w0 >> 32u) & 0xffu);
+        SyncInsnMeta lane_meta[4];
+        lane_meta[0] = decode_sync_meta(w0);
+        int r_mode[3] = {-1, -1, -1};
+        uint32_t count = 1u;
+        uint32_t tail_nop = 0u;
+
+        for (uint32_t k = 1u; k < 4u && (i + k) < n; ++k) {
+            if (is_target[i + k]) break;
+            const ir3::Insn wk = code[i + k];
+            // Never absorb a lane that carries its own (sy), (ss), or (jp) sync flag.
+            if ((wk & ((1ull << 60u) | (1ull << 59u) | (1ull << 44u))) != 0ull) break;
+            if (ir3::decode_category(wk) != cat) break;
+            if (!is_rpt_candidate_base(wk)) break;
+            const uint32_t dstk = static_cast<uint32_t>((wk >> 32u) & 0xffu);
+            if (dstk != dst0 + k || dst0 + k >= 192u) break;
+
+            int trial_r[3] = {r_mode[0], r_mode[1], r_mode[2]};
+            bool ok = false;
+            if (cat == ir3::Category::Cat1) {
+                // Match [58:45] (opc, round, form, src_type, dst_type, ul) and [42] (sat).
+                constexpr uint64_t kCat1Mask = (0x3fffull << 45u) | (1ull << 42u);
+                if ((w0 & kCat1Mask) == (wk & kCat1Mask)) {
+                    const uint32_t form = static_cast<uint32_t>((w0 >> 53u) & 0x3u);
+                    if (form == 2u) {
+                        ok = ((w0 & 0xffffffffull) == (wk & 0xffffffffull));
+                        trial_r[0] = 0;
+                    } else if (form == 1u) {
+                        const uint32_t c0 = static_cast<uint32_t>(w0 & 0x7ffu);
+                        const uint32_t ck = static_cast<uint32_t>(wk & 0x7ffu);
+                        if (ck == c0 && trial_r[0] != 1) {
+                            trial_r[0] = 0;
+                            ok = true;
+                        } else if (ck == c0 + k && c0 + k < 2048u && trial_r[0] != 0) {
+                            trial_r[0] = 1;
+                            ok = true;
+                        }
+                    } else if (form == 0u) {
+                        const uint32_t s0 = static_cast<uint32_t>(w0 & 0xffu);
+                        const uint32_t sk = static_cast<uint32_t>(wk & 0xffu);
+                        if (sk == s0 && trial_r[0] != 1) {
+                            trial_r[0] = 0;
+                            ok = true;
+                        } else if (sk == s0 + k && s0 + k < 192u && trial_r[0] != 0) {
+                            trial_r[0] = 1;
+                            ok = true;
+                        }
+                    }
+                }
+            } else if (cat == ir3::Category::Cat2) {
+                // Match [58:52] (opc, full), [50:45] (cond, ei, dst_conv, ul), [42] (sat).
+                constexpr uint64_t kCat2Mask =
+                    (0x7full << 52u) | (0x3full << 45u) | (1ull << 42u);
+                if ((w0 & kCat2Mask) == (wk & kCat2Mask)) {
+                    const uint8_t opc = static_cast<uint8_t>((w0 >> 53u) & 0x3fu);
+                    const bool one_src =
+                        (opc == 0x04u || opc == 0x06u || opc == 0x09u || opc == 0x0au ||
+                         opc == 0x0bu || opc == 0x0cu || opc == 0x0du || opc == 0x1au ||
+                         opc == 0x1eu || opc == 0x33u || opc == 0x34u || opc == 0x35u ||
+                         opc == 0x3cu || opc == 0x3du);
+                    const uint16_t s1_0 = static_cast<uint16_t>(w0 & 0xffffu);
+                    const uint16_t s1_k = static_cast<uint16_t>(wk & 0xffffu);
+                    ok = match_multisrc_lane(s1_0, s1_k, k, trial_r[0]);
+                    if (ok) {
+                        const uint16_t s2_0 = static_cast<uint16_t>((w0 >> 16u) & 0xffffu);
+                        const uint16_t s2_k = static_cast<uint16_t>((wk >> 16u) & 0xffffu);
+                        if (one_src) {
+                            ok = (s2_0 == s2_k);
+                            trial_r[1] = 0;
+                        } else {
+                            ok = match_multisrc_lane(s2_0, s2_k, k, trial_r[1]);
+                        }
+                    }
+                }
+            } else if (cat == ir3::Category::Cat3) {
+                // Match [58:55] (opc), [46:45] (dst_conv, ul), [42] (sat), [31:30] (src3/2 neg),
+                // [14:13] (src1 neg, al_op).
+                constexpr uint64_t kCat3Mask = (0xfull << 55u) | (0x3ull << 45u) |
+                                               (1ull << 42u) | (0x3ull << 30u) | (0x3ull << 13u);
+                if ((w0 & kCat3Mask) == (wk & kCat3Mask)) {
+                    const uint16_t s1_0 = static_cast<uint16_t>(w0 & 0x1fffu);
+                    const uint16_t s1_k = static_cast<uint16_t>(wk & 0x1fffu);
+                    const uint32_t s2_0 = static_cast<uint32_t>((w0 >> 47u) & 0xffu);
+                    const uint32_t s2_k = static_cast<uint32_t>((wk >> 47u) & 0xffu);
+                    const uint16_t s3_0 = static_cast<uint16_t>((w0 >> 16u) & 0x1fffu);
+                    const uint16_t s3_k = static_cast<uint16_t>((wk >> 16u) & 0x1fffu);
+                    ok = match_cat3src_lane(s1_0, s1_k, k, trial_r[0]);
+                    if (ok) {
+                        if (s2_k == s2_0 && trial_r[1] != 1) {
+                            trial_r[1] = 0;
+                        } else if (s2_k == s2_0 + k && s2_0 + k < 192u && trial_r[1] != 0) {
+                            trial_r[1] = 1;
+                        } else {
+                            ok = false;
+                        }
+                    }
+                    if (ok) {
+                        ok = match_cat3src_lane(s3_0, s3_k, k, trial_r[2]);
+                    }
+                }
+            }
+            if (!ok) break;
+
+            // Strict cross-lane hazard check in unified 384-slot MERGEDREGS=1 register space:
+            // disallow ANY cross-lane RAW/WAW/WAR (self-in-place `dst[k] == src[k]` is legal!).
+            const SyncInsnMeta mk = decode_sync_meta(wk);
+            bool hazard = false;
+            for (uint32_t j = 0u; j < k; ++j) {
+                if (lane_meta[j].dsts.intersects(mk.srcs) ||
+                    lane_meta[j].dsts.intersects(mk.dsts) ||
+                    lane_meta[j].srcs.intersects(mk.dsts)) {
+                    hazard = true;
+                    break;
+                }
+            }
+            if (hazard) break;
+
+            lane_meta[k] = mk;
+            r_mode[0] = trial_r[0];
+            r_mode[1] = trial_r[1];
+            r_mode[2] = trial_r[2];
+            count = k + 1u;
+
+            const uint32_t kn = inline_nop_of(wk);
+            if (kn != 0u) {
+                tail_nop = kn;
+                break; // Trailing inline NOP ends this group cleanly.
+            }
+        }
+
+        // Only emit `(rptN)` when it strictly shrinks instruction count (`count >= 3`, or
+        // `count == 2 && tail_nop == 0` so no extra explicit `nop` cancels the saving).
+        if (count >= 3u || (count == 2u && tail_nop == 0u)) {
+            ir3::Insn fused = w0;
+            const uint64_t rpt = static_cast<uint64_t>(count - 1u);
+            fused = (fused & ~(0x3ull << 40u)) | (rpt << 40u);
+            if (cat == ir3::Category::Cat1) {
+                fused &= ~(1ull << 43u);
+                if (r_mode[0] == 1) fused |= (1ull << 43u);
+                if (((w0 >> 53u) & 0x3ull) == 0ull) {
+                    fused &= ~(1ull << 10u); // clear LAST kill hint on fused GPR mov
+                }
+            } else if (cat == ir3::Category::Cat2) {
+                fused &= ~((1ull << 43u) | (1ull << 51u));
+                if (r_mode[0] == 1) fused |= (1ull << 43u);
+                if (r_mode[1] == 1) fused |= (1ull << 51u);
+                // Clear LAST kill hints (bit 10 of GPR multisrc) on fused lanes.
+                if (((w0 >> 11u) & 0x7ull) == 0ull) fused &= ~(1ull << 10u);
+                if (((w0 >> 27u) & 0x7ull) == 0ull) fused &= ~(1ull << 26u);
+            } else if (cat == ir3::Category::Cat3) {
+                fused &= ~((1ull << 43u) | (1ull << 15u) | (1ull << 29u));
+                if (r_mode[0] == 1) fused |= (1ull << 43u);
+                if (r_mode[1] == 1) fused |= (1ull << 15u);
+                if (r_mode[2] == 1) fused |= (1ull << 29u);
+                if ((w0 & (1ull << 12u)) == 0ull) fused &= ~(1ull << 10u);
+                if (((w0 >> 16u) & (1ull << 12u)) == 0ull) fused &= ~(1ull << 26u);
+            }
+            const size_t new_pc = rebuilt.size();
+            for (uint32_t k = 0u; k < count; ++k) {
+                old_to_new[i + k] = new_pc;
+            }
+            rebuilt.push_back(fused);
+            if (tail_nop > 0u) {
+                rebuilt.push_back(
+                    ir3::emit_nop(ir3::SyncFlags{.repeat = static_cast<uint8_t>(tail_nop - 1u)}));
+            }
+            any_fused = true;
+            i += count;
+        } else {
+            old_to_new[i] = rebuilt.size();
+            rebuilt.push_back(w0);
+            ++i;
+        }
+    }
+
+    if (!any_fused) return;
+
+    old_to_new[n] = rebuilt.size();
+    for (size_t old_pc = 0u; old_pc < n; ++old_pc) {
+        const ir3::Insn ow = code[old_pc];
+        if (ir3::decode_category(ow) != ir3::Category::Cat0) continue;
+        const uint32_t opc = static_cast<uint32_t>((ow >> 55u) & 0xfu);
+        const bool hi = ((ow >> 49u) & 1ull) != 0ull;
+        const bool has_rel =
+            (!hi && (opc == 0x1u || opc == 0x2u)) ||
+            (hi && (opc == 0x4u || opc == 0x5u || opc == 0x7u));
+        if (!has_rel) continue;
+        const int32_t old_rel = static_cast<int32_t>(static_cast<uint32_t>(ow & 0xffffffffull));
+        const int64_t old_tgt = static_cast<int64_t>(old_pc) + old_rel;
+        if (old_tgt < 0 || old_tgt > static_cast<int64_t>(n)) continue;
+        const size_t new_pc = old_to_new[old_pc];
+        const size_t new_tgt = old_to_new[static_cast<size_t>(old_tgt)];
+        const int32_t new_rel =
+            static_cast<int32_t>(static_cast<int64_t>(new_tgt) - static_cast<int64_t>(new_pc));
+        rebuilt[new_pc] =
+            (rebuilt[new_pc] & ~0xffffffffull) | static_cast<uint64_t>(static_cast<uint32_t>(new_rel));
+    }
+
+    code = std::move(rebuilt);
 }
 
 // Post-codegen CFG fixed-point (sy)/(ss) sync legalizer on unified MERGEDREGS=1 16-bit slots.
@@ -4213,12 +6441,221 @@ std::string CompiledShader::disassembly() const {
 
 namespace {
 
+bool promote_f16_alu_to_f32_pass(SnapFunction& fn, uint32_t max_percent = 100u) {
+    uint32_t next_id = compute_max_inst_id(fn) + 1u;
+    const size_t cap = static_cast<size_t>(next_id);
+    if (cap <= 1u) return false;
+
+    std::vector<ValueType> orig_type(cap, ValueType::Void);
+    std::vector<uint8_t> blocked(cap, 0u);
+    for (const auto& h : fn.outlined_helpers) {
+        for (uint32_t v : h.out_vregs) {
+            if (v < cap) blocked[v] = 1u;
+        }
+    }
+    for (const Inst& ins : fn.insts) {
+        if (ins.dead) continue;
+        if (ins.id < cap && (ins.op != Op::Mov || ins.aux_id == 0u)) {
+            orig_type[ins.id] = ins.type;
+        }
+        if ((ins.op == Op::Mov || ins.op == Op::PtrAddImm) && ins.aux_id != 0u) {
+            if (ins.aux_id < cap) {
+                orig_type[ins.aux_id] = ins.type;
+                blocked[ins.aux_id] = 1u;
+            }
+            if (ins.id < cap) blocked[ins.id] = 1u;
+        } else if (ins.op != Op::Label && ins.op != Op::Branch && ins.op != Op::CondBranch &&
+                   ins.aux_id != 0u) {
+            if (ins.aux_id < cap) blocked[ins.aux_id] = 1u;
+            if (ins.id < cap) blocked[ins.id] = 1u;
+        }
+        if (has_multi_def_lanes(ins)) {
+            for (uint32_t lid : ins.vector_defs) {
+                if (lid != 0u && lid < cap) {
+                    orig_type[lid] = ins.type;
+                    blocked[lid] = 1u;
+                }
+            }
+            if (ins.vector_def4 != 0u && ins.vector_def4 < cap) {
+                orig_type[ins.vector_def4] = ins.type;
+                blocked[ins.vector_def4] = 1u;
+            }
+            if (ins.id < cap) blocked[ins.id] = 1u;
+        }
+    }
+
+    auto is_pure_f16_alu = [&](const Inst& ins) noexcept -> bool {
+        if (ins.dead || ins.type != ValueType::F16 || ins.aux_id != 0u ||
+            ins.id == 0u || ins.id >= cap || blocked[ins.id] || has_multi_def_lanes(ins)) {
+            return false;
+        }
+        switch (ins.op) {
+            case Op::FAdd:
+            case Op::FSub:
+            case Op::FMul:
+            case Op::FDiv:
+            case Op::FMad:
+            case Op::FMin:
+            case Op::FMax:
+            case Op::FNeg:
+            case Op::FAbs:
+            case Op::FRcp:
+            case Op::FRsq:
+            case Op::FExp2:
+            case Op::FLog2:
+            case Op::FSqrt:
+            case Op::FSin:
+            case Op::FCos:
+            case Op::FFloor:
+            case Op::FCeil:
+            case Op::FTrunc:
+            case Op::FRndne:
+            case Op::FSat:
+                return true;
+            case Op::Mov:
+                return ins.operands.size() == 1u &&
+                       ins.operands[0] < cap && orig_type[ins.operands[0]] == ValueType::F16;
+            case Op::Select:
+                return ins.operands.size() == 3u &&
+                       ins.operands[1] < cap && orig_type[ins.operands[1]] == ValueType::F16 &&
+                       ins.operands[2] < cap && orig_type[ins.operands[2]] == ValueType::F16;
+            default:
+                return false;
+        }
+    };
+
+    size_t total_alu = 0u;
+    for (const Inst& ins : fn.insts) {
+        if (is_pure_f16_alu(ins)) ++total_alu;
+    }
+    const size_t promote_limit =
+        (max_percent >= 100u) ? total_alu : ((total_alu * max_percent) / 100u);
+
+    std::vector<uint8_t> promoted(cap, 0u);
+    size_t promoted_count = 0u;
+    for (const Inst& ins : fn.insts) {
+        if (promoted_count >= promote_limit) break;
+        if (is_pure_f16_alu(ins)) {
+            promoted[ins.id] = 1u;
+            ++promoted_count;
+        }
+    }
+
+    // Promote ConstF16 when full promotion is requested, or when all its uses are promoted.
+    std::vector<uint32_t> total_uses(cap, 0u);
+    std::vector<uint32_t> promoted_uses(cap, 0u);
+    for (const Inst& ins : fn.insts) {
+        if (ins.dead) continue;
+        const bool dst_prom = (ins.id < cap && promoted[ins.id] != 0u);
+        const size_t start_k = (ins.op == Op::Select) ? 1u : 0u;
+        for (size_t k = start_k; k < ins.operands.size(); ++k) {
+            const uint32_t op_id = ins.operands[k];
+            if (op_id < cap) {
+                ++total_uses[op_id];
+                if (dst_prom) ++promoted_uses[op_id];
+            }
+        }
+    }
+    for (const Inst& ins : fn.insts) {
+        if (ins.dead || ins.op != Op::ConstF16 || ins.type != ValueType::F16 ||
+            ins.aux_id != 0u || ins.id == 0u || ins.id >= cap || blocked[ins.id] ||
+            has_multi_def_lanes(ins)) {
+            continue;
+        }
+        if (max_percent >= 100u ||
+            (total_uses[ins.id] > 0u && promoted_uses[ins.id] == total_uses[ins.id])) {
+            promoted[ins.id] = 1u;
+            ++promoted_count;
+        }
+    }
+
+    if (promoted_count == 0u) return false;
+
+    std::vector<Inst> out_insts;
+    out_insts.reserve(fn.insts.size() + promoted_count);
+    for (Inst ins : fn.insts) {
+        if (ins.dead) {
+            out_insts.push_back(std::move(ins));
+            continue;
+        }
+        const bool is_prom = (ins.id < cap && promoted[ins.id] != 0u);
+        if (is_prom) {
+            if (ins.op == Op::ConstF16) {
+                ins.op = Op::ConstF32;
+                ins.type = ValueType::F32;
+                ins.imm_bits = f16_to_f32_bits(static_cast<uint16_t>(ins.imm_bits & 0xffffu));
+                out_insts.push_back(std::move(ins));
+                continue;
+            }
+            const size_t start_k = (ins.op == Op::Select) ? 1u : 0u;
+            std::vector<std::pair<uint32_t, uint32_t>> ext_map;
+            for (size_t k = start_k; k < ins.operands.size(); ++k) {
+                const uint32_t op_id = ins.operands[k];
+                if (op_id < cap && !promoted[op_id] && orig_type[op_id] == ValueType::F16) {
+                    uint32_t mapped = 0u;
+                    for (const auto& kv : ext_map) {
+                        if (kv.first == op_id) { mapped = kv.second; break; }
+                    }
+                    if (mapped == 0u) {
+                        Inst ext{};
+                        ext.id = next_id++;
+                        ext.op = Op::FPExt;
+                        ext.type = ValueType::F32;
+                        ext.operands = {op_id};
+                        mapped = ext.id;
+                        ext_map.push_back({op_id, mapped});
+                        out_insts.push_back(std::move(ext));
+                    }
+                    ins.operands[k] = mapped;
+                }
+            }
+            ins.type = ValueType::F32;
+            out_insts.push_back(std::move(ins));
+        } else {
+            if (ins.op == Op::FPExt && ins.type == ValueType::F32 && ins.aux_id == 0u &&
+                ins.operands.size() == 1u && ins.operands[0] < cap && promoted[ins.operands[0]]) {
+                ins.op = Op::Mov;
+                out_insts.push_back(std::move(ins));
+                continue;
+            }
+            const size_t start_k = (ins.op == Op::Select) ? 1u : 0u;
+            std::vector<std::pair<uint32_t, uint32_t>> trunc_map;
+            for (size_t k = start_k; k < ins.operands.size(); ++k) {
+                const uint32_t op_id = ins.operands[k];
+                if (op_id < cap && promoted[op_id]) {
+                    uint32_t mapped = 0u;
+                    for (const auto& kv : trunc_map) {
+                        if (kv.first == op_id) { mapped = kv.second; break; }
+                    }
+                    if (mapped == 0u) {
+                        Inst tr{};
+                        tr.id = next_id++;
+                        tr.op = Op::FPTrunc;
+                        tr.type = ValueType::F16;
+                        tr.operands = {op_id};
+                        mapped = tr.id;
+                        trunc_map.push_back({op_id, mapped});
+                        out_insts.push_back(std::move(tr));
+                    }
+                    ins.operands[k] = mapped;
+                }
+            }
+            out_insts.push_back(std::move(ins));
+        }
+    }
+
+    fn.insts = std::move(out_insts);
+    dce_pass(fn);
+    return true;
+}
+
 bool compile_ir3_impl(SnapFunction fn,
                       bool allow_sched,
                       bool allow_ubo_promote,
                       bool compact_barrier_regs,
                       CompiledShader* out_shader,
-                      std::string* out_error) {
+                      std::string* out_error,
+                      bool reserve_low_for_half = false) {
     if (!out_shader) {
         if (out_error) *out_error = "null output shader";
         return false;
@@ -4226,6 +6663,12 @@ bool compile_ir3_impl(SnapFunction fn,
 
     // Pre-passes (`fold_ptr_add_imm_pass`, `opt_snapir_pass`, `fuse_fma_pass`, `dce_pass`) are
     // already executed once in `Ir3Codegen::compile()` before any retry attempt.
+    // dispatchThreads launches whole groups here, while Metal runs no thread past the grid (kernels
+    // index by thread position without a bounds check): every compute kernel gets the early exit
+    // (it never fires for a grid of whole groups or an indirect dispatch).
+    if (fn.stage == ShaderStage::Compute) fn.uses_non_uniform_grid = true;
+    // After spilling (which may add private memory): group slots of the private memory buffer.
+    if (fn.stage == ShaderStage::Compute) private_slot_pass(fn);
     if (allow_sched) {
         schedule_snapir_pass(fn);
     }
@@ -4242,23 +6685,35 @@ bool compile_ir3_impl(SnapFunction fn,
     out_shader->uses_rog_attachment = fn.uses_rog_attachment;
     out_shader->uses_rog_buffer = fn.uses_rog_buffer;
     out_shader->local_mem_bytes = fn.static_local_mem_bytes;
+    out_shader->private_mem_bytes = fn.private_mem_bytes;
+    out_shader->private_mem_in_buffer = fn.private_memory == PrivateMemory::Device;
+    out_shader->max_work_group_size = fn.max_work_group_size;
     out_shader->uses_quad_ops = fn.uses_quad_ops;
     out_shader->uses_simd_ops = fn.uses_simd_ops;
     out_shader->uses_point_coord = fn.uses_point_coord;
     out_shader->uses_sample_freq = fn.uses_sample_freq;
     out_shader->uses_hw_rt = fn.uses_hw_rt;
 
+    auto is_ubo0_ptr_binding = [](BindingKind k) noexcept -> bool {
+        return k == BindingKind::Buffer ||
+               k == BindingKind::AccelerationStructure ||
+               k == BindingKind::IntersectionFunctionTable ||
+               k == BindingKind::VisibleFunctionTable;
+    };
+
     // Pre-RA UBO Preamble `ldc.k` Promotion (`ST6_UBO #1..#14`):
-    // Identify read-only Metal buffers with static-offset loads <= 512 B (<= 32 vec4s) so they
+    // Identify read-only Metal buffers with static-offset loads <= 2048 B (<= 128 vec4s) so they
     // are bulk-loaded in 4-vec4-aligned chunks ONCE per wave in the A750 early preamble instead
     // of per-pixel scalar `ldg` + `(sy)` (`ir3-cat6.xml` `ldc.k` loads any count, 4-vec4 aligned;
     // e.g. Liquid Glass `GlassBackgroundUniforms` is 288 B -> `ldc.20.k`, proven on A750 silicon).
-    constexpr uint32_t kMaxPromotedUboBytes = 1024u; // <= 64 vec4s per single ldc.k
+    constexpr uint32_t kMaxPromotedUboBytes = 2048u; // <= 128 vec4s per single ldc.k
     struct PromotedLoadSpec {
         uint32_t promo_idx = 0u;   // index into out_shader->promoted_ubos
         uint32_t byte_offset = 0u; // byte offset within that Metal buffer
         bool direct_c32 = false;   // true: 32-bit 4B-aligned load -> lives directly in c[cid], 0 GPRs
+        bool direct_c16 = false;   // true: 16-bit 2B-aligned load -> lives directly in hc[hcid], 0 GPRs
         ValueType val_type = ValueType::F32;
+        [[nodiscard]] bool is_direct_const() const noexcept { return direct_c32 || direct_c16; }
     };
     std::unordered_map<uint32_t, PromotedLoadSpec> promoted_load_specs;
     {
@@ -4339,15 +6794,16 @@ bool compile_ir3_impl(SnapFunction fn,
                 if (a.load_count != b.load_count) return a.load_count > b.load_count;
                 return a.metal_slot < b.metal_slot;
             });
-            // Shared A750 constant RAM invariant: <= 112 (UBO#0) + 92 (UBO#1..14) + 4 (UBO#15) = 208 vec4s
-            // per stage -> VS + FS <= 416 <= 512 vec4s ALWAYS, and every ldc.k count is 4-vec4 aligned (<= 32).
-            uint32_t promo_budget_v4 = 92u;
+            // Shared A750 constant RAM invariant: UBO#0 + promoted UBO#1..14 + tile UBO#15 <= 208 vec4s
+            // per stage -> VS + FS <= 416 <= 512 vec4s ALWAYS, and every ldc.k count is 4-vec4 aligned.
+            // Literal pool below dynamically uses the remaining budget (`204 - used_promo_v4` vec4s).
+            uint32_t promo_budget_v4 = 144u;
             std::unordered_map<uint32_t, uint32_t> slot_to_promo_idx;
             for (const SlotCand& sc : ranked) {
                 if (out_shader->promoted_ubos.size() >= 14u) break; // Reserve ST6_UBO #15 for per-bin GMEM tile consts
                 const uint32_t raw_v4 = (sc.max_end_byte + 15u) / 16u;
                 const uint32_t aligned_v4 = (raw_v4 + 3u) & ~3u; // 4-vec4 aligned for A750 ldc.k
-                if (raw_v4 == 0u || aligned_v4 > 64u || aligned_v4 > promo_budget_v4) continue;
+                if (raw_v4 == 0u || aligned_v4 > 128u || aligned_v4 > promo_budget_v4) continue;
                 promo_budget_v4 -= aligned_v4;
                 const uint32_t pidx = static_cast<uint32_t>(out_shader->promoted_ubos.size());
                 PromotedUboInfo pu{};
@@ -4372,8 +6828,9 @@ bool compile_ir3_impl(SnapFunction fn,
                     if (off < 0 || off + access_sz > static_cast<int64_t>(kMaxPromotedUboBytes)) continue;
                     if (!ins.flag && (off % access_sz) != 0) continue;
                     const bool direct32 = (!ins.flag && !is_half_type(ins.type) && (off % 4 == 0));
+                    const bool direct16 = (!ins.flag && is_half_type(ins.type) && (off % 2 == 0));
                     promoted_load_specs[ins.id] = PromotedLoadSpec{
-                        pit->second, static_cast<uint32_t>(off), direct32, ins.type};
+                        pit->second, static_cast<uint32_t>(off), direct32, direct16, ins.type};
                 }
                 // Clear pointer operands of promoted loads and kill dead pointer-calc chains (Param/PtrAddImm)
                 // so eliminated uniform buffer pointers consume ZERO GPRs!
@@ -4403,13 +6860,12 @@ bool compile_ir3_impl(SnapFunction fn,
                     if (!killed) break;
                 }
 
-                // Sink sub-32b promoted UBO loads (`!direct_c32`, e.g. packed byte/half config
-                // struct fields loaded in BB_entry) to their non-loop use blocks so they don't
-                // hog dozens of persistent half GPRs across the entire shader.
+                // Sink byte-sized promoted UBO loads (`!is_direct_const()`) to their non-loop use
+                // blocks so they don't hog persistent half GPRs across the entire shader.
                 {
                     bool has_sub32_promo = false;
                     for (const auto& [id, spec] : promoted_load_specs) {
-                        if (!spec.direct_c32) {
+                        if (!spec.is_direct_const()) {
                             has_sub32_promo = true;
                             break;
                         }
@@ -4483,7 +6939,7 @@ bool compile_ir3_impl(SnapFunction fn,
                             const Inst& ins = fn.insts[i];
                             if (ins.dead || ins.op != Op::LoadGlobal || ins.aux_id != 0u) continue;
                             auto pit = promoted_load_specs.find(ins.id);
-                            if (pit != promoted_load_specs.end() && !pit->second.direct_c32) {
+                            if (pit != promoted_load_specs.end() && !pit->second.is_direct_const()) {
                                 cand_def_idx[ins.id] = i;
                             }
                         }
@@ -4498,6 +6954,19 @@ bool compile_ir3_impl(SnapFunction fn,
                                 }
                             }
                         }
+                        size_t live_inst_cnt = 0u;
+                        for (const Inst& ins : fn.insts) {
+                            if (!ins.dead) ++live_inst_cnt;
+                        }
+                        // Cap multi-BB sub-32b UBO load cloning when shader size approaches the
+                        // 127-block (2032 IR3 insn) SP L1 I-cache limit so heavy Fragment shaders
+                        // (e.g. Liquid Glass) stay resident in L1 I-cache. Single-BB sinking
+                        // (ub_map.size() == 1) adds zero instructions and always runs.
+                        const size_t max_clone_bbs = (live_inst_cnt >= 1400u) ? 1u
+                                                     : ((live_inst_cnt >= 1000u) ? 2u : 6u);
+                        const size_t clone_budget = (live_inst_cnt >= 1400u) ? 0u
+                                                    : ((live_inst_cnt >= 1000u) ? 64u : 512u);
+                        size_t cloned_added = 0u;
                         std::unordered_map<size_t, std::vector<Inst>> insert_before;
                         for (const auto& [cid, def_idx] : cand_def_idx) {
                             auto uit = cand_use_bbs.find(cid);
@@ -4507,7 +6976,9 @@ bool compile_ir3_impl(SnapFunction fn,
                                 continue;
                             }
                             const auto& ub_map = uit->second;
-                            if (ub_map.size() > 6u) continue;
+                            if (ub_map.size() > max_clone_bbs) continue;
+                            const size_t extra = (ub_map.size() > 1u) ? (ub_map.size() - 1u) : 0u;
+                            if (extra > 0u && cloned_added + extra > clone_budget) continue;
                             const size_t def_bb = bb_of[def_idx];
                             bool can_sink = true;
                             for (const auto& [ub, first_idx] : ub_map) {
@@ -4518,6 +6989,7 @@ bool compile_ir3_impl(SnapFunction fn,
                                 }
                             }
                             if (!can_sink) continue;
+                            cloned_added += extra;
                             const PromotedLoadSpec spec = promoted_load_specs.at(cid);
                             const Inst orig_inst = fn.insts[def_idx];
                             for (const auto& [ub, first_idx] : ub_map) {
@@ -4577,8 +7049,16 @@ bool compile_ir3_impl(SnapFunction fn,
                     case Op::Return:
                     case Op::Discard:
                     case Op::Barrier:
+                    case Op::MemFence:
                     case Op::AtomicGlobal:
                     case Op::AtomicLocal:
+                    case Op::AtomicImage:
+                    case Op::ImageLoad2D:
+                    case Op::ImageStore2D:
+                    case Op::ImageLoadEx:
+                    case Op::ImageStoreEx:
+                    case Op::RogLock:
+                    case Op::RogUnlock:
                         return true;
                     default:
                         return false;
@@ -4731,10 +7211,8 @@ bool compile_ir3_impl(SnapFunction fn,
     std::vector<PreambleHoistSpec> preamble_hoisted;
     std::unordered_map<uint32_t, ir3::Reg> preamble_hoisted_regs;
     {
-        static const bool expand_preamble = []() noexcept {
-            const char* v = std::getenv("SNAPMETAL_EXPAND_PREAMBLE");
-            return v && v[0] == '1';
-        }();
+        const char* ep_v = std::getenv("SNAPMETAL_EXPAND_PREAMBLE");
+        const bool expand_preamble = (ep_v && ep_v[0] == '1');
         if (expand_preamble &&
             (fn.stage == ShaderStage::Vertex || fn.stage == ShaderStage::Fragment ||
              is_compute_like_stage(fn.stage))) {
@@ -4950,8 +7428,8 @@ bool compile_ir3_impl(SnapFunction fn,
             continue;
         }
         if (auto plit = promoted_load_specs.find(ins.id);
-            plit != promoted_load_specs.end() && plit->second.direct_c32) {
-            // 32-bit promoted UBO load lives directly in constant RAM `c[cid]` (0 persistent GPRs).
+            plit != promoted_load_specs.end() && plit->second.is_direct_const()) {
+            // 32-bit/16-bit promoted UBO load lives directly in constant RAM `c[cid]`/`hc[hcid]` (0 GPRs).
             val_types[ins.id] = ins.type;
             continue;
         }
@@ -5254,7 +7732,7 @@ bool compile_ir3_impl(SnapFunction fn,
         if (auto ait = alias_root.find(cid); ait != alias_root.end()) cid = ait->second;
         auto plit = promoted_load_specs.find(cid);
         if (const_defs.count(cid) || remat_param_ptrs.count(cid) ||
-            (plit != promoted_load_specs.end() && plit->second.direct_c32)) {
+            (plit != promoted_load_specs.end() && plit->second.is_direct_const())) {
             canon_dense[id] = 0u;
         } else if (auto tit = tex_group_of.find(cid); tit != tex_group_of.end()) {
             canon_dense[id] = tit->second;
@@ -5268,7 +7746,7 @@ bool compile_ir3_impl(SnapFunction fn,
         if (auto ait = alias_root.find(id); ait != alias_root.end()) id = ait->second;
         if (const_defs.count(id) || remat_param_ptrs.count(id)) return 0u;
         if (auto plit = promoted_load_specs.find(id);
-            plit != promoted_load_specs.end() && plit->second.direct_c32) {
+            plit != promoted_load_specs.end() && plit->second.is_direct_const()) {
             return 0u;
         }
         if (auto tit = tex_group_of.find(id); tit != tex_group_of.end()) return tit->second;
@@ -5319,6 +7797,7 @@ bool compile_ir3_impl(SnapFunction fn,
     out_shader->sampler_count = has_samp ? (max_samp_slot + 1u) : 0u;
     out_shader->const_dwords_needed = has_param ? max_param_slot : 0u;
     out_shader->has_unlowered_intrinsic = fn.has_unlowered_intrinsic;
+    out_shader->unlowered_callees = fn.unlowered_callees;
 
     // Detect compute/tile/mesh/object/tess system values, local memory, imageblock, UAV/IBO, ROG, and barriers.
     bool cs_need_local_id = false;
@@ -5466,6 +7945,8 @@ bool compile_ir3_impl(SnapFunction fn,
                     break;
                 case SysValueKind::AmplificationId:
                 case SysValueKind::AmplificationCount:
+                case SysValueKind::BaseVertex:
+                case SysValueKind::BaseInstance:
                     need_tess_consts = true;
                     break;
                 case SysValueKind::PatchId:
@@ -5523,6 +8004,18 @@ bool compile_ir3_impl(SnapFunction fn,
                         cs_need_wgid = true;
                         cs_need_dispatch_consts = true;
                         break;
+                    case SysValueKind::PrivateThreadIndex:
+                        cs_need_local_id = true;
+                        cs_need_local_id_z = true;
+                        cs_need_wgid = true;
+                        cs_need_dispatch_consts = true;
+                        break;
+                    case SysValueKind::PrivateMemBase:
+                    case SysValueKind::PrivateMemPtr:
+                    case SysValueKind::PrivateThreadCount:
+                    case SysValueKind::PrivateSlotMap:
+                    case SysValueKind::PrivateSlotCount:
+                    case SysValueKind::PrivateSlotMailbox:
                     case SysValueKind::LocalSizeX:
                     case SysValueKind::LocalSizeY:
                     case SysValueKind::LocalSizeZ:
@@ -5573,7 +8066,7 @@ bool compile_ir3_impl(SnapFunction fn,
     auto alloc_ubo0_vec4s = [&](uint32_t count) -> uint32_t {
         uint32_t base_dw = out_shader->const_dwords_needed;
         for (const auto& b : fn.bindings) {
-            if (b.kind == BindingKind::Buffer) {
+            if (is_ubo0_ptr_binding(b.kind)) {
                 base_dw = std::max<uint32_t>(base_dw, (b.slot + 1u) * 2u);
             }
         }
@@ -5582,9 +8075,10 @@ bool compile_ir3_impl(SnapFunction fn,
             out_shader->const_dwords_needed, (base_v4 + count) * 4u);
         return base_v4;
     };
+    if (fn.private_memory != PrivateMemory::Registers && fn.private_mem_bytes != 0u) cs_need_dispatch_consts = true;
     if (cs_need_dispatch_consts) {
         out_shader->uses_cs_dispatch_consts = true;
-        out_shader->cs_dispatch_const_vec4 = alloc_ubo0_vec4s(2u);
+        out_shader->cs_dispatch_const_vec4 = alloc_ubo0_vec4s(fn.private_memory != PrivateMemory::Registers ? 5u : 2u);
     }
     if (need_tile_consts) {
         out_shader->uses_tile_consts = true;
@@ -5601,7 +8095,12 @@ bool compile_ir3_impl(SnapFunction fn,
     }
     if (need_tess_consts) {
         out_shader->uses_tess_consts = true;
-        out_shader->tess_const_vec4 = alloc_ubo0_vec4s(2u);
+        out_shader->tess_const_vec4 = alloc_ubo0_vec4s(3u);
+    }
+    if (!fn.const_global_data.empty()) {
+        out_shader->uses_const_global_data = true;
+        out_shader->const_global_ptr_vec4 = alloc_ubo0_vec4s(1u);
+        out_shader->const_global_data = fn.const_global_data;
     }
     if (cs_need_wgid) {
         out_shader->uses_cs_workgroup_id = true;
@@ -5697,6 +8196,9 @@ bool compile_ir3_impl(SnapFunction fn,
     // Pre-color Vertex VFD inputs & build vfd_inputs table.
     // Adreno VFD_FETCH_INSTR / VFD_DEST_CNTL always unpacks vertex attributes (including Half4 /
     // UChar4Norm) into full 32-bit `r` registers, never `hr`.
+    // Track VFD entry registers separately so VertexId/InstanceId never collide with r0..rK at entry
+    // while still allowing RA to reuse dead VFD slots later in the shader.
+    RegMask vfd_entry_mask{};
     if (fn.stage == ShaderStage::Vertex) {
         std::map<uint32_t, uint8_t> vfd_slots_mask;
         for (const Inst& ins : fn.insts) {
@@ -5710,7 +8212,9 @@ bool compile_ir3_impl(SnapFunction fn,
                 RegAlloc ra{};
                 ra.reg = ir3::make_full_reg(vec4, ins.comp & 0x3u);
                 allocs[ins.id] = ra;
-                assigned_mask[ins.id] = mask_for_reg(ra.reg);
+                const RegMask rm = mask_for_reg(ra.reg);
+                assigned_mask[ins.id] = rm;
+                vfd_entry_mask.or_with(rm);
                 record_footprint(ra.reg);
             }
         }
@@ -5830,7 +8334,8 @@ bool compile_ir3_impl(SnapFunction fn,
     }
     if (has_sample_mask_in_sv) {
         // Adreno SP_REG_PROG_ID_0.COVREGID loads a full 32-bit sample coverage bitmask (0 for helper lanes).
-        const std::optional<ir3::Reg> fr = find_full_scalar(global_reserved_mask, false);
+        const std::optional<ir3::Reg> fr =
+            find_full_scalar(global_reserved_mask, false, reserve_low_for_half);
         if (!fr.has_value() && reg_pressure_err.empty()) {
             reg_pressure_err = "register pressure exceeded 48 full-vec4 limit in " + fn.name;
         }
@@ -5846,7 +8351,10 @@ bool compile_ir3_impl(SnapFunction fn,
     ir3::Reg tess_vertex_id_hw_reg = ir3::make_full_reg(0u, 0u);
     bool has_tess_vertex_id_hw = false;
     if (need_tess_vertex_id && fn.stage == ShaderStage::Vertex) {
-        const std::optional<ir3::Reg> vr = find_full_scalar(global_reserved_mask, false);
+        RegMask vs_sv_avoid = global_reserved_mask;
+        vs_sv_avoid.or_with(vfd_entry_mask);
+        const std::optional<ir3::Reg> vr =
+            find_full_scalar(vs_sv_avoid, false, reserve_low_for_half);
         if (!vr.has_value()) {
             if (reg_pressure_err.empty()) {
                 reg_pressure_err = "register pressure exceeded 48 full-vec4 limit in " + fn.name;
@@ -5877,9 +8385,11 @@ bool compile_ir3_impl(SnapFunction fn,
             (fn.stage == ShaderStage::Vertex) &&
             (ins.sysval == SysValueKind::VertexId || ins.sysval == SysValueKind::InstanceId);
         const bool is_h = !is_vfd_sv && is_half_type(sv_ty);
+        RegMask sv_avoid = global_reserved_mask;
+        if (fn.stage == ShaderStage::Vertex) sv_avoid.or_with(vfd_entry_mask);
         const std::optional<ir3::Reg> r =
-            is_h ? find_half_scalar(global_reserved_mask)
-                 : find_full_scalar(global_reserved_mask, false);
+            is_h ? find_half_scalar(sv_avoid)
+                 : find_full_scalar(sv_avoid, false, reserve_low_for_half);
         if (!r.has_value()) {
             if (reg_pressure_err.empty()) {
                 reg_pressure_err =
@@ -6331,9 +8841,9 @@ bool compile_ir3_impl(SnapFunction fn,
         }
     }
 
-    // Pass 2A/2B/2C: Exact bitset-deduplicated graph coloring for <= 4096 vars, and
-    // O(N log N) 2-pass linear-scan interval RA fallback for > 4096 vars (eliminating
-    // O(N^2 log N) duplicate-edge blowup and >2.4 GB RAM spikes on huge shaders!).
+    // Pass 2A/2B/2C: Exact bitset-deduplicated graph coloring for <= 16384 vars (needed for
+    // complex system uber-shaders like RenderBox uber_fragment with ~13k insts), and O(N log N)
+    // 2-pass linear-scan interval RA fallback for > 16384 vars.
     auto get_insn_def_uses = [&](size_t idx, std::vector<uint32_t>& defs, std::vector<uint32_t>& uses) {
         uses.clear();
         defs.clear();
@@ -6428,7 +8938,7 @@ bool compile_ir3_impl(SnapFunction fn,
                 break;
             }
             case VarClass::FullScalar: {
-                if (auto r = find_full_scalar(busy, prefer_high); r.has_value()) {
+                if (auto r = find_full_scalar(busy, prefer_high, reserve_low_for_half); r.has_value()) {
                     ra.reg = *r;
                     used = mask_for_reg(*r);
                     record_footprint(*r);
@@ -6437,7 +8947,7 @@ bool compile_ir3_impl(SnapFunction fn,
                 break;
             }
             case VarClass::FullPtr64: {
-                if (auto p = find_full_vec2(busy, prefer_high); p.has_value()) {
+                if (auto p = find_full_vec2(busy, prefer_high, reserve_low_for_half); p.has_value()) {
                     ra.reg = p->first;
                     ra.hi_reg = p->second;
                     used = mask_for_ptr(p->first, p->second);
@@ -6457,7 +8967,7 @@ bool compile_ir3_impl(SnapFunction fn,
                 break;
             }
             case VarClass::FullVec4: {
-                if (auto r = find_full_vec4(busy, prefer_high); r.has_value()) {
+                if (auto r = find_full_vec4(busy, prefer_high, reserve_low_for_half); r.has_value()) {
                     ra.reg = *r;
                     used = mask_for_vec4(*r);
                     record_footprint(*r);
@@ -6611,13 +9121,158 @@ bool compile_ir3_impl(SnapFunction fn,
                 vars_to_color.push_back(ColorItem{vid, vi, var_class_priority(vc), deg, vc});
             }
         }
-        std::sort(vars_to_color.begin(), vars_to_color.end(), [](const ColorItem& a, const ColorItem& b) {
-            if (a.prio != b.prio) return a.prio > b.prio;
-            if (a.deg != b.deg) return a.deg > b.deg;
-            return a.vid < b.vid;
-        });
+        if (fn.ra_definition_order) {
+            // Kernels spilled to a given number of live values: on graphs of tens of thousands of values
+            // (MLX qmm, ~11k instructions) definition order colours with that many registers where
+            // widest/highest-degree first needs far more; on smaller ones it is the other way round.
+            std::unordered_map<uint32_t, size_t> first_def;
+            for (size_t i = 0u; i < fn.insts.size(); ++i) {
+                const Inst& ins = fn.insts[i];
+                if (ins.dead) continue;
+                const uint32_t d = (ins.op == Op::Mov && ins.aux_id != 0u) ? ins.aux_id : ins.id;
+                first_def.emplace(d, i);
+                for (uint32_t lane : ins.vector_defs) {
+                    if (lane != 0u) first_def.emplace(lane, i);
+                }
+            }
+            const auto def_at = [&](uint32_t vid) {
+                const auto it = first_def.find(vid);
+                return it == first_def.end() ? SIZE_MAX : it->second;
+            };
+            std::sort(vars_to_color.begin(), vars_to_color.end(), [&](const ColorItem& a, const ColorItem& b) {
+                const size_t da = def_at(a.vid), db = def_at(b.vid);
+                if (da != db) return da < db;
+                if (a.prio != b.prio) return a.prio > b.prio;
+                return a.vid < b.vid;
+            });
+        } else {
+            std::sort(vars_to_color.begin(), vars_to_color.end(), [](const ColorItem& a, const ColorItem& b) {
+                if (a.prio != b.prio) return a.prio > b.prio;
+                if (a.deg != b.deg) return a.deg > b.deg;
+                return a.vid < b.vid;
+            });
+        }
+
+        // Pre-color consecutive 2..4-channel half SimdOp shuffle batches into contiguous
+        // even-aligned half scalars (hrN.x..w) when interference-free so packed 32-bit
+        // shfl.u32 + sel.b32 and subsequent (rpt3)mad.f16 trigger without extra moves or regs.
+        if (bit_words > 0u && out_shader->uses_simd_ops && !fn.ra_definition_order) {
+            for (size_t i = 0u; i + 1u < fn.insts.size(); ++i) {
+                const Inst& i0 = fn.insts[i];
+                if (i0.dead || i0.op != Op::SimdOp || !is_half_type(i0.type)) continue;
+                const auto sop0 = static_cast<SimdSubOp>(i0.subop);
+                if (sop0 != SimdSubOp::ShuffleUp && sop0 != SimdSubOp::ShuffleDown &&
+                    sop0 != SimdSubOp::ShuffleFillUp && sop0 != SimdSubOp::ShuffleFillDown) {
+                    continue;
+                }
+                const bool is_fill0 =
+                    (sop0 == SimdSubOp::ShuffleFillUp || sop0 == SimdSubOp::ShuffleFillDown);
+                const bool has_fill0 = is_fill0 && (i0.operands.size() >= 3u);
+                const size_t dpos = has_fill0 ? 2u : 1u;
+                if (i0.operands.size() <= dpos) continue;
+                const uint32_t d_id0 = i0.operands[dpos];
+                const size_t bb0 = inst_to_bb[i];
+                std::array<uint32_t, 4> bvids{};
+                std::array<uint32_t, 4> bvis{};
+                uint32_t bn = 0u;
+                for (uint32_t k = 0u; k < 4u && (i + k) < fn.insts.size(); ++k) {
+                    if (inst_to_bb[i + k] != bb0) break;
+                    const Inst& ck = fn.insts[i + k];
+                    if (ck.dead || ck.op != Op::SimdOp || !is_half_type(ck.type) ||
+                        static_cast<SimdSubOp>(ck.subop) != sop0) {
+                        break;
+                    }
+                    const bool cf = is_fill0 && (ck.operands.size() >= 3u);
+                    if (cf != has_fill0 || ck.operands.size() <= dpos || ck.operands[dpos] != d_id0) {
+                        break;
+                    }
+                    const uint32_t vi = find_var_idx(ck.id);
+                    if (vi == UINT32_MAX || has_assigned_by_idx[vi]) break;
+                    auto vcit = var_class.find(ck.id);
+                    if (vcit == var_class.end() || vcit->second != VarClass::HalfScalar) break;
+                    bvids[bn] = ck.id;
+                    bvis[bn] = vi;
+                    ++bn;
+                }
+                if (bn >= 2u) {
+                    const uint32_t group_n = (bn == 4u) ? 4u : 2u;
+                    const uint32_t step = (group_n == 4u) ? 4u : 2u;
+                    RegMask union_busy = global_reserved_mask;
+                    for (uint32_t k = 0u; k < group_n; ++k) {
+                        const uint64_t* row = &adj_bits[static_cast<size_t>(bvis[k]) * bit_words];
+                        for (size_t w = 0u; w < bit_words; ++w) {
+                            uint64_t bits = row[w] & assigned_bits[w];
+                            while (bits != 0ull) {
+                                const uint32_t bit = static_cast<uint32_t>(__builtin_ctzll(bits));
+                                bits &= (bits - 1ull);
+                                union_busy.or_with(assigned_mask_by_idx[w * 64u + bit]);
+                            }
+                        }
+                    }
+                    for (uint32_t base = 0u; base + group_n <= 192u; base += step) {
+                        if (!union_busy.test_range(base, group_n)) {
+                            for (uint32_t k = 0u; k < group_n; ++k) {
+                                const uint32_t s = base + k;
+                                const ir3::Reg r = ir3::make_half_reg(
+                                    static_cast<uint8_t>(s >> 2u), static_cast<uint8_t>(s & 3u));
+                                RegAlloc ra{};
+                                ra.reg = r;
+                                const RegMask rm = mask_for_reg(r);
+                                record_footprint(r);
+                                allocs[bvids[k]] = ra;
+                                assigned_mask[bvids[k]] = rm;
+                                assigned_mask_by_idx[bvis[k]] = rm;
+                                has_assigned_by_idx[bvis[k]] = 1u;
+                                assigned_bits[bvis[k] >> 6u] |= (1ull << (bvis[k] & 63u));
+                            }
+                            break;
+                        }
+                    }
+                    i += static_cast<size_t>(bn - 1u);
+                }
+            }
+        }
+
+        // Build Chaitin-Briggs biased copy-coalescing hints from PHI & SSA Op::Mov edges
+        // between non-interfering same-class scalars so coloring eliminates redundant GPR movs!
+        std::vector<std::array<uint32_t, 4>> move_hints;
+        std::vector<uint8_t> move_hint_cnt;
+        if (bit_words > 0u && !fn.ra_definition_order) {
+            move_hints.resize(num_vars);
+            move_hint_cnt.assign(num_vars, 0u);
+            auto add_move_hint = [&](uint32_t a, uint32_t b) noexcept {
+                if (a == UINT32_MAX || b == UINT32_MAX || a == b) return;
+                if ((adj_bits[static_cast<size_t>(a) * bit_words + (b >> 6u)] & (1ull << (b & 63u))) != 0ull) {
+                    return;
+                }
+                const auto ita = var_class.find(id_by_idx[a]);
+                const auto itb = var_class.find(id_by_idx[b]);
+                if (ita == var_class.end() || itb == var_class.end() || ita->second != itb->second) return;
+                if (ita->second != VarClass::HalfScalar && ita->second != VarClass::FullScalar) return;
+                auto push_one = [&](uint32_t u, uint32_t v) noexcept {
+                    const uint8_t cnt = move_hint_cnt[u];
+                    for (uint8_t k = 0u; k < cnt; ++k) {
+                        if (move_hints[u][k] == v) return;
+                    }
+                    if (cnt < 4u) {
+                        move_hints[u][cnt] = v;
+                        move_hint_cnt[u] = static_cast<uint8_t>(cnt + 1u);
+                    }
+                };
+                push_one(a, b);
+                push_one(b, a);
+            };
+            for (const Inst& ins : fn.insts) {
+                if (ins.dead || ins.op != Op::Mov || ins.operands.size() != 1u) continue;
+                const uint32_t dst_id = (ins.aux_id != 0u) ? ins.aux_id : ins.id;
+                const uint32_t src_id = ins.operands[0];
+                if (dst_id == 0u || src_id == 0u || dst_id == src_id) continue;
+                add_move_hint(find_var_idx(dst_id), find_var_idx(src_id));
+            }
+        }
 
         for (const ColorItem& item : vars_to_color) {
+            if (item.idx != UINT32_MAX && has_assigned_by_idx[item.idx]) continue;
             RegMask busy = global_reserved_mask;
             if (item.idx != UINT32_MAX && bit_words > 0u) {
                 const uint64_t* row = &adj_bits[static_cast<size_t>(item.idx) * bit_words];
@@ -6630,13 +9285,49 @@ bool compile_ir3_impl(SnapFunction fn,
                     }
                 }
             }
-            alloc_var_from_busy(item.vid, item.idx, item.vc, busy);
+            bool coalesced = false;
+            if (!move_hint_cnt.empty() && item.idx != UINT32_MAX && move_hint_cnt[item.idx] > 0u &&
+                (item.vc == VarClass::HalfScalar || item.vc == VarClass::FullScalar)) {
+                const bool want_h = (item.vc == VarClass::HalfScalar);
+                const uint32_t cur_eff = std::max(max_full_vec4, (max_half_vec4 + 1u) / 2u);
+                uint32_t cur_cliff = 48u;
+                if (cur_eff <= 3u) cur_cliff = 3u;
+                else if (cur_eff <= 4u) cur_cliff = 4u;
+                else if (cur_eff <= 6u) cur_cliff = 6u;
+                else if (cur_eff <= 8u) cur_cliff = 8u;
+                else if (cur_eff <= 12u) cur_cliff = 12u;
+                else if (cur_eff <= 24u) cur_cliff = 24u;
+                const uint32_t max_num = want_h ? (cur_cliff * 2u) : cur_cliff;
+                for (uint8_t k = 0u; k < move_hint_cnt[item.idx]; ++k) {
+                    const uint32_t hvi = move_hints[item.idx][k];
+                    if (!has_assigned_by_idx[hvi]) continue;
+                    const RegMask& hm = assigned_mask_by_idx[hvi];
+                    if (busy.intersects(hm)) continue;
+                    const auto ait = allocs.find(id_by_idx[hvi]);
+                    if (ait == allocs.end()) continue;
+                    const ir3::Reg hr = ait->second.reg;
+                    if (hr.is_half() != want_h || hr.num >= 48u) continue;
+                    if (!reserve_low_for_half && static_cast<uint32_t>(hr.num) >= max_num) continue;
+                    RegAlloc ra{};
+                    ra.reg = hr;
+                    record_footprint(hr);
+                    allocs[item.vid] = ra;
+                    assigned_mask[item.vid] = hm;
+                    assigned_mask_by_idx[item.idx] = hm;
+                    has_assigned_by_idx[item.idx] = 1u;
+                    coalesced = true;
+                    break;
+                }
+            }
+            if (!coalesced) {
+                alloc_var_from_busy(item.vid, item.idx, item.vc, busy);
+            }
             if (item.idx != UINT32_MAX && has_assigned_by_idx[item.idx]) {
                 assigned_bits[item.idx >> 6u] |= (1ull << (item.idx & 63u));
             }
         }
     } else {
-        // O(N log N) 2-pass Linear-Scan Interval Register Allocator for large shaders (> 4096 vars).
+        // O(N log N) 2-pass Linear-Scan Interval Register Allocator for large shaders (> 16384 vars).
         // Half-step coordinates: `2*i` = instruction use / early-clobber def, `2*i + 1` = normal def.
         ls_iv_start.assign(num_vars, UINT32_MAX);
         ls_iv_end.assign(num_vars, 0u);
@@ -6798,6 +9489,14 @@ bool compile_ir3_impl(SnapFunction fn,
         run_linear_scan_pass(true);
         // Pass 2: Color Full intervals against pre-colored + Pass-1 Half intervals.
         run_linear_scan_pass(false);
+    }
+
+    // Fail fast when register allocation already exceeded 48 vec4s: never waste CPU running
+    // Pass 2C, literal pool, 8000-line codegen, post-RA scheduler, and CFG sync legalization
+    // on a dead uncolorable tier!
+    if (!reg_pressure_err.empty()) {
+        if (out_error) *out_error = reg_pressure_err;
+        return false;
     }
 
     // Populate individual texture/multi-def atomic lane registers & zero-offset Ptr64 aliases.
@@ -7089,26 +9788,39 @@ bool compile_ir3_impl(SnapFunction fn,
         return false;
     };
 
-    // Build a deduplicated 32-bit literal constant pool in bindful UBO #0 (loaded by `ldc.k` in
-    // the A750 early preamble) BEFORE `hoisted_consts` so constant hoisting never wastes GPRs
-    // (nor breaks A750's 12-vec4 occupancy cliff) on constants already covered by `flut`/`imm11`/`cN.c`!
+    // Build deduplicated 32-bit (`c[cid]`) + packed 16-bit (`hc[hcid]`, 2-per-dword since
+    // SP_MODE_CNTL.CONSTANT_DEMOTION_ENABLE=0 on A750) literal constant pools in bindful UBO #0
+    // BEFORE `hoisted_consts` so constant hoisting never wastes GPRs on pooled literals!
     std::unordered_map<uint32_t, uint16_t> lit_const_slot;
+    std::unordered_map<uint16_t, uint16_t> lit_const_h16_slot;
     if (fn.stage == ShaderStage::Vertex || fn.stage == ShaderStage::Fragment ||
         is_compute_like_stage(fn.stage)) {
         uint32_t lit_base_dw = out_shader->const_dwords_needed;
         for (const auto& b : fn.bindings) {
-            if (b.kind == BindingKind::Buffer) {
+            if (is_ubo0_ptr_binding(b.kind)) {
                 lit_base_dw = std::max<uint32_t>(lit_base_dw, (b.slot + 1u) * 2u);
             }
         }
         lit_base_dw = (lit_base_dw + 3u) & ~3u;
-        constexpr uint32_t kMaxTotalConstDwords = 448u; // <= 112 vec4s UBO#0 (+ <=92 promoted + <=4 tile <= 208/stage)
-        if (lit_base_dw < kMaxTotalConstDwords) {
+        uint32_t used_promo_v4 = 0u;
+        for (const PromotedUboInfo& pu : out_shader->promoted_ubos) {
+            used_promo_v4 += (pu.vec4_count + 3u) & ~3u;
+        }
+        const uint32_t max_ubo0_v4 = (used_promo_v4 < 204u) ? (204u - used_promo_v4) : 0u;
+        const uint32_t max_total_const_dwords = std::min<uint32_t>(448u, max_ubo0_v4 * 4u);
+        if (lit_base_dw < max_total_const_dwords) {
             std::unordered_map<uint32_t, uint32_t> cand_freq;
             std::vector<uint32_t> cand_order;
+            std::unordered_map<uint16_t, uint32_t> cand_h16_freq;
+            std::vector<uint16_t> cand_h16_order;
             auto note_cand = [&](uint32_t bits) {
                 auto [it, inserted] = cand_freq.emplace(bits, 0u);
                 if (inserted) cand_order.push_back(bits);
+                ++it->second;
+            };
+            auto note_cand_h16 = [&](uint16_t bits) {
+                auto [it, inserted] = cand_h16_freq.emplace(bits, 0u);
+                if (inserted) cand_h16_order.push_back(bits);
                 ++it->second;
             };
             auto maybe_collect_f32 = [&](uint32_t vid, bool skip_flut = true) {
@@ -7143,6 +9855,37 @@ bool compile_ir3_impl(SnapFunction fn,
                 }
                 note_cand(static_cast<uint32_t>(it->second.imm_bits & 0xffffffffull));
             };
+            auto maybe_collect_f16 = [&](uint32_t vid, bool skip_flut = true, bool can_neg = true) {
+                if (skip_flut) {
+                    ir3::FlutImm fl = ir3::FlutImm::Zero;
+                    bool fl_neg = false;
+                    if (try_const_flut(vid, true, &fl, &fl_neg)) return;
+                }
+                uint32_t root = vid;
+                if (auto ait = alias_root.find(root); ait != alias_root.end()) root = ait->second;
+                auto it = const_defs.find(root);
+                if (it == const_defs.end()) return;
+                if (!is_float_type(it->second.type) || !is_half_type(it->second.type)) return;
+                const uint16_t raw = static_cast<uint16_t>(it->second.imm_bits & 0xffffull);
+                const uint16_t mag = static_cast<uint16_t>(raw & 0x7fffu);
+                const uint16_t key = (can_neg && mag < 0x7c00u) ? mag : raw;
+                note_cand_h16(key);
+            };
+            auto maybe_collect_u16 = [&](uint32_t vid, bool skip_imm11 = true) {
+                if (skip_imm11) {
+                    int32_t imm = 0;
+                    if (try_const_imm11(vid, true, &imm)) return;
+                }
+                uint32_t root = vid;
+                if (auto ait = alias_root.find(root); ait != alias_root.end()) root = ait->second;
+                auto it = const_defs.find(root);
+                if (it == const_defs.end()) return;
+                if (it->second.type == ValueType::Ptr64 || is_float_type(it->second.type) ||
+                    !is_half_type(it->second.type)) {
+                    return;
+                }
+                note_cand_h16(static_cast<uint16_t>(it->second.imm_bits & 0xffffull));
+            };
             for (const Inst& ins : fn.insts) {
                 if (ins.dead || ins.operands.size() < 2u) continue;
                 switch (ins.op) {
@@ -7154,26 +9897,46 @@ bool compile_ir3_impl(SnapFunction fn,
                         if (!is_half_type(ins.type)) {
                             maybe_collect_f32(ins.operands[1]);
                             maybe_collect_f32(ins.operands[0]);
+                        } else {
+                            maybe_collect_f16(ins.operands[1]);
+                            maybe_collect_f16(ins.operands[0]);
                         }
                         break;
                     case Op::FMad:
-                        if (!is_half_type(ins.type) && ins.operands.size() >= 3u) {
-                            // Cat3 mad.f32 cannot take flut immediates — only GPR or c[cid].
-                            maybe_collect_f32(ins.operands[0], false);
-                            maybe_collect_f32(ins.operands[1], false);
-                            maybe_collect_f32(ins.operands[2], false);
-                        }
-                        break;
-                    case Op::Select:
-                        if (!is_half_type(ins.type) && ins.type != ValueType::Ptr64 &&
-                            ins.operands.size() >= 3u) {
-                            // Cat3 sel.b32 cannot take flut/imm11 — only GPR or c[cid].
-                            if (is_float_type(ins.type)) {
+                        if (ins.operands.size() >= 3u) {
+                            if (!is_half_type(ins.type)) {
+                                // Cat3 mad.f32 cannot take flut immediates — only GPR or c[cid].
+                                maybe_collect_f32(ins.operands[0], false);
                                 maybe_collect_f32(ins.operands[1], false);
                                 maybe_collect_f32(ins.operands[2], false);
                             } else {
-                                maybe_collect_u32(ins.operands[1], false);
-                                maybe_collect_u32(ins.operands[2], false);
+                                // Cat3 mad.f16 takes packed hc[hcid] directly (0 mov.f16 + 0 GPRs).
+                                maybe_collect_f16(ins.operands[0], false);
+                                maybe_collect_f16(ins.operands[1], false);
+                                maybe_collect_f16(ins.operands[2], false);
+                            }
+                        }
+                        break;
+                    case Op::Select:
+                        if (ins.type != ValueType::Ptr64 && ins.operands.size() >= 3u) {
+                            if (!is_half_type(ins.type)) {
+                                // Cat3 sel.b32 cannot take flut/imm11 — only GPR or c[cid].
+                                if (is_float_type(ins.type)) {
+                                    maybe_collect_f32(ins.operands[1], false);
+                                    maybe_collect_f32(ins.operands[2], false);
+                                } else {
+                                    maybe_collect_u32(ins.operands[1], false);
+                                    maybe_collect_u32(ins.operands[2], false);
+                                }
+                            } else {
+                                // Cat3 sel.b16 takes packed hc[hcid] (bitwise, cannot negate!).
+                                if (is_float_type(ins.type)) {
+                                    maybe_collect_f16(ins.operands[1], false, false);
+                                    maybe_collect_f16(ins.operands[2], false, false);
+                                } else {
+                                    maybe_collect_u16(ins.operands[1], false);
+                                    maybe_collect_u16(ins.operands[2], false);
+                                }
                             }
                         }
                         break;
@@ -7181,6 +9944,9 @@ bool compile_ir3_impl(SnapFunction fn,
                         if (!ins.flag) {
                             maybe_collect_f32(ins.operands[1]);
                             maybe_collect_f32(ins.operands[0]);
+                        } else {
+                            maybe_collect_f16(ins.operands[1]);
+                            maybe_collect_f16(ins.operands[0]);
                         }
                         break;
                     case Op::ICmp: {
@@ -7193,6 +9959,9 @@ bool compile_ir3_impl(SnapFunction fn,
                         if (!(is_half_type(op0_ty) && is_half_type(op1_ty))) {
                             maybe_collect_u32(ins.operands[1]);
                             maybe_collect_u32(ins.operands[0]);
+                        } else {
+                            maybe_collect_u16(ins.operands[1]);
+                            maybe_collect_u16(ins.operands[0]);
                         }
                         break;
                     }
@@ -7207,26 +9976,63 @@ bool compile_ir3_impl(SnapFunction fn,
                         if (!is_half_type(ins.type)) {
                             maybe_collect_u32(ins.operands[1]);
                             maybe_collect_u32(ins.operands[0]);
+                        } else {
+                            maybe_collect_u16(ins.operands[1]);
+                            maybe_collect_u16(ins.operands[0]);
                         }
                         break;
                     default:
                         break;
                 }
             }
-            if (!cand_order.empty()) {
-                const uint32_t max_slots = kMaxTotalConstDwords - lit_base_dw;
-                if (cand_order.size() > max_slots) {
-                    std::stable_sort(cand_order.begin(), cand_order.end(),
-                                     [&](uint32_t a, uint32_t b) {
-                                         return cand_freq[a] > cand_freq[b];
-                                     });
-                    cand_order.resize(max_slots);
-                }
+            const uint32_t max_dw_slots = max_total_const_dwords - lit_base_dw;
+            const uint32_t h16_need_dw = static_cast<uint32_t>((cand_h16_order.size() + 1u) / 2u);
+            // Reserve up to half the literal budget for packed 16-bit literals (2 per dword)
+            // when both 32-bit and 16-bit literals compete for space.
+            const uint32_t max_f32_dw =
+                (cand_order.size() + h16_need_dw <= max_dw_slots)
+                    ? static_cast<uint32_t>(cand_order.size())
+                    : std::min<uint32_t>(static_cast<uint32_t>(cand_order.size()),
+                                         max_dw_slots - std::min<uint32_t>(h16_need_dw, max_dw_slots / 2u));
+            if (cand_order.size() > max_f32_dw) {
+                std::stable_sort(cand_order.begin(), cand_order.end(),
+                                 [&](uint32_t a, uint32_t b) {
+                                     return cand_freq[a] > cand_freq[b];
+                                 });
+                cand_order.resize(max_f32_dw);
+            }
+            const uint32_t rem_dw_for_h16 =
+                (max_dw_slots > cand_order.size())
+                    ? (max_dw_slots - static_cast<uint32_t>(cand_order.size()))
+                    : 0u;
+            const uint32_t max_h16_slots = rem_dw_for_h16 * 2u;
+            if (cand_h16_order.size() > max_h16_slots) {
+                std::stable_sort(cand_h16_order.begin(), cand_h16_order.end(),
+                                 [&](uint16_t a, uint16_t b) {
+                                     return cand_h16_freq[a] > cand_h16_freq[b];
+                                 });
+                cand_h16_order.resize(max_h16_slots);
+            }
+            if (!cand_order.empty() || !cand_h16_order.empty()) {
                 out_shader->literal_const_base_dword = lit_base_dw;
                 out_shader->literal_consts = std::move(cand_order);
                 for (size_t i = 0; i < out_shader->literal_consts.size(); ++i) {
                     lit_const_slot[out_shader->literal_consts[i]] =
                         static_cast<uint16_t>(lit_base_dw + i);
+                }
+                const uint32_t h16_dw_start =
+                    lit_base_dw + static_cast<uint32_t>(out_shader->literal_consts.size());
+                for (size_t i = 0u; i < cand_h16_order.size(); i += 2u) {
+                    const uint16_t lo16 = cand_h16_order[i];
+                    const uint16_t hi16 = (i + 1u < cand_h16_order.size()) ? cand_h16_order[i + 1u] : 0u;
+                    const uint32_t dw_cid = h16_dw_start + static_cast<uint32_t>(i / 2u);
+                    if (dw_cid * 2u + 1u >= 2048u) break;
+                    out_shader->literal_consts.push_back(
+                        static_cast<uint32_t>(lo16) | (static_cast<uint32_t>(hi16) << 16u));
+                    lit_const_h16_slot[lo16] = static_cast<uint16_t>(dw_cid * 2u);
+                    if (i + 1u < cand_h16_order.size()) {
+                        lit_const_h16_slot[hi16] = static_cast<uint16_t>(dw_cid * 2u + 1u);
+                    }
                 }
                 out_shader->const_dwords_needed = std::max<uint32_t>(
                     out_shader->const_dwords_needed,
@@ -7260,6 +10066,32 @@ bool compile_ir3_impl(SnapFunction fn,
         const uint32_t raw = static_cast<uint32_t>(it->second.imm_bits & 0xffffffffull);
         return lit_const_slot.count(raw) != 0u;
     };
+    auto has_lit_f16 = [&](uint32_t vid, bool allow_neg = true) -> bool {
+        if (lit_const_h16_slot.empty()) return false;
+        uint32_t root = vid;
+        if (auto ait = alias_root.find(root); ait != alias_root.end()) root = ait->second;
+        auto it = const_defs.find(root);
+        if (it == const_defs.end()) return false;
+        if (!is_float_type(it->second.type) || !is_half_type(it->second.type)) return false;
+        const uint16_t raw = static_cast<uint16_t>(it->second.imm_bits & 0xffffull);
+        if (lit_const_h16_slot.count(raw) != 0u) return true;
+        if (!allow_neg) return false;
+        const uint16_t mag = static_cast<uint16_t>(raw & 0x7fffu);
+        return mag < 0x7c00u && lit_const_h16_slot.count(mag) != 0u;
+    };
+    auto has_lit_u16 = [&](uint32_t vid) -> bool {
+        if (lit_const_h16_slot.empty()) return false;
+        uint32_t root = vid;
+        if (auto ait = alias_root.find(root); ait != alias_root.end()) root = ait->second;
+        auto it = const_defs.find(root);
+        if (it == const_defs.end()) return false;
+        if (it->second.type == ValueType::Ptr64 || is_float_type(it->second.type) ||
+            !is_half_type(it->second.type)) {
+            return false;
+        }
+        const uint16_t raw = static_cast<uint16_t>(it->second.imm_bits & 0xffffull);
+        return lit_const_h16_slot.count(raw) != 0u;
+    };
 
     struct HoistedConst {
         uint64_t key = 0ull;
@@ -7272,7 +10104,42 @@ bool compile_ir3_impl(SnapFunction fn,
     std::vector<HoistedConst> hoisted_consts;
     if (fn.insts.size() >= 64u && !compact_barrier_regs) {
         std::unordered_map<uint64_t, std::pair<uint32_t, ValueType>> const_freq;
-        auto const_use_avoids_gpr = [&](const Inst& ins, size_t op_idx, uint32_t op_id) -> bool {
+        auto has_promoted_c32 = [&](uint32_t vid) -> bool {
+            uint32_t root = vid;
+            if (auto ait = alias_root.find(root); ait != alias_root.end()) root = ait->second;
+            auto plit = promoted_load_specs.find(root);
+            return plit != promoted_load_specs.end() && plit->second.direct_c32;
+        };
+        auto has_promoted_c16 = [&](uint32_t vid) -> bool {
+            uint32_t root = vid;
+            if (auto ait = alias_root.find(root); ait != alias_root.end()) root = ait->second;
+            auto plit = promoted_load_specs.find(root);
+            return plit != promoted_load_specs.end() && plit->second.direct_c16;
+        };
+        auto has_any_c_f = [&](uint32_t vid, bool is_h) -> bool {
+            return is_h ? (has_promoted_c16(vid) || has_lit_f16(vid))
+                        : (has_promoted_c32(vid) || has_lit_f32(vid));
+        };
+        auto has_any_c_u = [&](uint32_t vid, bool is_h) -> bool {
+            return is_h ? (has_promoted_c16(vid) || has_lit_u16(vid))
+                        : (has_promoted_c32(vid) || has_lit_u32(vid));
+        };
+        auto sel_c_ok = [&](uint32_t vid, bool is_flt, bool is_h) -> bool {
+            if (is_h) {
+                if (has_promoted_c16(vid)) return true;
+                return is_flt ? has_lit_f16(vid, false) : has_lit_u16(vid);
+            }
+            if (has_promoted_c32(vid)) return true;
+            if (!is_flt) return has_lit_u32(vid);
+            if (!has_lit_f32(vid)) return false;
+            uint32_t root = vid;
+            if (auto ait = alias_root.find(root); ait != alias_root.end()) root = ait->second;
+            auto it = const_defs.find(root);
+            if (it == const_defs.end()) return false;
+            // sel.b32 is bitwise and cannot negate a canonicalized positive float pool constant.
+            return (static_cast<uint32_t>(it->second.imm_bits & 0xffffffffull) & 0x80000000u) == 0u;
+        };
+        auto const_use_avoids_gpr = [&](const Inst& ins, size_t op_idx, uint32_t op_id) __attribute__((noinline)) -> bool {
             const bool is_h = is_half_type(ins.type);
             ir3::FlutImm fl = ir3::FlutImm::Zero;
             bool fl_neg = false;
@@ -7282,20 +10149,51 @@ bool compile_ir3_impl(SnapFunction fn,
                 case Op::FMul:
                 case Op::FMin:
                 case Op::FMax:
-                case Op::FSub:
+                case Op::FSub: {
+                    // Cat2 only allows ONE non-GPR `#multisrc` (op1 has priority over op0).
+                    if (op_idx == 0u && ins.operands.size() >= 2u) {
+                        const uint32_t o1 = ins.operands[1];
+                        if (try_const_flut(o1, is_h, &fl, &fl_neg) || has_any_c_f(o1, is_h)) {
+                            return false;
+                        }
+                    }
                     if (try_const_flut(op_id, is_h, &fl, &fl_neg)) return true;
-                    return !is_h && has_lit_f32(op_id);
-                case Op::FCmp:
+                    return is_h ? has_lit_f16(op_id) : has_lit_f32(op_id);
+                }
+                case Op::FCmp: {
+                    if (op_idx == 0u && ins.operands.size() >= 2u) {
+                        const uint32_t o1 = ins.operands[1];
+                        if (try_const_flut(o1, ins.flag, &fl, &fl_neg) || has_any_c_f(o1, ins.flag)) {
+                            return false;
+                        }
+                    }
                     if (try_const_flut(op_id, ins.flag, &fl, &fl_neg)) return true;
-                    return !ins.flag && has_lit_f32(op_id);
+                    return ins.flag ? has_lit_f16(op_id) : has_lit_f32(op_id);
+                }
                 case Op::FMad:
-                    if (is_h || ins.operands.size() < 3u) return false;
-                    if (op_idx == 0u || op_idx == 2u) return has_lit_f32(op_id);
-                    if (op_idx == 1u) return has_lit_f32(op_id) && !has_lit_f32(ins.operands[0]);
+                    // Cat3 mad.f32/mad.f16 only allows ONE c-reg across src0/src1/src2 (priority: op0 > op1 > op2).
+                    if (ins.operands.size() < 3u) return false;
+                    if (op_idx == 0u) return is_h ? has_lit_f16(op_id) : has_lit_f32(op_id);
+                    if (op_idx == 1u) {
+                        return (is_h ? has_lit_f16(op_id) : has_lit_f32(op_id)) &&
+                               !has_any_c_f(ins.operands[0], is_h);
+                    }
+                    if (op_idx == 2u) {
+                        return (is_h ? has_lit_f16(op_id) : has_lit_f32(op_id)) &&
+                               !has_any_c_f(ins.operands[0], is_h) &&
+                               !has_any_c_f(ins.operands[1], is_h);
+                    }
                     return false;
-                case Op::Select:
-                    if (is_h || ins.type == ValueType::Ptr64 || op_idx == 0u) return false;
-                    return is_float_type(ins.type) ? has_lit_f32(op_id) : has_lit_u32(op_id);
+                case Op::Select: {
+                    // Cat3 sel.b32/sel.b16 only allows ONE c-reg (op1 has priority over op2) and cannot negate.
+                    if (ins.type == ValueType::Ptr64 || op_idx == 0u || ins.operands.size() < 3u) {
+                        return false;
+                    }
+                    const bool is_flt = is_float_type(ins.type);
+                    if (op_idx == 1u) return sel_c_ok(op_id, is_flt, is_h);
+                    if (op_idx == 2u) return sel_c_ok(op_id, is_flt, is_h) && !sel_c_ok(ins.operands[1], is_flt, is_h);
+                    return false;
+                }
                 case Op::IAdd:
                 case Op::ISub:
                 case Op::BitAnd:
@@ -7303,9 +10201,16 @@ bool compile_ir3_impl(SnapFunction fn,
                 case Op::BitXor:
                 case Op::Shl:
                 case Op::Shr:
-                case Op::AShr:
+                case Op::AShr: {
+                    if (op_idx == 0u && ins.operands.size() >= 2u) {
+                        const uint32_t o1 = ins.operands[1];
+                        if (try_const_imm11(o1, is_h, &imm) || has_any_c_u(o1, is_h)) {
+                            return false;
+                        }
+                    }
                     if (try_const_imm11(op_id, is_h, &imm)) return true;
-                    return !is_h && has_lit_u32(op_id);
+                    return is_h ? has_lit_u16(op_id) : has_lit_u32(op_id);
+                }
                 case Op::ICmp: {
                     const ValueType op0_ty = val_types.count(ins.operands[0])
                                                  ? val_types.at(ins.operands[0])
@@ -7315,8 +10220,14 @@ bool compile_ir3_impl(SnapFunction fn,
                             ? val_types.at(ins.operands[1])
                             : op0_ty;
                     const bool cmp_h = is_half_type(op0_ty) && is_half_type(op1_ty);
+                    if (op_idx == 0u && ins.operands.size() >= 2u) {
+                        const uint32_t o1 = ins.operands[1];
+                        if (try_const_imm11(o1, cmp_h, &imm) || has_any_c_u(o1, cmp_h)) {
+                            return false;
+                        }
+                    }
                     if (try_const_imm11(op_id, cmp_h, &imm)) return true;
-                    return !cmp_h && has_lit_u32(op_id);
+                    return cmp_h ? has_lit_u16(op_id) : has_lit_u32(op_id);
                 }
                 default:
                     return false;
@@ -7468,7 +10379,7 @@ bool compile_ir3_impl(SnapFunction fn,
         else if (pre_eff <= 24u) simd_cliff = 24u;
         simd_cliff = std::min(simd_cliff, hard_barrier_cap_v4);
         const RegMask busy = all_fn_used_mask.combined(global_reserved_mask);
-        if (const std::optional<ir3::Reg> cand = find_full_scalar(busy, false);
+        if (const std::optional<ir3::Reg> cand = find_full_scalar(busy, false, reserve_low_for_half);
             cand.has_value() && static_cast<uint32_t>(cand->num) < simd_cliff) {
             has_hoisted_simd_lane = true;
             hoisted_simd_lane_reg = *cand;
@@ -7505,6 +10416,7 @@ bool compile_ir3_impl(SnapFunction fn,
     struct KnownConstSlot {
         bool valid = false;
         bool is_half = false;
+        bool is_const_reg = false;
         ir3::Reg reg{};
         uint32_t imm_bits = 0u;
         uint64_t last_use_cycle = 0u;
@@ -7522,6 +10434,145 @@ bool compile_ir3_impl(SnapFunction fn,
 
     std::unordered_set<uint32_t> known_null_ptrs;
     std::unordered_set<uint32_t> known_valid_ptrs;
+    // Conservative non-negative 32-bit upper bound tracker (values proven in [0, 0x7fffffff]) so
+    // Op::PtrAdd(valid_ptr, nonneg_off) preserves known_valid_ptrs without null-guard branches!
+    std::unordered_map<uint32_t, uint32_t> nonneg_max;
+    {
+        std::unordered_set<uint32_t> phi_dsts;
+        for (const Inst& ins : fn.insts) {
+            if (!ins.dead && ins.op == Op::Mov && ins.aux_id != 0u) phi_dsts.insert(ins.aux_id);
+        }
+        auto get_nn = [&](uint32_t vid, uint32_t* out) -> bool {
+            uint32_t root = vid;
+            if (auto ait = alias_root.find(root); ait != alias_root.end()) root = ait->second;
+            auto it = nonneg_max.find(root);
+            if (it == nonneg_max.end()) return false;
+            *out = it->second;
+            return true;
+        };
+        auto get_c_u32 = [&](uint32_t vid, uint32_t* out) -> bool {
+            uint32_t root = vid;
+            if (auto ait = alias_root.find(root); ait != alias_root.end()) root = ait->second;
+            auto it = const_defs.find(root);
+            if (it == const_defs.end() || it->second.type == ValueType::Ptr64 ||
+                is_float_type(it->second.type)) return false;
+            *out = static_cast<uint32_t>(it->second.imm_bits & 0xffffffffull);
+            return true;
+        };
+        for (int pass = 0; pass < 2; ++pass) {
+            for (const Inst& ins : fn.insts) {
+                if (ins.dead || phi_dsts.count(ins.id)) continue;
+                uint32_t ub = 0xffffffffu;
+                switch (ins.op) {
+                    case Op::ConstU32:
+                        if (ins.type != ValueType::Ptr64 && (ins.imm_bits & 0x80000000ull) == 0ull) {
+                            ub = static_cast<uint32_t>(ins.imm_bits & 0x7fffffffull);
+                        }
+                        break;
+                    case Op::ZExt:
+                        if (!ins.operands.empty()) {
+                            ub = 0xffffu;
+                        }
+                        break;
+                    case Op::SysValue:
+                        switch (ins.sysval) {
+                            case SysValueKind::VertexId:
+                            case SysValueKind::InstanceId:
+                            case SysValueKind::ThreadPosX:
+                            case SysValueKind::ThreadPosY:
+                            case SysValueKind::ThreadPosZ:
+                            case SysValueKind::LocalIdX:
+                            case SysValueKind::LocalIdY:
+                            case SysValueKind::LocalIdZ:
+                            case SysValueKind::LocalIndex:
+                            case SysValueKind::WorkgroupIdX:
+                            case SysValueKind::WorkgroupIdY:
+                            case SysValueKind::WorkgroupIdZ:
+                            case SysValueKind::ThreadIndexInSimdgroup:
+                            case SysValueKind::SimdgroupIndexInThreadgroup:
+                            case SysValueKind::ThreadIndexInQuadgroup:
+                            case SysValueKind::QuadgroupIndexInThreadgroup:
+                            case SysValueKind::TilePosX:
+                            case SysValueKind::TilePosY:
+                            case SysValueKind::TileIndex:
+                            case SysValueKind::SampleId:
+                            case SysValueKind::PrimitiveId:
+                            case SysValueKind::AmplificationId:
+                            case SysValueKind::RenderTargetArrayIndex:
+                            case SysValueKind::ViewportArrayIndex:
+                                ub = 0x00ffffffu;
+                                break;
+                            default:
+                                break;
+                        }
+                        break;
+                    case Op::Mov:
+                        if (ins.aux_id == 0u && !ins.operands.empty()) {
+                            (void)get_nn(ins.operands[0], &ub);
+                        }
+                        break;
+                    case Op::BitAnd:
+                        if (ins.operands.size() >= 2u) {
+                            uint32_t a = 0xffffffffu, b = 0xffffffffu;
+                            const bool ha = get_nn(ins.operands[0], &a);
+                            const bool hb = get_nn(ins.operands[1], &b);
+                            if (ha && hb) ub = std::min(a, b);
+                            else if (ha) ub = a;
+                            else if (hb) ub = b;
+                        }
+                        break;
+                    case Op::Shr:
+                        if (ins.operands.size() >= 2u) {
+                            uint32_t sh = 0u;
+                            if (get_c_u32(ins.operands[1], &sh) && (sh & 31u) >= 1u) {
+                                ub = 0xffffffffu >> (sh & 31u);
+                            }
+                        }
+                        break;
+                    case Op::Shl:
+                        if (ins.operands.size() >= 2u) {
+                            uint32_t a = 0u, sh = 0u;
+                            if (get_nn(ins.operands[0], &a) && get_c_u32(ins.operands[1], &sh) &&
+                                sh < 31u && (static_cast<uint64_t>(a) << sh) <= 0x7fffffffull) {
+                                ub = static_cast<uint32_t>(static_cast<uint64_t>(a) << sh);
+                            }
+                        }
+                        break;
+                    case Op::IMul:
+                        if (ins.operands.size() >= 2u) {
+                            uint32_t a = 0u, b = 0u;
+                            if (get_nn(ins.operands[0], &a) && get_nn(ins.operands[1], &b) &&
+                                static_cast<uint64_t>(a) * b <= 0x7fffffffull) {
+                                ub = static_cast<uint32_t>(static_cast<uint64_t>(a) * b);
+                            }
+                        }
+                        break;
+                    case Op::IAdd:
+                        if (ins.operands.size() >= 2u) {
+                            uint32_t a = 0u, b = 0u;
+                            if (get_nn(ins.operands[0], &a) && get_nn(ins.operands[1], &b) &&
+                                static_cast<uint64_t>(a) + b <= 0x7fffffffull) {
+                                ub = static_cast<uint32_t>(static_cast<uint64_t>(a) + b);
+                            }
+                        }
+                        break;
+                    case Op::Select:
+                        if (ins.operands.size() >= 3u) {
+                            uint32_t a = 0u, b = 0u;
+                            if (get_nn(ins.operands[1], &a) && get_nn(ins.operands[2], &b)) {
+                                ub = std::max(a, b);
+                            }
+                        }
+                        break;
+                    default:
+                        break;
+                }
+                if (ub <= 0x7fffffffu) {
+                    nonneg_max[ins.id] = ub;
+                }
+            }
+        }
+    }
     bool fn_has_any_global_store = false;
     std::unordered_map<uint32_t, uint32_t> param_buf_addr_space;
     for (const BindingInfo& b : fn.bindings) {
@@ -7577,6 +10628,17 @@ bool compile_ir3_impl(SnapFunction fn,
                 } else {
                     bad_ptrs.insert(dst_id);
                 }
+            } else if (ins.op == Op::SysValue &&
+                       ((ins.sysval == SysValueKind::ConstGlobalBase &&
+                         !fn.const_global_data.empty()) ||
+                        ((ins.sysval == SysValueKind::PrivateMemPtr ||
+                          ins.sysval == SysValueKind::PrivateSlotMap) &&
+                         is_compute_like_stage(fn.stage) &&
+                         fn.private_memory == PrivateMemory::Device))) {
+                // Runtime guarantees valid non-null GPU VA >= 0x100000000 for populated
+                // const-global BOs (all stages) and device private-memory slots (compute-like),
+                // eliminating 6-insn null guards ONLY when the SysValue actually emits hi_reg.
+                reach_param.insert(dst_id);
             } else if (ins.op == Op::Mov && !ins.operands.empty()) {
                 edges.push_back(PtrEdge{dst_id, ins.operands[0]});
             } else if ((ins.op == Op::PtrAddImm || ins.op == Op::PtrAdd) &&
@@ -7690,14 +10752,20 @@ bool compile_ir3_impl(SnapFunction fn,
             });
         }
         if (flags.sy) {
-            for (HazardKind& pv : pending_hazard) {
-                if (pv == HazardKind::Sy) pv = HazardKind::None;
+            for (size_t k = 0u; k < pending_hazard.size(); ++k) {
+                if (pending_hazard[k] == HazardKind::Sy) {
+                    pending_hazard[k] = HazardKind::None;
+                    last_write_cycle[k] = 0u;
+                }
             }
             pending_tex_war_mask = RegMask{};
         }
         if (flags.ss) {
-            for (HazardKind& pv : pending_hazard) {
-                if (pv == HazardKind::Ss) pv = HazardKind::None;
+            for (size_t k = 0u; k < pending_hazard.size(); ++k) {
+                if (pending_hazard[k] == HazardKind::Ss) {
+                    pending_hazard[k] = HazardKind::None;
+                    last_write_cycle[k] = 0u;
+                }
             }
             pending_tex_war_mask = RegMask{};
         }
@@ -7826,6 +10894,22 @@ bool compile_ir3_impl(SnapFunction fn,
     };
 
     auto reset_bb_const_cache = [&]() {
+        // Demote still-valid BB-cached constants into `known_const[]` before clearing so their
+        // values remain reusable in-place until actually overwritten (eliminates duplicate
+        // constant reloads and saves temp GPR pressure across cliff resets!).
+        for (const auto& [ckey, reg] : bb_const_reg) {
+            const uint32_t kind = static_cast<uint32_t>(ckey >> 32u);
+            if (kind > 2u) continue;
+            const bool is_h = (kind == 1u);
+            const bool is_creg = (kind == 2u);
+            const uint32_t val = static_cast<uint32_t>(ckey & 0xffffffffull);
+            const uint32_t enc = reg.encoded_id();
+            if (enc < 192u && reg.is_half() == is_h) {
+                const size_t primary = is_h ? static_cast<size_t>(enc) : static_cast<size_t>(enc * 2u);
+                known_const[primary] = KnownConstSlot{true, is_h, is_creg, reg, val, cycle};
+                known_const_mask.set_range(static_cast<uint32_t>(primary), 1u);
+            }
+        }
         bb_const_reg.clear();
         bb_const_ptr_reg.clear();
         bb_const_active_mask = cur_inst_const_mask;
@@ -7840,26 +10924,32 @@ bool compile_ir3_impl(SnapFunction fn,
         const uint32_t occ_cliff = current_occ_cliff_v4();
         auto reg_exceeds_cliff = [&](const std::optional<ir3::Reg>& cand) noexcept -> bool {
             if (!cand.has_value()) return false;
+            if (reserve_low_for_half && !is_h) return false;
             return is_h ? (static_cast<uint32_t>(cand->num) >= occ_cliff * 2u)
                         : (static_cast<uint32_t>(cand->num) >= occ_cliff);
         };
         std::optional<ir3::Reg> r =
-            is_h ? find_half_scalar(bb_pref) : find_full_scalar(bb_pref, prefer_high);
+            is_h ? find_half_scalar(bb_pref)
+                 : find_full_scalar(bb_pref, prefer_high, reserve_low_for_half);
         if (!r.has_value() || reg_exceeds_cliff(r)) {
             const RegMask bb_cool = bb_busy.combined(waw_avoid);
-            r = is_h ? find_half_scalar(bb_cool) : find_full_scalar(bb_cool, prefer_high);
+            r = is_h ? find_half_scalar(bb_cool)
+                     : find_full_scalar(bb_cool, prefer_high, reserve_low_for_half);
         }
         if (!r.has_value() || reg_exceeds_cliff(r)) {
-            r = is_h ? find_half_scalar(bb_busy) : find_full_scalar(bb_busy, prefer_high);
+            r = is_h ? find_half_scalar(bb_busy)
+                     : find_full_scalar(bb_busy, prefer_high, reserve_low_for_half);
         }
         if (!r.has_value() || reg_exceeds_cliff(r)) {
             reset_bb_const_cache();
             const RegMask inst_busy =
                 inst_live_mask[cur_idx].combined(cur_inst_const_mask).combined(cur_inst_temp_mask);
             const RegMask inst_cool = inst_busy.combined(waw_avoid);
-            r = is_h ? find_half_scalar(inst_cool) : find_full_scalar(inst_cool, prefer_high);
+            r = is_h ? find_half_scalar(inst_cool)
+                     : find_full_scalar(inst_cool, prefer_high, reserve_low_for_half);
             if (!r.has_value() || reg_exceeds_cliff(r)) {
-                r = is_h ? find_half_scalar(inst_busy) : find_full_scalar(inst_busy, prefer_high);
+                r = is_h ? find_half_scalar(inst_busy)
+                         : find_full_scalar(inst_busy, prefer_high, reserve_low_for_half);
             }
         }
         if (!r.has_value()) {
@@ -7873,6 +10963,16 @@ bool compile_ir3_impl(SnapFunction fn,
         cur_inst_temp_mask.or_with(mask_for_reg(*r));
         record_footprint(*r);
         return *r;
+    };
+    // A group ID the shader reports. A dispatch whose private memory lives in a buffer runs in batches
+    // of groups that share the buffer; r48 counts within the batch and consts [3] hold its first group.
+    // Private memory consts: [2] = buffer lo, hi, threads it holds, threads per group; [3] = slot bitmap
+    // lo, hi, slot count, slot mailbox offset in threadgroup memory.
+    const uint16_t batch_cbase = static_cast<uint16_t>((out_shader->cs_dispatch_const_vec4 + 2u) * 4u);
+    auto emit_group_id = [&](ir3::Reg out, uint8_t comp) {
+        out_shader->code.push_back(ir3::emit_mov_gpr(
+            out, ir3::DataType::U32, ir3::make_full_reg(48u, comp), ir3::DataType::U32));
+        record_alu_write(out);
     };
 
     auto alloc_temp_vec2 = [&]() -> std::pair<ir3::Reg, ir3::Reg> {
@@ -7897,36 +10997,37 @@ bool compile_ir3_impl(SnapFunction fn,
         }
         const RegMask bb_busy =
             inst_live_mask[cur_idx].combined(bb_const_active_mask).combined(cur_inst_const_mask).combined(cur_inst_temp_mask);
-        const uint32_t cliff_cap = current_occ_cliff_v4();
+        const uint32_t cliff_cap =
+            reserve_low_for_half ? hard_barrier_cap_v4 : current_occ_cliff_v4();
         // Rotate temp UV pairs away from in-flight Cat5/Cat6 WAR source registers & upcoming dsts
         // strictly within the current FD750 occupancy cliff at 0 occupancy cost!
         std::optional<std::pair<ir3::Reg, ir3::Reg>> p;
         if (!pending_tex_war_mask.empty() || !upcoming_dst_avoid.empty()) {
             const RegMask avoid_all = bb_busy.combined(pending_tex_war_mask).combined(upcoming_dst_avoid).combined(waw_avoid);
-            p = find_full_vec2_in_cap(avoid_all, prefer_high, cliff_cap);
+            p = find_full_vec2_in_cap(avoid_all, prefer_high, cliff_cap, reserve_low_for_half);
             if (!p.has_value()) {
-                p = find_full_vec2_in_cap(bb_busy.combined(pending_tex_war_mask).combined(upcoming_dst_avoid), prefer_high, cliff_cap);
+                p = find_full_vec2_in_cap(bb_busy.combined(pending_tex_war_mask).combined(upcoming_dst_avoid), prefer_high, cliff_cap, reserve_low_for_half);
             }
             if (!p.has_value() && !pending_tex_war_mask.empty()) {
-                p = find_full_vec2_in_cap(bb_busy.combined(pending_tex_war_mask).combined(waw_avoid), prefer_high, cliff_cap);
+                p = find_full_vec2_in_cap(bb_busy.combined(pending_tex_war_mask).combined(waw_avoid), prefer_high, cliff_cap, reserve_low_for_half);
             }
             if (!p.has_value() && !pending_tex_war_mask.empty()) {
-                p = find_full_vec2_in_cap(bb_busy.combined(pending_tex_war_mask), prefer_high, cliff_cap);
+                p = find_full_vec2_in_cap(bb_busy.combined(pending_tex_war_mask), prefer_high, cliff_cap, reserve_low_for_half);
             }
         }
         if (!p.has_value()) {
-            p = find_full_vec2_in_cap(bb_busy.combined(waw_avoid), prefer_high, cliff_cap);
+            p = find_full_vec2_in_cap(bb_busy.combined(waw_avoid), prefer_high, cliff_cap, reserve_low_for_half);
         }
         if (!p.has_value()) {
-            p = find_full_vec2_in_cap(bb_busy, prefer_high, cliff_cap);
+            p = find_full_vec2_in_cap(bb_busy, prefer_high, cliff_cap, reserve_low_for_half);
         }
         if (!p.has_value()) {
             reset_bb_const_cache();
             const RegMask inst_busy =
                 inst_live_mask[cur_idx].combined(cur_inst_const_mask).combined(cur_inst_temp_mask);
-            p = find_full_vec2_in_cap(inst_busy, prefer_high, cliff_cap);
+            p = find_full_vec2_in_cap(inst_busy, prefer_high, cliff_cap, reserve_low_for_half);
             if (!p.has_value()) {
-                p = find_full_vec2(inst_busy, prefer_high);
+                p = find_full_vec2(inst_busy, prefer_high, reserve_low_for_half);
             }
         }
         if (!p.has_value()) {
@@ -7942,9 +11043,22 @@ bool compile_ir3_impl(SnapFunction fn,
     };
 
     auto alloc_temp_vec3 = [&]() -> std::array<ir3::Reg, 3> {
-        const uint32_t cliff_cap = current_occ_cliff_v4();
+        const uint32_t cliff_cap =
+            reserve_low_for_half ? hard_barrier_cap_v4 : current_occ_cliff_v4();
         auto find_run3 = [&](const RegMask& busy, uint32_t cap_v4) -> std::optional<uint32_t> {
             const uint32_t f_lim = std::min<uint32_t>(192u, cap_v4 * 4u);
+            if (reserve_low_for_half) {
+                for (uint32_t f = 96u; f + 3u <= f_lim; ++f) {
+                    if (!busy.test_range(f * 2u, 6u)) return f;
+                }
+                const uint32_t lo_lim = std::min<uint32_t>(96u, f_lim);
+                for (int f = static_cast<int>(lo_lim) - 3; f >= 0; --f) {
+                    if (!busy.test_range(static_cast<uint32_t>(f) * 2u, 6u)) {
+                        return static_cast<uint32_t>(f);
+                    }
+                }
+                return std::nullopt;
+            }
             for (uint32_t f = 0u; f + 3u <= f_lim; ++f) {
                 if (!busy.test_range(f * 2u, 6u)) return f;
             }
@@ -7985,17 +11099,21 @@ bool compile_ir3_impl(SnapFunction fn,
         const uint32_t cliff_cap = current_occ_cliff_v4();
         auto v4_exceeds_cliff = [&](const std::optional<ir3::Reg>& cand) noexcept -> bool {
             if (!cand.has_value()) return false;
+            if (reserve_low_for_half && !is_h) return false;
             return is_h ? (static_cast<uint32_t>(cand->num) >= cliff_cap * 2u)
                         : (static_cast<uint32_t>(cand->num) >= cliff_cap);
         };
         const RegMask bb_busy =
             inst_live_mask[cur_idx].combined(bb_const_active_mask).combined(cur_inst_const_mask).combined(cur_inst_temp_mask);
-        std::optional<ir3::Reg> p = is_h ? find_half_vec4(bb_busy) : find_full_vec4(bb_busy, prefer_high);
+        std::optional<ir3::Reg> p =
+            is_h ? find_half_vec4(bb_busy)
+                 : find_full_vec4(bb_busy, prefer_high, reserve_low_for_half);
         if (!p.has_value() || v4_exceeds_cliff(p)) {
             reset_bb_const_cache();
             const RegMask inst_busy =
                 inst_live_mask[cur_idx].combined(cur_inst_const_mask).combined(cur_inst_temp_mask);
-            p = is_h ? find_half_vec4(inst_busy) : find_full_vec4(inst_busy, prefer_high);
+            p = is_h ? find_half_vec4(inst_busy)
+                     : find_full_vec4(inst_busy, prefer_high, reserve_low_for_half);
         }
         const ir3::Reg base = p.value_or(is_h ? ir3::make_half_reg(0u, 0u) : ir3::make_full_reg(0u, 0u));
         if (!p.has_value() && reg_pressure_err.empty()) {
@@ -8009,9 +11127,22 @@ bool compile_ir3_impl(SnapFunction fn,
 
     auto alloc_temp_vecN = [&](uint8_t count) -> std::vector<ir3::Reg> {
         const uint32_t n = std::max<uint32_t>(1u, std::min<uint32_t>(count, 12u));
-        const uint32_t cliff_cap = current_occ_cliff_v4();
+        const uint32_t cliff_cap =
+            reserve_low_for_half ? hard_barrier_cap_v4 : current_occ_cliff_v4();
         auto find_run = [&](const RegMask& busy, uint32_t cap_v4) -> std::optional<uint32_t> {
             const uint32_t f_lim = std::min<uint32_t>(192u, cap_v4 * 4u);
+            if (reserve_low_for_half) {
+                for (uint32_t f = 96u; f + n <= f_lim; ++f) {
+                    if (!busy.test_range(f * 2u, n * 2u)) return f;
+                }
+                const uint32_t lo_lim = std::min<uint32_t>(96u, f_lim);
+                for (int f = static_cast<int>(lo_lim) - static_cast<int>(n); f >= 0; --f) {
+                    if (!busy.test_range(static_cast<uint32_t>(f) * 2u, n * 2u)) {
+                        return static_cast<uint32_t>(f);
+                    }
+                }
+                return std::nullopt;
+            }
             for (uint32_t f = 0u; f + n <= f_lim; ++f) {
                 if (!busy.test_range(f * 2u, n * 2u)) return f;
             }
@@ -8061,19 +11192,20 @@ bool compile_ir3_impl(SnapFunction fn,
             cur_inst_const_mask.or_with(mask_for_ptr(hit->second.first, hit->second.second));
             return RegAlloc{hit->second.first, hit->second.second, true, imm_bits, HazardKind::None};
         }
-        const uint32_t cliff_cap = current_occ_cliff_v4();
+        const uint32_t cliff_cap =
+            reserve_low_for_half ? hard_barrier_cap_v4 : current_occ_cliff_v4();
         const RegMask bb_busy =
             bb_live_mask[cur_bb_idx].combined(bb_const_active_mask).combined(cur_inst_const_mask).combined(cur_inst_temp_mask);
         bool cacheable = true;
-        auto p = find_full_vec2_in_cap(bb_busy, prefer_high, cliff_cap);
+        auto p = find_full_vec2_in_cap(bb_busy, prefer_high, cliff_cap, reserve_low_for_half);
         if (!p.has_value()) {
             reset_bb_const_cache();
             cacheable = false;
             const RegMask inst_busy =
                 inst_live_mask[cur_idx].combined(cur_inst_const_mask).combined(cur_inst_temp_mask);
-            p = find_full_vec2_in_cap(inst_busy, prefer_high, cliff_cap);
+            p = find_full_vec2_in_cap(inst_busy, prefer_high, cliff_cap, reserve_low_for_half);
             if (!p.has_value()) {
-                p = find_full_vec2(inst_busy, prefer_high);
+                p = find_full_vec2(inst_busy, prefer_high, reserve_low_for_half);
             }
         }
         if (!p.has_value()) {
@@ -8105,19 +11237,20 @@ bool compile_ir3_impl(SnapFunction fn,
             cur_inst_const_mask.or_with(mask_for_ptr(hit->second.first, hit->second.second));
             return RegAlloc{hit->second.first, hit->second.second, false, 0ull, HazardKind::None};
         }
-        const uint32_t cliff_cap = current_occ_cliff_v4();
+        const uint32_t cliff_cap =
+            reserve_low_for_half ? hard_barrier_cap_v4 : current_occ_cliff_v4();
         const RegMask bb_busy =
             bb_live_mask[cur_bb_idx].combined(bb_const_active_mask).combined(cur_inst_const_mask).combined(cur_inst_temp_mask);
         bool cacheable = true;
-        auto p = find_full_vec2_in_cap(bb_busy, prefer_high, cliff_cap);
+        auto p = find_full_vec2_in_cap(bb_busy, prefer_high, cliff_cap, reserve_low_for_half);
         if (!p.has_value()) {
             reset_bb_const_cache();
             cacheable = false;
             const RegMask inst_busy =
                 inst_live_mask[cur_idx].combined(cur_inst_const_mask).combined(cur_inst_temp_mask);
-            p = find_full_vec2_in_cap(inst_busy, prefer_high, cliff_cap);
+            p = find_full_vec2_in_cap(inst_busy, prefer_high, cliff_cap, reserve_low_for_half);
             if (!p.has_value()) {
-                p = find_full_vec2(inst_busy, prefer_high);
+                p = find_full_vec2(inst_busy, prefer_high, reserve_low_for_half);
             }
         }
         if (!p.has_value()) {
@@ -8173,7 +11306,95 @@ bool compile_ir3_impl(SnapFunction fn,
     // Populated once UBO #0 + promoted UBOs #1..#15 constant-file offsets are finalized before Pass 3.
     std::unordered_map<uint32_t, std::pair<uint16_t, ValueType>> promoted_const_cids;
 
-    auto ensure_gpr = [&](uint32_t id, ValueType expected_type) -> ir3::Reg {
+    auto materialize_promoted_const = [&](uint16_t cid, ValueType pty) __attribute__((noinline)) -> ir3::Reg {
+        const bool is_h = is_half_type(pty);
+        const uint64_t ckey = ((is_h ? 3ull : 2ull) << 32u) | cid;
+        if (auto hit = bb_const_reg.find(ckey); hit != bb_const_reg.end()) {
+            cur_inst_const_mask.or_with(mask_for_reg(hit->second));
+            return hit->second;
+        }
+        const RegMask cur_blocked =
+            inst_live_mask[cur_idx].combined(cur_inst_temp_mask);
+        for (int wi = 0; wi < 6; ++wi) {
+            uint64_t bits = known_const_mask.w[wi];
+            while (bits != 0ull) {
+                const uint32_t b = static_cast<uint32_t>(__builtin_ctzll(bits));
+                bits &= (bits - 1ull);
+                const size_t s = static_cast<size_t>(wi) * 64u + b;
+                const auto& kc = known_const[s];
+                if (!kc.valid || !kc.is_const_reg || kc.is_half != is_h || kc.imm_bits != cid) continue;
+                const RegMask km = mask_for_reg(kc.reg);
+                if (cur_blocked.intersects(km)) continue;
+                cur_inst_const_mask.or_with(km);
+                known_const[s].last_use_cycle = cycle;
+                return kc.reg;
+            }
+        }
+        const RegMask waw_avoid = build_waw_avoid();
+        const RegMask bb_busy =
+            bb_live_mask[cur_bb_idx].combined(bb_const_active_mask).combined(cur_inst_const_mask).combined(cur_inst_temp_mask);
+        const uint32_t occ_cliff = current_occ_cliff_v4();
+        auto exceeds_cliff_c = [&](const std::optional<ir3::Reg>& cand) noexcept -> bool {
+            if (!cand.has_value()) return false;
+            if (reserve_low_for_half && !is_h) return false;
+            return is_h ? (static_cast<uint32_t>(cand->num) >= occ_cliff * 2u)
+                        : (static_cast<uint32_t>(cand->num) >= occ_cliff);
+        };
+        bool cacheable = true;
+        std::optional<ir3::Reg> r =
+            is_h ? find_half_scalar(bb_busy.combined(waw_avoid))
+                 : find_full_scalar(bb_busy.combined(waw_avoid), false, reserve_low_for_half);
+        if (!r.has_value() || exceeds_cliff_c(r)) {
+            r = is_h ? find_half_scalar(bb_busy)
+                     : find_full_scalar(bb_busy, false, reserve_low_for_half);
+        }
+        if (exceeds_cliff_c(r)) r.reset();
+        if (!r.has_value()) {
+            reset_bb_const_cache();
+            cacheable = false;
+            const RegMask inst_busy =
+                inst_live_mask[cur_idx].combined(cur_inst_const_mask).combined(cur_inst_temp_mask);
+            const RegMask inst_pref = inst_busy.combined(waw_avoid).combined(known_const_mask);
+            r = is_h ? find_half_scalar(inst_pref)
+                     : find_full_scalar(inst_pref, false, reserve_low_for_half);
+            if (!r.has_value() || exceeds_cliff_c(r)) {
+                r = is_h ? find_half_scalar(inst_busy.combined(waw_avoid))
+                         : find_full_scalar(inst_busy.combined(waw_avoid), false, reserve_low_for_half);
+            }
+            if (!r.has_value() || exceeds_cliff_c(r)) {
+                r = is_h ? find_half_scalar(inst_busy)
+                         : find_full_scalar(inst_busy, false, reserve_low_for_half);
+            }
+        }
+        if (!r.has_value()) {
+            if (reg_pressure_err.empty()) {
+                reg_pressure_err =
+                    std::string("register pressure exceeded 48 ") +
+                    (is_h ? "half-vec4" : "full-vec4") + " limit in " + fn.name;
+            }
+            return is_h ? ir3::make_half_reg(0u, 0u) : ir3::make_full_reg(0u, 0u);
+        }
+        if (is_cat23_waw_hot(*r)) guard_cat1_waw(*r);
+        out_shader->code.push_back(ir3::emit_mov_const(*r, to_ir3_type(pty), cid));
+        record_alu_write(*r);
+        const RegMask rm = mask_for_reg(*r);
+        cur_inst_const_mask.or_with(rm);
+        record_footprint(*r);
+        if (cacheable) {
+            bb_const_reg[ckey] = *r;
+            bb_const_active_mask.or_with(rm);
+        } else {
+            const uint32_t enc = r->encoded_id();
+            if (enc < 192u) {
+                const size_t primary = is_h ? static_cast<size_t>(enc) : static_cast<size_t>(enc * 2u);
+                known_const[primary] = KnownConstSlot{true, is_h, true, *r, cid, cycle};
+                known_const_mask.set_range(static_cast<uint32_t>(primary), 1u);
+            }
+        }
+        return *r;
+    };
+
+    auto ensure_gpr = [&](uint32_t id, ValueType expected_type) __attribute__((noinline)) -> ir3::Reg {
         {
             uint32_t proot = id;
             if (auto ait = alias_root.find(proot); ait != alias_root.end()) proot = ait->second;
@@ -8181,44 +11402,7 @@ bool compile_ir3_impl(SnapFunction fn,
                 return materialize_param_ptr(rpit->second).reg;
             }
             if (auto pcit = promoted_const_cids.find(proot); pcit != promoted_const_cids.end()) {
-                const uint16_t cid = pcit->second.first;
-                const ValueType pty = pcit->second.second;
-                const uint64_t ckey = (2ull << 32u) | cid;
-                if (auto hit = bb_const_reg.find(ckey); hit != bb_const_reg.end()) {
-                    cur_inst_const_mask.or_with(mask_for_reg(hit->second));
-                    return hit->second;
-                }
-                const RegMask waw_avoid = build_waw_avoid();
-                const RegMask bb_busy =
-                    bb_live_mask[cur_bb_idx].combined(bb_const_active_mask).combined(cur_inst_const_mask).combined(cur_inst_temp_mask);
-                bool cacheable = true;
-                std::optional<ir3::Reg> r = find_full_scalar(bb_busy.combined(waw_avoid), false);
-                if (!r.has_value()) r = find_full_scalar(bb_busy, false);
-                if (!r.has_value()) {
-                    reset_bb_const_cache();
-                    cacheable = false;
-                    const RegMask inst_busy =
-                        inst_live_mask[cur_idx].combined(cur_inst_const_mask).combined(cur_inst_temp_mask);
-                    r = find_full_scalar(inst_busy.combined(waw_avoid), false);
-                    if (!r.has_value()) r = find_full_scalar(inst_busy, false);
-                }
-                if (!r.has_value()) {
-                    if (reg_pressure_err.empty()) {
-                        reg_pressure_err = "register pressure exceeded 48 full-vec4 limit in " + fn.name;
-                    }
-                    return ir3::make_full_reg(0u, 0u);
-                }
-                if (is_cat23_waw_hot(*r)) guard_cat1_waw(*r);
-                out_shader->code.push_back(ir3::emit_mov_const(*r, to_ir3_type(pty), cid));
-                record_alu_write(*r);
-                const RegMask rm = mask_for_reg(*r);
-                cur_inst_const_mask.or_with(rm);
-                record_footprint(*r);
-                if (cacheable) {
-                    bb_const_reg[ckey] = *r;
-                    bb_const_active_mask.or_with(rm);
-                }
-                return *r;
+                return materialize_promoted_const(pcit->second.first, pcit->second.second);
             }
         }
         if (auto cdit = const_defs.find(id); cdit != const_defs.end()) {
@@ -8248,7 +11432,7 @@ bool compile_ir3_impl(SnapFunction fn,
                     bits &= (bits - 1ull);
                     const size_t s = static_cast<size_t>(wi) * 64u + b;
                     const auto& kc = known_const[s];
-                    if (!kc.valid || kc.is_half != is_h || kc.imm_bits != imm_u32) continue;
+                    if (!kc.valid || kc.is_const_reg || kc.is_half != is_h || kc.imm_bits != imm_u32) continue;
                     const RegMask km = mask_for_reg(kc.reg);
                     if (cur_blocked.intersects(km)) continue;
                     cur_inst_const_mask.or_with(km);
@@ -8263,15 +11447,17 @@ bool compile_ir3_impl(SnapFunction fn,
             const uint32_t occ_cliff = current_occ_cliff_v4();
             auto exceeds_cliff = [&](const std::optional<ir3::Reg>& cand) noexcept -> bool {
                 if (!cand.has_value()) return false;
+                if (reserve_low_for_half && !is_h) return false;
                 return is_h ? (static_cast<uint32_t>(cand->num) >= occ_cliff * 2u)
                             : (static_cast<uint32_t>(cand->num) >= occ_cliff);
             };
             bool cacheable = true;
             std::optional<ir3::Reg> r =
                 is_h ? find_half_scalar(bb_busy.combined(waw_avoid))
-                     : find_full_scalar(bb_busy.combined(waw_avoid), prefer_high);
+                     : find_full_scalar(bb_busy.combined(waw_avoid), prefer_high, reserve_low_for_half);
             if (!r.has_value() || exceeds_cliff(r)) {
-                r = is_h ? find_half_scalar(bb_busy) : find_full_scalar(bb_busy, prefer_high);
+                r = is_h ? find_half_scalar(bb_busy)
+                         : find_full_scalar(bb_busy, prefer_high, reserve_low_for_half);
             }
             if (exceeds_cliff(r)) {
                 // Never cross an FD750 wave-occupancy cliff just to keep a BB-cached constant.
@@ -8283,15 +11469,16 @@ bool compile_ir3_impl(SnapFunction fn,
                 const RegMask inst_busy =
                     inst_live_mask[cur_idx].combined(cur_inst_const_mask).combined(cur_inst_temp_mask);
                 const RegMask inst_pref = inst_busy.combined(waw_avoid).combined(known_avoid);
-                r = is_h ? find_half_scalar(inst_pref) : find_full_scalar(inst_pref, prefer_high);
+                r = is_h ? find_half_scalar(inst_pref)
+                         : find_full_scalar(inst_pref, prefer_high, reserve_low_for_half);
                 if (!r.has_value() || exceeds_cliff(r)) {
                     const RegMask inst_cool = inst_busy.combined(waw_avoid);
                     r = is_h ? find_half_scalar(inst_cool)
-                             : find_full_scalar(inst_cool, prefer_high);
+                             : find_full_scalar(inst_cool, prefer_high, reserve_low_for_half);
                 }
                 if (!r.has_value() || exceeds_cliff(r)) {
                     r = is_h ? find_half_scalar(inst_busy)
-                             : find_full_scalar(inst_busy, prefer_high);
+                             : find_full_scalar(inst_busy, prefer_high, reserve_low_for_half);
                 }
             }
             if (!r.has_value()) {
@@ -8319,7 +11506,7 @@ bool compile_ir3_impl(SnapFunction fn,
                 const uint32_t enc = r->encoded_id();
                 if (enc < 192u) {
                     const size_t primary = is_h ? static_cast<size_t>(enc) : static_cast<size_t>(enc * 2u);
-                    known_const[primary] = KnownConstSlot{true, is_h, *r, imm_u32, cycle};
+                    known_const[primary] = KnownConstSlot{true, is_h, false, *r, imm_u32, cycle};
                     known_const_mask.set_range(static_cast<uint32_t>(primary), 1u);
                 }
             }
@@ -8397,7 +11584,7 @@ bool compile_ir3_impl(SnapFunction fn,
     // and MUST be a multiple of 4 vec4s (16 dwords).
     uint32_t ubo0_needed_dw = out_shader->const_dwords_needed;
     for (const auto& b : fn.bindings) {
-        if (b.kind == BindingKind::Buffer) {
+        if (is_ubo0_ptr_binding(b.kind)) {
             ubo0_needed_dw = std::max<uint32_t>(ubo0_needed_dw, (b.slot + 1u) * 2u);
         }
     }
@@ -8413,12 +11600,23 @@ bool compile_ir3_impl(SnapFunction fn,
         }
         out_shader->const_dwords_needed = std::max<uint32_t>(
             out_shader->const_dwords_needed, cursor_v4 * 4u);
-        for (const auto& [vid, spec] : promoted_load_specs) {
-            if (spec.direct_c32 && spec.promo_idx < out_shader->promoted_ubos.size()) {
+        for (auto& [vid, spec] : promoted_load_specs) {
+            if (spec.promo_idx >= out_shader->promoted_ubos.size()) continue;
+            if (spec.direct_c32) {
                 const uint16_t cid = static_cast<uint16_t>(
                     out_shader->promoted_ubos[spec.promo_idx].const_vec4_offset * 4u +
                     (spec.byte_offset / 4u));
                 promoted_const_cids[vid] = {cid, spec.val_type};
+            } else if (spec.direct_c16) {
+                const uint32_t hcid =
+                    out_shader->promoted_ubos[spec.promo_idx].const_vec4_offset * 8u +
+                    (spec.byte_offset / 2u);
+                if (hcid < 2048u) {
+                    promoted_const_cids[vid] = {static_cast<uint16_t>(hcid), spec.val_type};
+                } else {
+                    // Fallback safely to dw_cid shift/mask if constant offset exceeds 11-bit hc[] range.
+                    spec.direct_c16 = false;
+                }
             }
         }
     }
@@ -8435,7 +11633,8 @@ bool compile_ir3_impl(SnapFunction fn,
     auto try_const_pool_f32 = [&](uint32_t vid, uint16_t* out_cid, bool* out_neg) -> bool {
         uint32_t root = vid;
         if (auto ait = alias_root.find(root); ait != alias_root.end()) root = ait->second;
-        if (auto pcit = promoted_const_cids.find(root); pcit != promoted_const_cids.end()) {
+        if (auto pcit = promoted_const_cids.find(root);
+            pcit != promoted_const_cids.end() && !is_half_type(pcit->second.second)) {
             *out_cid = pcit->second.first;
             *out_neg = false;
             return true;
@@ -8465,7 +11664,8 @@ bool compile_ir3_impl(SnapFunction fn,
     auto try_const_pool_u32 = [&](uint32_t vid, uint16_t* out_cid) -> bool {
         uint32_t root = vid;
         if (auto ait = alias_root.find(root); ait != alias_root.end()) root = ait->second;
-        if (auto pcit = promoted_const_cids.find(root); pcit != promoted_const_cids.end()) {
+        if (auto pcit = promoted_const_cids.find(root);
+            pcit != promoted_const_cids.end() && !is_half_type(pcit->second.second)) {
             *out_cid = pcit->second.first;
             return true;
         }
@@ -8482,6 +11682,69 @@ bool compile_ir3_impl(SnapFunction fn,
             return true;
         }
         return false;
+    };
+
+    auto try_const_pool_f16 = [&](uint32_t vid, uint16_t* out_cid, bool* out_neg) -> bool {
+        uint32_t root = vid;
+        if (auto ait = alias_root.find(root); ait != alias_root.end()) root = ait->second;
+        if (auto pcit = promoted_const_cids.find(root);
+            pcit != promoted_const_cids.end() && is_half_type(pcit->second.second)) {
+            *out_cid = pcit->second.first;
+            *out_neg = false;
+            return true;
+        }
+        if (lit_const_h16_slot.empty()) return false;
+        auto it = const_defs.find(root);
+        if (it == const_defs.end()) return false;
+        if (!is_float_type(it->second.type) || !is_half_type(it->second.type)) return false;
+        const uint16_t raw = static_cast<uint16_t>(it->second.imm_bits & 0xffffull);
+        if (auto sit = lit_const_h16_slot.find(raw); sit != lit_const_h16_slot.end()) {
+            *out_cid = sit->second;
+            *out_neg = false;
+            return true;
+        }
+        const bool neg = (raw & 0x8000u) != 0u;
+        const uint16_t mag = static_cast<uint16_t>(raw & 0x7fffu);
+        if (mag < 0x7c00u) {
+            if (auto sit = lit_const_h16_slot.find(mag); sit != lit_const_h16_slot.end()) {
+                *out_cid = sit->second;
+                *out_neg = neg;
+                return true;
+            }
+        }
+        return false;
+    };
+
+    auto try_const_pool_u16 = [&](uint32_t vid, uint16_t* out_cid) -> bool {
+        uint32_t root = vid;
+        if (auto ait = alias_root.find(root); ait != alias_root.end()) root = ait->second;
+        if (auto pcit = promoted_const_cids.find(root);
+            pcit != promoted_const_cids.end() && is_half_type(pcit->second.second)) {
+            *out_cid = pcit->second.first;
+            return true;
+        }
+        if (lit_const_h16_slot.empty()) return false;
+        auto it = const_defs.find(root);
+        if (it == const_defs.end()) return false;
+        if (it->second.type == ValueType::Ptr64 || is_float_type(it->second.type) ||
+            !is_half_type(it->second.type)) {
+            return false;
+        }
+        const uint16_t raw = static_cast<uint16_t>(it->second.imm_bits & 0xffffull);
+        if (auto sit = lit_const_h16_slot.find(raw); sit != lit_const_h16_slot.end()) {
+            *out_cid = sit->second;
+            return true;
+        }
+        return false;
+    };
+
+    auto try_const_pool_f = [&](uint32_t vid, bool is_h, uint16_t* out_cid, bool* out_neg) -> bool {
+        return is_h ? try_const_pool_f16(vid, out_cid, out_neg)
+                    : try_const_pool_f32(vid, out_cid, out_neg);
+    };
+    auto try_const_pool_u = [&](uint32_t vid, bool is_h, uint16_t* out_cid) -> bool {
+        return is_h ? try_const_pool_u16(vid, out_cid)
+                    : try_const_pool_u32(vid, out_cid);
     };
 
     // Adreno 750 (`a7xx_gen3`, `load_shader_consts_via_preamble = True`): load UBO #0, all promoted
@@ -8657,9 +11920,7 @@ bool compile_ir3_impl(SnapFunction fn,
             static_cast<uint16_t>(tile_cbase + 0u),  // grid_z (Compute tile_const_vec4+0.x)
         };
         for (uint8_t c = 0u; c < 3u; ++c) {
-            out_shader->code.push_back(ir3::emit_mov_gpr(
-                wg_r, ir3::DataType::U32, ir3::make_full_reg(48u, c), ir3::DataType::U32));
-            record_alu_write(wg_r);
+            emit_group_id(wg_r, c);
             out_shader->code.push_back(ir3::emit_mov_const(
                 sz_r, ir3::DataType::U32, static_cast<uint16_t>(sz_cbase + c)));
             record_alu_write(sz_r);
@@ -8722,8 +11983,16 @@ bool compile_ir3_impl(SnapFunction fn,
                 !fn.insts[nxt].operands.empty() && fn.insts[nxt].operands[0] == ic.id &&
                 inst_to_bb[nxt] == inst_to_bb[i]) {
                 if (ic.op == Op::ICmp) {
-                    fused_icmp_skip.insert(i);
-                    fused_br_icmp[nxt] = i;
+                    const ValueType t0 = val_types.count(ic.operands[0])
+                                             ? val_types.at(ic.operands[0])
+                                             : ic.type;
+                    const ValueType t1 = val_types.count(ic.operands[1])
+                                             ? val_types.at(ic.operands[1])
+                                             : t0;
+                    if (t0 != ValueType::Ptr64 && t1 != ValueType::Ptr64) {
+                        fused_icmp_skip.insert(i);
+                        fused_br_icmp[nxt] = i;
+                    }
                 } else {
                     const CmpPred pred = static_cast<CmpPred>(ic.comp);
                     const bool eq_or_ne = (pred == CmpPred::Eq || pred == CmpPred::Ne);
@@ -8775,13 +12044,18 @@ bool compile_ir3_impl(SnapFunction fn,
             record_alu_write(r);
             for_each_sched_slot(r, [&](size_t s) { last_bary_write_cycle[s] = wcyc; });
         };
-        if (flat && dst_r.is_half()) {
+        if (dst_r.is_half()) {
+            // Always interpolate into a full 32-bit GPR and convert via cov.f32f16/u32u16:
+            // eliminates A750 bary.f/flat.b half-dest quirks and MERGEDREGS half-pair WAW hazards.
             const ir3::Reg rtmp = alloc_temp_scalar(false);
             guard_bary(rtmp);
+            const bool ei_on_bary = is_last && !flat;
             out_shader->code.push_back(
-                ir3::emit_bary_f(rtmp, varying_scalar_slot, ij, false, true, extra_sync));
+                ir3::emit_bary_f(rtmp, varying_scalar_slot, ij, ei_on_bary, flat, extra_sync));
             mark_bary(rtmp);
-            if (is_last) {
+            if (is_last && flat) {
+                // FD750 erratum QCTDD10204462: never place (ei) directly on a flat.b;
+                // emit flat.b without (ei) followed by dummy `(ss)bary.f (ei)r63.x, 0, ij`.
                 out_shader->code.push_back(ir3::emit_bary_f(
                     ir3::make_full_reg(63u, 0u), 0u, ij, true, false,
                     ir3::SyncFlags{.ss = true}));
@@ -9115,9 +12389,29 @@ bool compile_ir3_impl(SnapFunction fn,
                     }
                     break;
                 }
+                if (ins.sysval == SysValueKind::ConstGlobalBase) {
+                    if (out_shader->uses_const_global_data) {
+                        const uint16_t cg_cbase =
+                            static_cast<uint16_t>(out_shader->const_global_ptr_vec4 * 4u);
+                        out_shader->code.push_back(ir3::emit_mov_const(
+                            dst->reg, ir3::DataType::U32, cg_cbase));
+                        record_alu_write(dst->reg);
+                        out_shader->code.push_back(ir3::emit_mov_const(
+                            dst->hi_reg, ir3::DataType::U32, static_cast<uint16_t>(cg_cbase + 1u)));
+                        record_alu_write(dst->hi_reg);
+                    } else {
+                        out_shader->code.push_back(ir3::emit_mov_imm(dst->reg, ir3::DataType::U32, 0u));
+                        record_alu_write(dst->reg);
+                        out_shader->code.push_back(ir3::emit_mov_imm(dst->hi_reg, ir3::DataType::U32, 0u));
+                        record_alu_write(dst->hi_reg);
+                    }
+                    break;
+                }
                 if ((ins.sysval == SysValueKind::PatchId ||
                      ins.sysval == SysValueKind::AmplificationId ||
                      ins.sysval == SysValueKind::AmplificationCount ||
+                     ins.sysval == SysValueKind::BaseVertex ||
+                     ins.sysval == SysValueKind::BaseInstance ||
                      ins.sysval == SysValueKind::PositionInPatchU ||
                      ins.sysval == SysValueKind::PositionInPatchV ||
                      ins.sysval == SysValueKind::PositionInPatchW) &&
@@ -9127,6 +12421,10 @@ bool compile_ir3_impl(SnapFunction fn,
                         load_const_u32_to_dst(static_cast<uint16_t>(tc + 4u));
                     } else if (ins.sysval == SysValueKind::AmplificationCount) {
                         load_const_u32_to_dst(static_cast<uint16_t>(tc + 5u));
+                    } else if (ins.sysval == SysValueKind::BaseVertex) {
+                        load_const_u32_to_dst(static_cast<uint16_t>(tc + 8u));
+                    } else if (ins.sysval == SysValueKind::BaseInstance) {
+                        load_const_u32_to_dst(static_cast<uint16_t>(tc + 9u));
                     } else {
                         // ComputeTessellationEngine lays out tess_const_vec4[0] as:
                         //   c[tc+0] = patch_verts_gpu_va lo, c[tc+1] = patch_verts_gpu_va hi,
@@ -9388,10 +12686,7 @@ bool compile_ir3_impl(SnapFunction fn,
                             } else {
                                 const ir3::Reg wg_r = alloc_temp_scalar(false);
                                 const ir3::Reg sz_r = alloc_temp_scalar(false);
-                                out_shader->code.push_back(ir3::emit_mov_gpr(
-                                    wg_r, ir3::DataType::U32, ir3::make_full_reg(48u, comp),
-                                    ir3::DataType::U32));
-                                record_alu_write(wg_r);
+                                emit_group_id(wg_r, comp);
                                 out_shader->code.push_back(ir3::emit_mov_const(
                                     sz_r, ir3::DataType::U32, static_cast<uint16_t>(sz_cbase + comp)));
                                 record_alu_write(sz_r);
@@ -9415,10 +12710,7 @@ bool compile_ir3_impl(SnapFunction fn,
                             if (fn.stage == ShaderStage::Tile && comp < 2u && out_shader->uses_tile_consts) {
                                 // Global Metal tile index = bin_tile_0.xy (c[tile_cbase+comp]) + bin-local r48.xy.
                                 const ir3::Reg wg_r = alloc_temp_scalar(false);
-                                out_shader->code.push_back(ir3::emit_mov_gpr(
-                                    wg_r, ir3::DataType::U32, ir3::make_full_reg(48u, comp),
-                                    ir3::DataType::U32));
-                                record_alu_write(wg_r);
+                                emit_group_id(wg_r, comp);
                                 const ir3::SyncFlags sy = prepare_reads({wg_r}, 3u);
                                 const ir3::Reg out_u32 = dst->reg.is_half() ? wg_r : dst->reg;
                                 out_shader->code.push_back(ir3::emit_cat2(
@@ -9448,6 +12740,42 @@ bool compile_ir3_impl(SnapFunction fn,
                             load_const_u32_to_dst(static_cast<uint16_t>(sz_cbase + comp));
                             break;
                         }
+                        case SysValueKind::PrivateMemBase:
+                            load_const_u32_to_dst(batch_cbase);
+                            break;
+                        case SysValueKind::PrivateMemPtr:
+                            out_shader->code.push_back(ir3::emit_mov_const(
+                                dst->reg, ir3::DataType::U32, batch_cbase));
+                            record_alu_write(dst->reg);
+                            out_shader->code.push_back(ir3::emit_mov_const(
+                                dst->hi_reg, ir3::DataType::U32, static_cast<uint16_t>(batch_cbase + 1u)));
+                            record_alu_write(dst->hi_reg);
+                            break;
+                        case SysValueKind::PrivateThreadCount:
+                            load_const_u32_to_dst(static_cast<uint16_t>(batch_cbase + 2u));
+                            break;
+                        case SysValueKind::PrivateSlotMap:
+                            out_shader->code.push_back(ir3::emit_mov_const(
+                                dst->reg, ir3::DataType::U32, static_cast<uint16_t>(batch_cbase + 4u)));
+                            record_alu_write(dst->reg);
+                            out_shader->code.push_back(ir3::emit_mov_const(
+                                dst->hi_reg, ir3::DataType::U32, static_cast<uint16_t>(batch_cbase + 5u)));
+                            record_alu_write(dst->hi_reg);
+                            break;
+                        case SysValueKind::PrivateSlotCount:
+                            load_const_u32_to_dst(static_cast<uint16_t>(batch_cbase + 6u));
+                            break;
+                        case SysValueKind::PrivateSlotMailbox:
+                            load_const_u32_to_dst(static_cast<uint16_t>(batch_cbase + 7u));
+                            break;
+                        case SysValueKind::PrivateThreadIndex: {
+                            // private_slot_pass lowers every one; one left here has no meaning.
+                            out_shader->has_unlowered_intrinsic = true;
+                            out_shader->unlowered_callees.push_back("<PrivateThreadIndex not lowered>");
+                            out_shader->code.push_back(ir3::emit_mov_imm(dst->reg, dst_u_dt, 0u));
+                            record_alu_write(dst->reg);
+                            break;
+                        }
                         case SysValueKind::NumWorkgroupsX:
                         case SysValueKind::NumWorkgroupsY:
                         case SysValueKind::NumWorkgroupsZ: {
@@ -9473,6 +12801,53 @@ bool compile_ir3_impl(SnapFunction fn,
                                        : ((fn.stage != ShaderStage::Tile && out_shader->uses_tile_consts)
                                               ? static_cast<uint16_t>(tile_cbase + 0u)
                                               : static_cast<uint16_t>(ng_cbase + 2u));
+                            const bool grid = ins.sysval == SysValueKind::GridSizeX ||
+                                              ins.sysval == SysValueKind::GridSizeY ||
+                                              ins.sysval == SysValueKind::GridSizeZ;
+                            if (fn.stage == ShaderStage::Compute && grid && out_shader->uses_tile_consts) {
+                                // An indirect dispatch's grid is in GPU memory: the runtime writes
+                                // 0xffffffff there and copies the group counts in; then the grid is
+                                // groups * threads per group.
+                                const uint16_t comp = is_x ? 0u : (is_y ? 1u : 2u);
+                                const ir3::Reg g = alloc_temp_scalar(false);
+                                const ir3::Reg known = alloc_temp_scalar(false);
+                                const ir3::Reg n = alloc_temp_scalar(false);
+                                const ir3::Reg l = alloc_temp_scalar(false);
+                                const ir3::Reg z = alloc_temp_scalar(false);
+                                out_shader->code.push_back(ir3::emit_mov_const(g, ir3::DataType::U32, cid));
+                                record_alu_write(g);
+                                out_shader->code.push_back(ir3::emit_mov_const(
+                                    n, ir3::DataType::U32, static_cast<uint16_t>(ng_cbase + comp)));
+                                record_alu_write(n);
+                                out_shader->code.push_back(ir3::emit_mov_const(
+                                    l, ir3::DataType::U32, static_cast<uint16_t>(sz_cbase + comp)));
+                                record_alu_write(l);
+                                out_shader->code.push_back(ir3::emit_mov_imm(z, ir3::DataType::U32, 0u));
+                                record_alu_write(z);
+                                {
+                                    const ir3::SyncFlags sy = prepare_reads({g}, 3u);
+                                    out_shader->code.push_back(ir3::emit_cat2(
+                                        ir3::Cat2Op::AddU, known, ir3::MultiSrc::from_gpr(g),
+                                        ir3::MultiSrc::from_imm11(1), true, false, ir3::Cond::Lt, sy));
+                                    record_alu_write(known); // 0 only for 0xffffffff
+                                }
+                                {
+                                    const ir3::SyncFlags sy = prepare_reads({n, l, z}, 3u);
+                                    out_shader->code.push_back(
+                                        ir3::emit_cat3(ir3::Cat3Op::MadU24, n, n, l, z, false, sy));
+                                    record_alu_write(n);
+                                }
+                                const ir3::Reg out_u32 = dst->reg.is_half() ? alloc_temp_scalar(false) : dst->reg;
+                                {
+                                    const ir3::SyncFlags sy = prepare_reads({g, known, n}, 3u);
+                                    out_shader->code.push_back(
+                                        ir3::emit_cat3(ir3::Cat3Op::SelB32, out_u32, g, known, n, false, sy));
+                                    record_alu_write(out_u32);
+                                }
+                                if (dst->reg.is_half()) copy_u32_to_dst(out_u32);
+                                out_shader->stats.int_ops += 3u;
+                                break;
+                            }
                             load_const_u32_to_dst(cid);
                             break;
                         }
@@ -9656,10 +13031,7 @@ bool compile_ir3_impl(SnapFunction fn,
                                                                            : 2u;
                             const ir3::Reg wg_r = alloc_temp_scalar(false);
                             const ir3::Reg sz_r = alloc_temp_scalar(false);
-                            out_shader->code.push_back(ir3::emit_mov_gpr(
-                                wg_r, ir3::DataType::U32, ir3::make_full_reg(48u, comp),
-                                ir3::DataType::U32));
-                            record_alu_write(wg_r);
+                            emit_group_id(wg_r, comp);
                             if (fn.stage == ShaderStage::Tile && comp < 2u && out_shader->uses_tile_consts) {
                                 // Global Metal thread position = (r48.xy + bin_tile_0.xy) * local_size.xy + r0.xy.
                                 // Matches Metal spec even when local_size != metal_tile_size (e.g. tile_downsample_2/4/8)!
@@ -9689,6 +13061,10 @@ bool compile_ir3_impl(SnapFunction fn,
                         default: {
                             out_shader->code.push_back(ir3::emit_mov_imm(dst->reg, dst_u_dt, 0u));
                             record_alu_write(dst->reg);
+                            if (ins.type == ValueType::Ptr64) {
+                                out_shader->code.push_back(ir3::emit_mov_imm(dst->hi_reg, ir3::DataType::U32, 0u));
+                                record_alu_write(dst->hi_reg);
+                            }
                             break;
                         }
                     }
@@ -9699,6 +13075,10 @@ bool compile_ir3_impl(SnapFunction fn,
                 const uint32_t imm = (ins.sysval == SysValueKind::SampleMask) ? 1u : 0u;
                 out_shader->code.push_back(ir3::emit_mov_imm(dst->reg, dst_u_dt, imm));
                 record_alu_write(dst->reg);
+                if (ins.type == ValueType::Ptr64) {
+                    out_shader->code.push_back(ir3::emit_mov_imm(dst->hi_reg, ir3::DataType::U32, 0u));
+                    record_alu_write(dst->hi_reg);
+                }
                 break;
             }
 
@@ -9862,12 +13242,23 @@ bool compile_ir3_impl(SnapFunction fn,
                     const ir3::SyncFlags sync = prepare_reads({src_ptr.reg, src_ptr.hi_reg}, 3u);
                     if (dst->reg.encoded_id() != src_ptr.reg.encoded_id() ||
                         dst->hi_reg.encoded_id() != src_ptr.hi_reg.encoded_id()) {
-                        out_shader->code.push_back(ir3::emit_mov_gpr(
-                            dst->reg, ir3::DataType::U32, src_ptr.reg, ir3::DataType::U32, sync));
-                        record_alu_write(dst->reg);
-                        out_shader->code.push_back(ir3::emit_mov_gpr(
-                            dst->hi_reg, ir3::DataType::U32, src_ptr.hi_reg, ir3::DataType::U32));
-                        record_alu_write(dst->hi_reg);
+                        // Guard against shifted-pair overlap (dst->reg == src_ptr.hi_reg):
+                        // move hi_reg first so writing dst->reg cannot clobber src_ptr.hi_reg!
+                        if (dst->reg.encoded_id() == src_ptr.hi_reg.encoded_id()) {
+                            out_shader->code.push_back(ir3::emit_mov_gpr(
+                                dst->hi_reg, ir3::DataType::U32, src_ptr.hi_reg, ir3::DataType::U32, sync));
+                            record_alu_write(dst->hi_reg);
+                            out_shader->code.push_back(ir3::emit_mov_gpr(
+                                dst->reg, ir3::DataType::U32, src_ptr.reg, ir3::DataType::U32));
+                            record_alu_write(dst->reg);
+                        } else {
+                            out_shader->code.push_back(ir3::emit_mov_gpr(
+                                dst->reg, ir3::DataType::U32, src_ptr.reg, ir3::DataType::U32, sync));
+                            record_alu_write(dst->reg);
+                            out_shader->code.push_back(ir3::emit_mov_gpr(
+                                dst->hi_reg, ir3::DataType::U32, src_ptr.hi_reg, ir3::DataType::U32));
+                            record_alu_write(dst->hi_reg);
+                        }
                     } else if (sync.ss || sync.sy) {
                         out_shader->code.push_back(ir3::emit_nop(sync));
                         ++cycle;
@@ -9940,17 +13331,17 @@ bool compile_ir3_impl(SnapFunction fn,
                                                    fl_neg ? ir3::SrcMod::Neg : ir3::SrcMod::None);
                     ms1 = ir3::MultiSrc::from_gpr(s1);
                     gpr_srcs.push_back(s1);
-                } else if (!half && try_const_pool_f32(ins.operands[1], &cid, &fl_neg)) {
+                } else if (try_const_pool_f(ins.operands[1], half, &cid, &fl_neg)) {
                     const ir3::Reg s0 =
                         coerce_reg_width(ensure_gpr(ins.operands[0], ins.type), ins.type);
                     ms0 = ir3::MultiSrc::from_gpr(s0);
-                    ms1 = ir3::MultiSrc::from_const(cid, false,
+                    ms1 = ir3::MultiSrc::from_const(cid, half,
                                                     fl_neg ? ir3::SrcMod::Neg : ir3::SrcMod::None);
                     gpr_srcs.push_back(s0);
-                } else if (!half && try_const_pool_f32(ins.operands[0], &cid, &fl_neg)) {
+                } else if (try_const_pool_f(ins.operands[0], half, &cid, &fl_neg)) {
                     const ir3::Reg s1 =
                         coerce_reg_width(ensure_gpr(ins.operands[1], ins.type), ins.type);
-                    ms0 = ir3::MultiSrc::from_const(cid, false,
+                    ms0 = ir3::MultiSrc::from_const(cid, half,
                                                     fl_neg ? ir3::SrcMod::Neg : ir3::SrcMod::None);
                     ms1 = ir3::MultiSrc::from_gpr(s1);
                     gpr_srcs.push_back(s1);
@@ -10000,17 +13391,17 @@ bool compile_ir3_impl(SnapFunction fn,
                                                    fl_neg ? ir3::SrcMod::Neg : ir3::SrcMod::None);
                     ms1 = ir3::MultiSrc::from_gpr(s1, ir3::SrcMod::Neg);
                     gpr_srcs.push_back(s1);
-                } else if (!half && try_const_pool_f32(ins.operands[1], &cid, &fl_neg)) {
+                } else if (try_const_pool_f(ins.operands[1], half, &cid, &fl_neg)) {
                     const ir3::Reg s0 =
                         coerce_reg_width(ensure_gpr(ins.operands[0], ins.type), ins.type);
                     ms0 = ir3::MultiSrc::from_gpr(s0);
-                    ms1 = ir3::MultiSrc::from_const(cid, false,
+                    ms1 = ir3::MultiSrc::from_const(cid, half,
                                                     fl_neg ? ir3::SrcMod::None : ir3::SrcMod::Neg);
                     gpr_srcs.push_back(s0);
-                } else if (!half && try_const_pool_f32(ins.operands[0], &cid, &fl_neg)) {
+                } else if (try_const_pool_f(ins.operands[0], half, &cid, &fl_neg)) {
                     const ir3::Reg s1 =
                         coerce_reg_width(ensure_gpr(ins.operands[1], ins.type), ins.type);
-                    ms0 = ir3::MultiSrc::from_const(cid, false,
+                    ms0 = ir3::MultiSrc::from_const(cid, half,
                                                     fl_neg ? ir3::SrcMod::Neg : ir3::SrcMod::None);
                     ms1 = ir3::MultiSrc::from_gpr(s1, ir3::SrcMod::Neg);
                     gpr_srcs.push_back(s1);
@@ -10630,20 +14021,20 @@ bool compile_ir3_impl(SnapFunction fn,
                 ir3::Reg s1{};
                 ir3::Cat3Src cs2{};
                 std::vector<ir3::Reg> gpr_srcs;
-                if (!half && try_const_pool_f32(ins.operands[0], &cid, &cneg)) {
+                if (try_const_pool_f(ins.operands[0], half, &cid, &cneg)) {
                     cs0 = ir3::Cat3Src::from_const(cid, cneg);
                     s1 = coerce_reg_width(ensure_gpr(ins.operands[1], ins.type), ins.type);
                     const ir3::Reg s2 = coerce_reg_width(ensure_gpr(ins.operands[2], ins.type), ins.type);
                     cs2 = ir3::Cat3Src::from_gpr(s2);
                     gpr_srcs = {s1, s2};
-                } else if (!half && try_const_pool_f32(ins.operands[1], &cid, &cneg)) {
+                } else if (try_const_pool_f(ins.operands[1], half, &cid, &cneg)) {
                     // Commute mul operands: a * const + c -> const * a + c (keeps src2 as GPR!).
                     cs0 = ir3::Cat3Src::from_const(cid, cneg);
                     s1 = coerce_reg_width(ensure_gpr(ins.operands[0], ins.type), ins.type);
                     const ir3::Reg s2 = coerce_reg_width(ensure_gpr(ins.operands[2], ins.type), ins.type);
                     cs2 = ir3::Cat3Src::from_gpr(s2);
                     gpr_srcs = {s1, s2};
-                } else if (!half && try_const_pool_f32(ins.operands[2], &cid, &cneg)) {
+                } else if (try_const_pool_f(ins.operands[2], half, &cid, &cneg)) {
                     const ir3::Reg s0 = coerce_reg_width(ensure_gpr(ins.operands[0], ins.type), ins.type);
                     s1 = coerce_reg_width(ensure_gpr(ins.operands[1], ins.type), ins.type);
                     cs0 = ir3::Cat3Src::from_gpr(s0);
@@ -10740,17 +14131,17 @@ bool compile_ir3_impl(SnapFunction fn,
                                                    fl_neg ? ir3::SrcMod::Neg : ir3::SrcMod::None);
                     ms1 = ir3::MultiSrc::from_gpr(s1);
                     gpr_srcs.push_back(s1);
-                } else if (!half && try_const_pool_f32(ins.operands[1], &cid, &fl_neg)) {
+                } else if (try_const_pool_f(ins.operands[1], half, &cid, &fl_neg)) {
                     const ir3::Reg s0 =
                         coerce_reg_width(ensure_gpr(ins.operands[0], op_ty), op_ty);
                     ms0 = ir3::MultiSrc::from_gpr(s0);
-                    ms1 = ir3::MultiSrc::from_const(cid, false,
+                    ms1 = ir3::MultiSrc::from_const(cid, half,
                                                     fl_neg ? ir3::SrcMod::Neg : ir3::SrcMod::None);
                     gpr_srcs.push_back(s0);
-                } else if (!half && try_const_pool_f32(ins.operands[0], &cid, &fl_neg)) {
+                } else if (try_const_pool_f(ins.operands[0], half, &cid, &fl_neg)) {
                     const ir3::Reg s1 =
                         coerce_reg_width(ensure_gpr(ins.operands[1], op_ty), op_ty);
-                    ms0 = ir3::MultiSrc::from_const(cid, false,
+                    ms0 = ir3::MultiSrc::from_const(cid, half,
                                                     fl_neg ? ir3::SrcMod::Neg : ir3::SrcMod::None);
                     ms1 = ir3::MultiSrc::from_gpr(s1);
                     gpr_srcs.push_back(s1);
@@ -10782,12 +14173,69 @@ bool compile_ir3_impl(SnapFunction fn,
                 const ValueType op1_ty = val_types.count(ins.operands[1])
                                              ? val_types.at(ins.operands[1])
                                              : op0_ty;
+                const RegAlloc* dst_p = get_dst_alloc(ins.id);
+                if (!dst_p) break;
+                const CmpPred cmp_pred = static_cast<CmpPred>(ins.comp);
+                if ((op0_ty == ValueType::Ptr64 || op1_ty == ValueType::Ptr64) &&
+                    (cmp_pred == CmpPred::Eq || cmp_pred == CmpPred::Ne)) {
+                    const bool op0_null = known_null_ptrs.count(ins.operands[0]) != 0u;
+                    const bool op1_null = known_null_ptrs.count(ins.operands[1]) != 0u;
+                    ir3::Reg acc_reg{};
+                    if (op0_null && op1_null) {
+                        const ir3::Reg zt = alloc_temp_scalar(false);
+                        out_shader->code.push_back(ir3::emit_mov_imm(zt, ir3::DataType::U32, 0u));
+                        record_alu_write(zt);
+                        acc_reg = zt;
+                    } else if (op1_null || op0_null) {
+                        const uint32_t ptr_vid = op1_null ? ins.operands[0] : ins.operands[1];
+                        bool ptr_ok = false;
+                        const RegAlloc ptr = ensure_ptr_val(ptr_vid, &ptr_ok);
+                        if (!ptr_ok) break;
+                        const ir3::Reg or_t = alloc_temp_scalar(false);
+                        const ir3::SyncFlags so = prepare_reads({ptr.reg, ptr.hi_reg}, 3u);
+                        out_shader->code.push_back(ir3::emit_cat2(
+                            ir3::Cat2Op::OrB, or_t, ir3::MultiSrc::from_gpr(ptr.reg),
+                            ir3::MultiSrc::from_gpr(ptr.hi_reg), true, false, ir3::Cond::Lt, so));
+                        record_alu_write(or_t);
+                        acc_reg = or_t;
+                    } else {
+                        bool p0_ok = false, p1_ok = false;
+                        const RegAlloc p0 = ensure_ptr_val(ins.operands[0], &p0_ok);
+                        const RegAlloc p1 = ensure_ptr_val(ins.operands[1], &p1_ok);
+                        if (!p0_ok || !p1_ok) break;
+                        const ir3::Reg dlo = alloc_temp_scalar(false);
+                        const ir3::Reg dhi = alloc_temp_scalar(false);
+                        const ir3::Reg diff = alloc_temp_scalar(false);
+                        const ir3::SyncFlags s0 = prepare_reads({p0.reg, p1.reg}, 3u);
+                        out_shader->code.push_back(ir3::emit_cat2(
+                            ir3::Cat2Op::XorB, dlo, ir3::MultiSrc::from_gpr(p0.reg),
+                            ir3::MultiSrc::from_gpr(p1.reg), true, false, ir3::Cond::Lt, s0));
+                        record_alu_write(dlo);
+                        const ir3::SyncFlags s1 = prepare_reads({p0.hi_reg, p1.hi_reg}, 3u);
+                        out_shader->code.push_back(ir3::emit_cat2(
+                            ir3::Cat2Op::XorB, dhi, ir3::MultiSrc::from_gpr(p0.hi_reg),
+                            ir3::MultiSrc::from_gpr(p1.hi_reg), true, false, ir3::Cond::Lt, s1));
+                        record_alu_write(dhi);
+                        const ir3::SyncFlags s2 = prepare_reads({dlo, dhi}, 3u);
+                        out_shader->code.push_back(ir3::emit_cat2(
+                            ir3::Cat2Op::OrB, diff, ir3::MultiSrc::from_gpr(dlo),
+                            ir3::MultiSrc::from_gpr(dhi), true, false, ir3::Cond::Lt, s2));
+                        record_alu_write(diff);
+                        acc_reg = diff;
+                    }
+                    const ir3::SyncFlags sync = prepare_reads({acc_reg}, 3u);
+                    out_shader->code.push_back(ir3::emit_cat2(
+                        ir3::Cat2Op::CmpsU, dst_p->reg, ir3::MultiSrc::from_gpr(acc_reg),
+                        ir3::MultiSrc::from_imm11(0, false), true, false,
+                        static_cast<ir3::Cond>(ins.comp), sync));
+                    record_alu_write(dst_p->reg);
+                    ++out_shader->stats.int_ops;
+                    break;
+                }
                 const bool half = is_half_type(op0_ty) && is_half_type(op1_ty);
                 const ValueType cmp_ty =
                     half ? (ins.flag ? ValueType::U16 : ValueType::I16)
                          : (ins.flag ? ValueType::U32 : ValueType::I32);
-                const RegAlloc* dst_p = get_dst_alloc(ins.id);
-                if (!dst_p) break;
                 int32_t imm = 0;
                 uint16_t cid = 0u;
                 ir3::MultiSrc ms0{}, ms1{};
@@ -10804,16 +14252,16 @@ bool compile_ir3_impl(SnapFunction fn,
                     ms0 = ir3::MultiSrc::from_imm11(imm, half);
                     ms1 = ir3::MultiSrc::from_gpr(s1);
                     gpr_srcs.push_back(s1);
-                } else if (!half && try_const_pool_u32(ins.operands[1], &cid)) {
+                } else if (try_const_pool_u(ins.operands[1], half, &cid)) {
                     const ir3::Reg s0 =
                         coerce_reg_width(ensure_gpr(ins.operands[0], cmp_ty), cmp_ty);
                     ms0 = ir3::MultiSrc::from_gpr(s0);
-                    ms1 = ir3::MultiSrc::from_const(cid, false);
+                    ms1 = ir3::MultiSrc::from_const(cid, half);
                     gpr_srcs.push_back(s0);
-                } else if (!half && try_const_pool_u32(ins.operands[0], &cid)) {
+                } else if (try_const_pool_u(ins.operands[0], half, &cid)) {
                     const ir3::Reg s1 =
                         coerce_reg_width(ensure_gpr(ins.operands[1], cmp_ty), cmp_ty);
-                    ms0 = ir3::MultiSrc::from_const(cid, false);
+                    ms0 = ir3::MultiSrc::from_const(cid, half);
                     ms1 = ir3::MultiSrc::from_gpr(s1);
                     gpr_srcs.push_back(s1);
                 } else {
@@ -10848,14 +14296,39 @@ bool compile_ir3_impl(SnapFunction fn,
                     const RegAlloc* dst_p = get_dst_alloc(ins.id);
                     if (!t_ok || !f_ok || !dst_p) break;
                     c_reg = coerce_reg_width(c_reg, ValueType::U32);
+                    const bool lo_clobbers_hi_src =
+                        (dst_p->reg.encoded_id() == c_reg.encoded_id()) ||
+                        (dst_p->reg.encoded_id() == t_val.hi_reg.encoded_id()) ||
+                        (dst_p->reg.encoded_id() == f_val.hi_reg.encoded_id());
                     const ir3::SyncFlags sync =
                         prepare_reads({t_val.reg, t_val.hi_reg, c_reg, f_val.reg, f_val.hi_reg}, 3u);
-                    out_shader->code.push_back(ir3::emit_cat3(
-                        ir3::Cat3Op::SelB32, dst_p->reg, t_val.reg, c_reg, f_val.reg, false, sync));
-                    record_alu_write(dst_p->reg);
-                    out_shader->code.push_back(ir3::emit_cat3(
-                        ir3::Cat3Op::SelB32, dst_p->hi_reg, t_val.hi_reg, c_reg, f_val.hi_reg, false));
-                    record_alu_write(dst_p->hi_reg);
+                    if (lo_clobbers_hi_src) {
+                        cur_inst_temp_mask.or_with(mask_for_reg(t_val.reg));
+                        cur_inst_temp_mask.or_with(mask_for_reg(t_val.hi_reg));
+                        cur_inst_temp_mask.or_with(mask_for_reg(f_val.reg));
+                        cur_inst_temp_mask.or_with(mask_for_reg(f_val.hi_reg));
+                        cur_inst_temp_mask.or_with(mask_for_reg(c_reg));
+                        cur_inst_temp_mask.or_with(mask_for_reg(dst_p->reg));
+                        cur_inst_temp_mask.or_with(mask_for_reg(dst_p->hi_reg));
+                        const ir3::Reg lo_tmp = alloc_temp_scalar(false);
+                        out_shader->code.push_back(ir3::emit_cat3(
+                            ir3::Cat3Op::SelB32, lo_tmp, t_val.reg, c_reg, f_val.reg, false, sync));
+                        record_alu_write(lo_tmp);
+                        out_shader->code.push_back(ir3::emit_cat3(
+                            ir3::Cat3Op::SelB32, dst_p->hi_reg, t_val.hi_reg, c_reg, f_val.hi_reg, false));
+                        record_alu_write(dst_p->hi_reg);
+                        const ir3::SyncFlags sm = prepare_reads({lo_tmp}, 3u);
+                        out_shader->code.push_back(ir3::emit_mov_gpr(
+                            dst_p->reg, ir3::DataType::U32, lo_tmp, ir3::DataType::U32, sm));
+                        record_alu_write(dst_p->reg);
+                    } else {
+                        out_shader->code.push_back(ir3::emit_cat3(
+                            ir3::Cat3Op::SelB32, dst_p->reg, t_val.reg, c_reg, f_val.reg, false, sync));
+                        record_alu_write(dst_p->reg);
+                        out_shader->code.push_back(ir3::emit_cat3(
+                            ir3::Cat3Op::SelB32, dst_p->hi_reg, t_val.hi_reg, c_reg, f_val.hi_reg, false));
+                        record_alu_write(dst_p->hi_reg);
+                    }
                     if (known_null_ptrs.count(ins.operands[1]) &&
                         known_null_ptrs.count(ins.operands[2])) {
                         known_null_ptrs.insert(ins.id);
@@ -10873,23 +14346,22 @@ bool compile_ir3_impl(SnapFunction fn,
                 c_reg = coerce_reg_width(c_reg, half ? ValueType::U16 : ValueType::U32);
                 uint16_t cid = 0u;
                 bool cneg = false;
-                auto try_sel_c32 = [&](uint32_t vid, uint16_t* out_c) -> bool {
-                    if (half) return false;
+                auto try_sel_c = [&](uint32_t vid, uint16_t* out_c) -> bool {
                     if (is_float_type(ins.type)) {
-                        // Only fold non-negated floats into sel.b32 (bitwise select cannot negate!).
-                        return try_const_pool_f32(vid, out_c, &cneg) && !cneg;
+                        // Only fold non-negated floats into sel.b32/sel.b16 (bitwise select cannot negate!).
+                        return try_const_pool_f(vid, half, out_c, &cneg) && !cneg;
                     }
-                    return try_const_pool_u32(vid, out_c);
+                    return try_const_pool_u(vid, half, out_c);
                 };
                 ir3::Cat3Src t_src{};
                 ir3::Cat3Src f_src{};
                 std::vector<ir3::Reg> gpr_srcs;
-                if (try_sel_c32(ins.operands[1], &cid)) {
+                if (try_sel_c(ins.operands[1], &cid)) {
                     t_src = ir3::Cat3Src::from_const(cid);
                     const ir3::Reg f_reg = coerce_reg_width(ensure_gpr(ins.operands[2], ins.type), ins.type);
                     f_src = ir3::Cat3Src::from_gpr(f_reg);
                     gpr_srcs = {c_reg, f_reg};
-                } else if (try_sel_c32(ins.operands[2], &cid)) {
+                } else if (try_sel_c(ins.operands[2], &cid)) {
                     const ir3::Reg t_reg = coerce_reg_width(ensure_gpr(ins.operands[1], ins.type), ins.type);
                     t_src = ir3::Cat3Src::from_gpr(t_reg);
                     f_src = ir3::Cat3Src::from_const(cid);
@@ -11028,16 +14500,16 @@ bool compile_ir3_impl(SnapFunction fn,
                     ms0 = ir3::MultiSrc::from_imm11(imm, half);
                     ms1 = ir3::MultiSrc::from_gpr(s1);
                     gpr_srcs.push_back(s1);
-                } else if (!half && try_const_pool_u32(ins.operands[1], &cid)) {
+                } else if (try_const_pool_u(ins.operands[1], half, &cid)) {
                     const ir3::Reg s0 =
                         coerce_reg_width(ensure_gpr(ins.operands[0], ins.type), ins.type);
                     ms0 = ir3::MultiSrc::from_gpr(s0);
-                    ms1 = ir3::MultiSrc::from_const(cid, false);
+                    ms1 = ir3::MultiSrc::from_const(cid, half);
                     gpr_srcs.push_back(s0);
-                } else if (!half && try_const_pool_u32(ins.operands[0], &cid)) {
+                } else if (try_const_pool_u(ins.operands[0], half, &cid)) {
                     const ir3::Reg s1 =
                         coerce_reg_width(ensure_gpr(ins.operands[1], ins.type), ins.type);
-                    ms0 = ir3::MultiSrc::from_const(cid, false);
+                    ms0 = ir3::MultiSrc::from_const(cid, half);
                     ms1 = ir3::MultiSrc::from_gpr(s1);
                     gpr_srcs.push_back(s1);
                 } else {
@@ -11193,6 +14665,421 @@ bool compile_ir3_impl(SnapFunction fn,
                             ++out_shader->stats.int_ops;
                             break;
                         }
+                    } else if (ud >= 3u) {
+                        // Exact compile-time Granlund-Montgomery constant integer division / remainder
+                        // (zero SFU, zero (ss) stalls, 100% bit-exact across full u16/s16/u32 range!).
+                        auto emit_u16_magic_div = [&](ir3::Reg a32_in, uint32_t d16) -> ir3::Reg {
+                            const ir3::Reg q32 = alloc_temp_scalar(false);
+                            if (d16 > 32768u) {
+                                const ir3::Reg dreg = alloc_temp_scalar(false);
+                                out_shader->code.push_back(
+                                    ir3::emit_mov_imm(dreg, ir3::DataType::U32, d16));
+                                record_alu_write(dreg);
+                                const ir3::SyncFlags sc = prepare_reads({a32_in, dreg}, 3u);
+                                out_shader->code.push_back(ir3::emit_cat2(
+                                    ir3::Cat2Op::CmpsU, q32, ir3::MultiSrc::from_gpr(a32_in),
+                                    ir3::MultiSrc::from_gpr(dreg), true, false, ir3::Cond::Ge, sc));
+                                record_alu_write(q32);
+                                return q32;
+                            }
+                            uint32_t p = 0u;
+                            for (uint32_t v = d16; v > 1u; v >>= 1u) ++p;
+                            uint32_t fast_s = 0u;
+                            uint32_t fast_m = 0u;
+                            for (uint32_t s = 16u + p; s < 32u; ++s) {
+                                const uint64_t pow2s = 1ull << s;
+                                const uint64_t m = (pow2s + d16 - 1ull) / d16;
+                                if (m > 65535ull) continue;
+                                const uint64_t e = m * d16 - pow2s;
+                                const uint64_t q_max = 65535ull / d16;
+                                if (q_max * e + static_cast<uint64_t>(d16 - 1u) * m < pow2s) {
+                                    fast_s = s;
+                                    fast_m = static_cast<uint32_t>(m);
+                                    break;
+                                }
+                            }
+                            if (fast_s != 0u) {
+                                const ir3::Reg mreg = alloc_temp_scalar(false);
+                                const ir3::Reg prod = alloc_temp_scalar(false);
+                                out_shader->code.push_back(
+                                    ir3::emit_mov_imm(mreg, ir3::DataType::U32, fast_m));
+                                record_alu_write(mreg);
+                                const ir3::SyncFlags sm = prepare_reads({a32_in, mreg}, 3u);
+                                out_shader->code.push_back(ir3::emit_cat2(
+                                    ir3::Cat2Op::MullU, prod, ir3::MultiSrc::from_gpr(a32_in),
+                                    ir3::MultiSrc::from_gpr(mreg), true, false, ir3::Cond::Lt, sm));
+                                record_alu_write(prod);
+                                const ir3::SyncFlags ss = prepare_reads({prod}, 3u);
+                                out_shader->code.push_back(ir3::emit_cat2(
+                                    ir3::Cat2Op::ShrB, q32, ir3::MultiSrc::from_gpr(prod),
+                                    ir3::MultiSrc::from_imm11(static_cast<int32_t>(fast_s)),
+                                    true, false, ir3::Cond::Lt, ss));
+                                record_alu_write(q32);
+                                return q32;
+                            }
+                            // Universal Warren Ch. 10 exact 16-bit fallback:
+                            // M16 = ceil(2^(17+p) / d) - 65536 in [1..65535];
+                            // t = (x * M16) >> 16; q = (((x - t) >> 1) + t) >> p.
+                            const uint32_t m16 = static_cast<uint32_t>(
+                                (((1ull << (17u + p)) + d16 - 1ull) / d16) - 65536ull);
+                            const ir3::Reg mreg = alloc_temp_scalar(false);
+                            const ir3::Reg prod = alloc_temp_scalar(false);
+                            const ir3::Reg t_r = alloc_temp_scalar(false);
+                            const ir3::Reg diff_r = alloc_temp_scalar(false);
+                            out_shader->code.push_back(
+                                ir3::emit_mov_imm(mreg, ir3::DataType::U32, m16));
+                            record_alu_write(mreg);
+                            const ir3::SyncFlags sm = prepare_reads({a32_in, mreg}, 3u);
+                            out_shader->code.push_back(ir3::emit_cat2(
+                                ir3::Cat2Op::MullU, prod, ir3::MultiSrc::from_gpr(a32_in),
+                                ir3::MultiSrc::from_gpr(mreg), true, false, ir3::Cond::Lt, sm));
+                            record_alu_write(prod);
+                            const ir3::SyncFlags st = prepare_reads({prod}, 3u);
+                            out_shader->code.push_back(ir3::emit_cat2(
+                                ir3::Cat2Op::ShrB, t_r, ir3::MultiSrc::from_gpr(prod),
+                                ir3::MultiSrc::from_imm11(16), true, false, ir3::Cond::Lt, st));
+                            record_alu_write(t_r);
+                            const ir3::SyncFlags sd1 = prepare_reads({a32_in, t_r}, 3u);
+                            out_shader->code.push_back(ir3::emit_cat2(
+                                ir3::Cat2Op::SubU, diff_r, ir3::MultiSrc::from_gpr(a32_in),
+                                ir3::MultiSrc::from_gpr(t_r), true, false, ir3::Cond::Lt, sd1));
+                            record_alu_write(diff_r);
+                            const ir3::SyncFlags sd2 = prepare_reads({diff_r}, 3u);
+                            out_shader->code.push_back(ir3::emit_cat2(
+                                ir3::Cat2Op::ShrB, diff_r, ir3::MultiSrc::from_gpr(diff_r),
+                                ir3::MultiSrc::from_imm11(1), true, false, ir3::Cond::Lt, sd2));
+                            record_alu_write(diff_r);
+                            const ir3::SyncFlags sa = prepare_reads({diff_r, t_r}, 3u);
+                            out_shader->code.push_back(ir3::emit_cat2(
+                                ir3::Cat2Op::AddU, diff_r, ir3::MultiSrc::from_gpr(diff_r),
+                                ir3::MultiSrc::from_gpr(t_r), true, false, ir3::Cond::Lt, sa));
+                            record_alu_write(diff_r);
+                            const ir3::SyncFlags sq = prepare_reads({diff_r}, 3u);
+                            out_shader->code.push_back(ir3::emit_cat2(
+                                ir3::Cat2Op::ShrB, q32, ir3::MultiSrc::from_gpr(diff_r),
+                                ir3::MultiSrc::from_imm11(static_cast<int32_t>(p)),
+                                true, false, ir3::Cond::Lt, sq));
+                            record_alu_write(q32);
+                            return q32;
+                        };
+
+                        if (half && !is_signed && ud <= 65535u) {
+                            const ir3::Reg a32 = alloc_temp_scalar(false);
+                            const ir3::SyncFlags sw = prepare_reads({s0}, 3u);
+                            out_shader->code.push_back(ir3::emit_mov_gpr(
+                                a32, ir3::DataType::U32, s0, ir3::DataType::U16, sw));
+                            record_alu_write(a32);
+                            const ir3::Reg q32 = emit_u16_magic_div(a32, ud);
+                            if (!is_rem) {
+                                const ir3::SyncFlags sn = prepare_reads({q32}, 3u);
+                                out_shader->code.push_back(ir3::emit_mov_gpr(
+                                    dst_p->reg, ir3::DataType::U16, q32, ir3::DataType::U32, sn));
+                                record_alu_write(dst_p->reg);
+                            } else {
+                                const ir3::Reg dreg = alloc_temp_scalar(false);
+                                const ir3::Reg qd = alloc_temp_scalar(false);
+                                const ir3::Reg r32 = alloc_temp_scalar(false);
+                                out_shader->code.push_back(
+                                    ir3::emit_mov_imm(dreg, ir3::DataType::U32, ud));
+                                record_alu_write(dreg);
+                                const ir3::SyncFlags sqd = prepare_reads({q32, dreg}, 3u);
+                                out_shader->code.push_back(ir3::emit_cat2(
+                                    ir3::Cat2Op::MullU, qd, ir3::MultiSrc::from_gpr(q32),
+                                    ir3::MultiSrc::from_gpr(dreg), true, false, ir3::Cond::Lt, sqd));
+                                record_alu_write(qd);
+                                const ir3::SyncFlags sr = prepare_reads({a32, qd}, 3u);
+                                out_shader->code.push_back(ir3::emit_cat2(
+                                    ir3::Cat2Op::SubU, r32, ir3::MultiSrc::from_gpr(a32),
+                                    ir3::MultiSrc::from_gpr(qd), true, false, ir3::Cond::Lt, sr));
+                                record_alu_write(r32);
+                                const ir3::SyncFlags sn = prepare_reads({r32}, 3u);
+                                out_shader->code.push_back(ir3::emit_mov_gpr(
+                                    dst_p->reg, ir3::DataType::U16, r32, ir3::DataType::U32, sn));
+                                record_alu_write(dst_p->reg);
+                            }
+                            ++out_shader->stats.int_ops;
+                            break;
+                        } else if (half && is_signed && sd >= 3 && sd <= 32767) {
+                            const ir3::Reg a32 = alloc_temp_scalar(false);
+                            const ir3::Reg sgn = alloc_temp_scalar(false);
+                            const ir3::Reg ua = alloc_temp_scalar(false);
+                            const ir3::SyncFlags sw = prepare_reads({s0}, 3u);
+                            out_shader->code.push_back(ir3::emit_mov_gpr(
+                                a32, ir3::DataType::S32, s0, ir3::DataType::S16, sw));
+                            record_alu_write(a32);
+                            const ir3::SyncFlags ss = prepare_reads({a32}, 3u);
+                            out_shader->code.push_back(ir3::emit_cat2(
+                                ir3::Cat2Op::AshrB, sgn, ir3::MultiSrc::from_gpr(a32),
+                                ir3::MultiSrc::from_imm11(31), true, false, ir3::Cond::Lt, ss));
+                            record_alu_write(sgn);
+                            const ir3::SyncFlags sx = prepare_reads({a32, sgn}, 3u);
+                            out_shader->code.push_back(ir3::emit_cat2(
+                                ir3::Cat2Op::XorB, ua, ir3::MultiSrc::from_gpr(a32),
+                                ir3::MultiSrc::from_gpr(sgn), true, false, ir3::Cond::Lt, sx));
+                            record_alu_write(ua);
+                            const ir3::SyncFlags su = prepare_reads({ua, sgn}, 3u);
+                            out_shader->code.push_back(ir3::emit_cat2(
+                                ir3::Cat2Op::SubU, ua, ir3::MultiSrc::from_gpr(ua),
+                                ir3::MultiSrc::from_gpr(sgn), true, false, ir3::Cond::Lt, su));
+                            record_alu_write(ua);
+                            const ir3::Reg q32 = emit_u16_magic_div(ua, static_cast<uint32_t>(sd));
+                            ir3::Reg res32 = q32;
+                            if (is_rem) {
+                                const ir3::Reg dreg = alloc_temp_scalar(false);
+                                const ir3::Reg qd = alloc_temp_scalar(false);
+                                res32 = alloc_temp_scalar(false);
+                                out_shader->code.push_back(ir3::emit_mov_imm(
+                                    dreg, ir3::DataType::U32, static_cast<uint32_t>(sd)));
+                                record_alu_write(dreg);
+                                const ir3::SyncFlags sqd = prepare_reads({q32, dreg}, 3u);
+                                out_shader->code.push_back(ir3::emit_cat2(
+                                    ir3::Cat2Op::MullU, qd, ir3::MultiSrc::from_gpr(q32),
+                                    ir3::MultiSrc::from_gpr(dreg), true, false, ir3::Cond::Lt, sqd));
+                                record_alu_write(qd);
+                                const ir3::SyncFlags sr = prepare_reads({ua, qd}, 3u);
+                                out_shader->code.push_back(ir3::emit_cat2(
+                                    ir3::Cat2Op::SubU, res32, ir3::MultiSrc::from_gpr(ua),
+                                    ir3::MultiSrc::from_gpr(qd), true, false, ir3::Cond::Lt, sr));
+                                record_alu_write(res32);
+                            }
+                            const ir3::Reg out32 = alloc_temp_scalar(false);
+                            const ir3::SyncFlags rx = prepare_reads({res32, sgn}, 3u);
+                            out_shader->code.push_back(ir3::emit_cat2(
+                                ir3::Cat2Op::XorB, out32, ir3::MultiSrc::from_gpr(res32),
+                                ir3::MultiSrc::from_gpr(sgn), true, false, ir3::Cond::Lt, rx));
+                            record_alu_write(out32);
+                            const ir3::SyncFlags rs = prepare_reads({out32, sgn}, 3u);
+                            out_shader->code.push_back(ir3::emit_cat2(
+                                ir3::Cat2Op::SubU, out32, ir3::MultiSrc::from_gpr(out32),
+                                ir3::MultiSrc::from_gpr(sgn), true, false, ir3::Cond::Lt, rs));
+                            record_alu_write(out32);
+                            const ir3::SyncFlags sn = prepare_reads({out32}, 3u);
+                            out_shader->code.push_back(ir3::emit_mov_gpr(
+                                dst_p->reg, ir3::DataType::S16, out32, ir3::DataType::S32, sn));
+                            record_alu_write(dst_p->reg);
+                            ++out_shader->stats.int_ops;
+                            break;
+                        } else if (!half && !is_signed) {
+                            // Exact 32-bit unsigned Warren Ch. 10 magic multiplication (zero SFU!).
+                            const uint64_t d64 = static_cast<uint64_t>(ud);
+                            if (d64 > 0x80000000ull) {
+                                const ir3::Reg dreg = alloc_temp_scalar(false);
+                                out_shader->code.push_back(
+                                    ir3::emit_mov_imm(dreg, ir3::DataType::U32, ud));
+                                record_alu_write(dreg);
+                                const ir3::Reg q32 = is_rem ? alloc_temp_scalar(false) : dst_p->reg;
+                                const ir3::SyncFlags sc = prepare_reads({s0, dreg}, 3u);
+                                out_shader->code.push_back(ir3::emit_cat2(
+                                    ir3::Cat2Op::CmpsU, q32, ir3::MultiSrc::from_gpr(s0),
+                                    ir3::MultiSrc::from_gpr(dreg), true, false, ir3::Cond::Ge, sc));
+                                record_alu_write(q32);
+                                if (is_rem) {
+                                    const ir3::Reg sub_r = alloc_temp_scalar(false);
+                                    const ir3::SyncFlags ss = prepare_reads({s0, dreg}, 3u);
+                                    out_shader->code.push_back(ir3::emit_cat2(
+                                        ir3::Cat2Op::SubU, sub_r, ir3::MultiSrc::from_gpr(s0),
+                                        ir3::MultiSrc::from_gpr(dreg), true, false, ir3::Cond::Lt, ss));
+                                    record_alu_write(sub_r);
+                                    const ir3::SyncFlags sel_s = prepare_reads({sub_r, q32, s0}, 3u);
+                                    out_shader->code.push_back(ir3::emit_cat3(
+                                        ir3::Cat3Op::SelB32, dst_p->reg, sub_r, q32, s0, false, sel_s));
+                                    record_alu_write(dst_p->reg);
+                                }
+                                ++out_shader->stats.int_ops;
+                                break;
+                            }
+                            uint32_t p = 0u;
+                            for (uint32_t v = ud; v > 1u; v >>= 1u) ++p;
+                            uint32_t m32 = 0u;
+                            uint32_t post_shift = 0u;
+                            bool use_add = false;
+                            const uint64_t pow2_32p = 1ull << (32u + p);
+                            const uint64_t m_hi = (pow2_32p + d64 - 1ull) / d64;
+                            const uint64_t e_hi = m_hi * d64 - pow2_32p;
+                            const uint64_t q_max32 = 0xffffffffull / d64;
+                            if (m_hi <= 0xffffffffull &&
+                                (q_max32 * e_hi + (d64 - 1ull) * m_hi) < pow2_32p) {
+                                m32 = static_cast<uint32_t>(m_hi);
+                                post_shift = p;
+                                use_add = false;
+                            } else {
+                                const __uint128_t pow2_33p = static_cast<__uint128_t>(1u) << (33u + p);
+                                const __uint128_t m_ext = (pow2_33p + d64 - 1u) / d64;
+                                m32 = static_cast<uint32_t>(m_ext - (static_cast<__uint128_t>(1u) << 32u));
+                                post_shift = p;
+                                use_add = true;
+                            }
+                            const uint32_t blo = m32 & 0xffffu;
+                            const uint32_t bhi = m32 >> 16u;
+                            const ir3::Reg ahi = alloc_temp_scalar(false);
+                            const ir3::Reg rblo = alloc_temp_scalar(false);
+                            const ir3::Reg rbhi = alloc_temp_scalar(false);
+                            const ir3::Reg p0 = alloc_temp_scalar(false);
+                            const ir3::Reg p1 = alloc_temp_scalar(false);
+                            const ir3::Reg p2 = alloc_temp_scalar(false);
+                            const ir3::Reg p3 = alloc_temp_scalar(false);
+                            const ir3::Reg hi32 = alloc_temp_scalar(false);
+                            {
+                                const ir3::SyncFlags s_hi = prepare_reads({s0}, 3u);
+                                out_shader->code.push_back(ir3::emit_cat2(
+                                    ir3::Cat2Op::ShrB, ahi, ir3::MultiSrc::from_gpr(s0),
+                                    ir3::MultiSrc::from_imm11(16), true, false, ir3::Cond::Lt, s_hi));
+                                record_alu_write(ahi);
+                                out_shader->code.push_back(
+                                    ir3::emit_mov_imm(rblo, ir3::DataType::U32, blo));
+                                record_alu_write(rblo);
+                                out_shader->code.push_back(
+                                    ir3::emit_mov_imm(rbhi, ir3::DataType::U32, bhi));
+                                record_alu_write(rbhi);
+                                const ir3::SyncFlags sp0 = prepare_reads({s0, rblo}, 3u);
+                                out_shader->code.push_back(ir3::emit_cat2(
+                                    ir3::Cat2Op::MullU, p0, ir3::MultiSrc::from_gpr(s0),
+                                    ir3::MultiSrc::from_gpr(rblo), true, false, ir3::Cond::Lt, sp0));
+                                record_alu_write(p0);
+                                const ir3::SyncFlags sp1 = prepare_reads({s0, rbhi}, 3u);
+                                out_shader->code.push_back(ir3::emit_cat2(
+                                    ir3::Cat2Op::MullU, p1, ir3::MultiSrc::from_gpr(s0),
+                                    ir3::MultiSrc::from_gpr(rbhi), true, false, ir3::Cond::Lt, sp1));
+                                record_alu_write(p1);
+                                const ir3::SyncFlags sp2 = prepare_reads({ahi, rblo}, 3u);
+                                out_shader->code.push_back(ir3::emit_cat2(
+                                    ir3::Cat2Op::MullU, p2, ir3::MultiSrc::from_gpr(ahi),
+                                    ir3::MultiSrc::from_gpr(rblo), true, false, ir3::Cond::Lt, sp2));
+                                record_alu_write(p2);
+                                const ir3::SyncFlags sp3 = prepare_reads({ahi, rbhi}, 3u);
+                                out_shader->code.push_back(ir3::emit_cat2(
+                                    ir3::Cat2Op::MullU, p3, ir3::MultiSrc::from_gpr(ahi),
+                                    ir3::MultiSrc::from_gpr(rbhi), true, false, ir3::Cond::Lt, sp3));
+                                record_alu_write(p3);
+                                const ir3::Reg mask16 = rblo;
+                                out_shader->code.push_back(
+                                    ir3::emit_mov_imm(mask16, ir3::DataType::U32, 0xffffu));
+                                record_alu_write(mask16);
+                                const ir3::Reg p0h = rbhi;
+                                const ir3::SyncFlags s0h = prepare_reads({p0}, 3u);
+                                out_shader->code.push_back(ir3::emit_cat2(
+                                    ir3::Cat2Op::ShrB, p0h, ir3::MultiSrc::from_gpr(p0),
+                                    ir3::MultiSrc::from_imm11(16), true, false, ir3::Cond::Lt, s0h));
+                                record_alu_write(p0h);
+                                const ir3::Reg p1l = p0;
+                                const ir3::SyncFlags s1l = prepare_reads({p1, mask16}, 3u);
+                                out_shader->code.push_back(ir3::emit_cat2(
+                                    ir3::Cat2Op::AndB, p1l, ir3::MultiSrc::from_gpr(p1),
+                                    ir3::MultiSrc::from_gpr(mask16), true, false, ir3::Cond::Lt, s1l));
+                                record_alu_write(p1l);
+                                const ir3::Reg p2l = ahi;
+                                const ir3::SyncFlags s2l = prepare_reads({p2, mask16}, 3u);
+                                out_shader->code.push_back(ir3::emit_cat2(
+                                    ir3::Cat2Op::AndB, p2l, ir3::MultiSrc::from_gpr(p2),
+                                    ir3::MultiSrc::from_gpr(mask16), true, false, ir3::Cond::Lt, s2l));
+                                record_alu_write(p2l);
+                                const ir3::SyncFlags sm1 = prepare_reads({p0h, p1l}, 3u);
+                                out_shader->code.push_back(ir3::emit_cat2(
+                                    ir3::Cat2Op::AddU, p0h, ir3::MultiSrc::from_gpr(p0h),
+                                    ir3::MultiSrc::from_gpr(p1l), true, false, ir3::Cond::Lt, sm1));
+                                record_alu_write(p0h);
+                                const ir3::SyncFlags sm2 = prepare_reads({p0h, p2l}, 3u);
+                                out_shader->code.push_back(ir3::emit_cat2(
+                                    ir3::Cat2Op::AddU, p0h, ir3::MultiSrc::from_gpr(p0h),
+                                    ir3::MultiSrc::from_gpr(p2l), true, false, ir3::Cond::Lt, sm2));
+                                record_alu_write(p0h);
+                                const ir3::SyncFlags smc = prepare_reads({p0h}, 3u);
+                                out_shader->code.push_back(ir3::emit_cat2(
+                                    ir3::Cat2Op::ShrB, p0h, ir3::MultiSrc::from_gpr(p0h),
+                                    ir3::MultiSrc::from_imm11(16), true, false, ir3::Cond::Lt, smc));
+                                record_alu_write(p0h);
+                                const ir3::SyncFlags s1h = prepare_reads({p1}, 3u);
+                                out_shader->code.push_back(ir3::emit_cat2(
+                                    ir3::Cat2Op::ShrB, p1, ir3::MultiSrc::from_gpr(p1),
+                                    ir3::MultiSrc::from_imm11(16), true, false, ir3::Cond::Lt, s1h));
+                                record_alu_write(p1);
+                                const ir3::SyncFlags s2h = prepare_reads({p2}, 3u);
+                                out_shader->code.push_back(ir3::emit_cat2(
+                                    ir3::Cat2Op::ShrB, p2, ir3::MultiSrc::from_gpr(p2),
+                                    ir3::MultiSrc::from_imm11(16), true, false, ir3::Cond::Lt, s2h));
+                                record_alu_write(p2);
+                                const ir3::SyncFlags sh1 = prepare_reads({p3, p1}, 3u);
+                                out_shader->code.push_back(ir3::emit_cat2(
+                                    ir3::Cat2Op::AddU, hi32, ir3::MultiSrc::from_gpr(p3),
+                                    ir3::MultiSrc::from_gpr(p1), true, false, ir3::Cond::Lt, sh1));
+                                record_alu_write(hi32);
+                                const ir3::SyncFlags sh2 = prepare_reads({hi32, p2}, 3u);
+                                out_shader->code.push_back(ir3::emit_cat2(
+                                    ir3::Cat2Op::AddU, hi32, ir3::MultiSrc::from_gpr(hi32),
+                                    ir3::MultiSrc::from_gpr(p2), true, false, ir3::Cond::Lt, sh2));
+                                record_alu_write(hi32);
+                                const ir3::SyncFlags sh3 = prepare_reads({hi32, p0h}, 3u);
+                                out_shader->code.push_back(ir3::emit_cat2(
+                                    ir3::Cat2Op::AddU, hi32, ir3::MultiSrc::from_gpr(hi32),
+                                    ir3::MultiSrc::from_gpr(p0h), true, false, ir3::Cond::Lt, sh3));
+                                record_alu_write(hi32);
+                            }
+                            const ir3::Reg q32 = is_rem ? p0 : dst_p->reg;
+                            if (use_add) {
+                                const ir3::Reg diff_r = p1;
+                                const ir3::SyncFlags sd1 = prepare_reads({s0, hi32}, 3u);
+                                out_shader->code.push_back(ir3::emit_cat2(
+                                    ir3::Cat2Op::SubU, diff_r, ir3::MultiSrc::from_gpr(s0),
+                                    ir3::MultiSrc::from_gpr(hi32), true, false, ir3::Cond::Lt, sd1));
+                                record_alu_write(diff_r);
+                                const ir3::SyncFlags sd2 = prepare_reads({diff_r}, 3u);
+                                out_shader->code.push_back(ir3::emit_cat2(
+                                    ir3::Cat2Op::ShrB, diff_r, ir3::MultiSrc::from_gpr(diff_r),
+                                    ir3::MultiSrc::from_imm11(1), true, false, ir3::Cond::Lt, sd2));
+                                record_alu_write(diff_r);
+                                const ir3::SyncFlags sa = prepare_reads({diff_r, hi32}, 3u);
+                                out_shader->code.push_back(ir3::emit_cat2(
+                                    ir3::Cat2Op::AddU, diff_r, ir3::MultiSrc::from_gpr(diff_r),
+                                    ir3::MultiSrc::from_gpr(hi32), true, false, ir3::Cond::Lt, sa));
+                                record_alu_write(diff_r);
+                                const ir3::SyncFlags sq = prepare_reads({diff_r}, 3u);
+                                out_shader->code.push_back(ir3::emit_cat2(
+                                    ir3::Cat2Op::ShrB, q32, ir3::MultiSrc::from_gpr(diff_r),
+                                    ir3::MultiSrc::from_imm11(static_cast<int32_t>(post_shift)),
+                                    true, false, ir3::Cond::Lt, sq));
+                                record_alu_write(q32);
+                            } else if (post_shift > 0u) {
+                                const ir3::SyncFlags sq = prepare_reads({hi32}, 3u);
+                                out_shader->code.push_back(ir3::emit_cat2(
+                                    ir3::Cat2Op::ShrB, q32, ir3::MultiSrc::from_gpr(hi32),
+                                    ir3::MultiSrc::from_imm11(static_cast<int32_t>(post_shift)),
+                                    true, false, ir3::Cond::Lt, sq));
+                                record_alu_write(q32);
+                            } else {
+                                const ir3::SyncFlags sm = prepare_reads({hi32}, 3u);
+                                out_shader->code.push_back(ir3::emit_mov_gpr(
+                                    q32, ir3::DataType::U32, hi32, ir3::DataType::U32, sm));
+                                record_alu_write(q32);
+                            }
+                            if (is_rem) {
+                                const ir3::Reg dreg = p1;
+                                const ir3::Reg qd0 = p2;
+                                const ir3::Reg qd1 = p3;
+                                out_shader->code.push_back(
+                                    ir3::emit_mov_imm(dreg, ir3::DataType::U32, ud));
+                                record_alu_write(dreg);
+                                const ir3::SyncFlags sq0 = prepare_reads({q32, dreg}, 3u);
+                                out_shader->code.push_back(ir3::emit_cat2(
+                                    ir3::Cat2Op::MullU, qd0, ir3::MultiSrc::from_gpr(q32),
+                                    ir3::MultiSrc::from_gpr(dreg), true, false, ir3::Cond::Lt, sq0));
+                                record_alu_write(qd0);
+                                const ir3::SyncFlags sq1 = prepare_reads({q32, dreg, qd0}, 3u);
+                                out_shader->code.push_back(ir3::emit_cat3(
+                                    ir3::Cat3Op::MadshM16, qd1, q32, dreg, qd0, false, sq1));
+                                record_alu_write(qd1);
+                                const ir3::SyncFlags sq2 = prepare_reads({dreg, q32, qd1}, 3u);
+                                out_shader->code.push_back(ir3::emit_cat3(
+                                    ir3::Cat3Op::MadshM16, qd0, dreg, q32, qd1, false, sq2));
+                                record_alu_write(qd0);
+                                const ir3::SyncFlags sr = prepare_reads({s0, qd0}, 3u);
+                                out_shader->code.push_back(ir3::emit_cat2(
+                                    ir3::Cat2Op::SubU, dst_p->reg, ir3::MultiSrc::from_gpr(s0),
+                                    ir3::MultiSrc::from_gpr(qd0), true, false, ir3::Cond::Lt, sr));
+                                record_alu_write(dst_p->reg);
+                            }
+                            ++out_shader->stats.int_ops;
+                            break;
+                        }
                     }
                 }
 
@@ -11299,12 +15186,22 @@ bool compile_ir3_impl(SnapFunction fn,
                     ir3::emit_mov_gpr(q, ir3::DataType::U32, t3, ir3::DataType::F32, cq_sync));
                 record_alu_write(q);
 
-                // Exact integer +/-1 correction: if q*b > a -> q-=1; then rem = a - q*b; if rem >= b -> q+=1, rem-=b.
-                const ir3::SyncFlags qb_sync = prepare_reads({q, ub_safe}, 3u);
-                out_shader->code.push_back(ir3::emit_cat2(
-                    ir3::Cat2Op::MulU24, t0, ir3::MultiSrc::from_gpr(q),
-                    ir3::MultiSrc::from_gpr(ub_safe), true, false, ir3::Cond::Lt, qb_sync));
-                record_alu_write(t0); // t0 = qb
+                // Exact 32-bit unsigned product t0 = q * ub_safe (never truncates at 24 bits like MulU24!):
+                {
+                    const ir3::SyncFlags qb0 = prepare_reads({q, ub_safe}, 3u);
+                    out_shader->code.push_back(ir3::emit_cat2(
+                        ir3::Cat2Op::MullU, t1, ir3::MultiSrc::from_gpr(q),
+                        ir3::MultiSrc::from_gpr(ub_safe), true, false, ir3::Cond::Lt, qb0));
+                    record_alu_write(t1);
+                    const ir3::SyncFlags qb1 = prepare_reads({q, ub_safe, t1}, 3u);
+                    out_shader->code.push_back(ir3::emit_cat3(
+                        ir3::Cat3Op::MadshM16, t2, q, ub_safe, t1, false, qb1));
+                    record_alu_write(t2);
+                    const ir3::SyncFlags qb2 = prepare_reads({ub_safe, q, t2}, 3u);
+                    out_shader->code.push_back(ir3::emit_cat3(
+                        ir3::Cat3Op::MadshM16, t0, ub_safe, q, t2, false, qb2));
+                    record_alu_write(t0); // t0 = exact 32-bit (q * ub_safe)
+                }
                 const ir3::SyncFlags gt_sync = prepare_reads({t0, ua}, 3u);
                 out_shader->code.push_back(ir3::emit_cat2(
                     ir3::Cat2Op::CmpsU, t1, ir3::MultiSrc::from_gpr(t0),
@@ -11414,9 +15311,51 @@ bool compile_ir3_impl(SnapFunction fn,
                 const ValueType src_ty = val_types.count(ins.operands[0])
                                              ? val_types.at(ins.operands[0])
                                              : ValueType::U32;
-                const ir3::Reg s0 = ensure_gpr(ins.operands[0], src_ty);
                 const RegAlloc* dst_p = get_dst_alloc(ins.id);
                 if (!dst_p) break;
+                // Direct Cat1 `cov.<src><dst> dst, c[cid]` for 32-bit promoted UBO constants:
+                // eliminates temporary full GPR allocation (`r12`/`r13`) + `mov rX, cY` before
+                // conversion (fixes 12-reg barrier spill in QuartzCore `narrow_blur_27_compute`
+                // and `downsample_blur_4_compute`!).
+                if (ins.op != Op::FPExt && !is_half_type(src_ty)) {
+                    uint32_t src_root = ins.operands[0];
+                    if (auto ait = alias_root.find(src_root); ait != alias_root.end()) {
+                        src_root = ait->second;
+                    }
+                    if (auto pcit = promoted_const_cids.find(src_root);
+                        pcit != promoted_const_cids.end()) {
+                        ir3::DataType src_dt = ir3::DataType::U32;
+                        ir3::DataType dst_dt = ir3::DataType::U32;
+                        if (ins.op == Op::FPTrunc) {
+                            src_dt = ir3::DataType::F32;
+                            dst_dt = dst_p->reg.is_half() ? ir3::DataType::F16 : ir3::DataType::F32;
+                        } else if (ins.op == Op::SExt) {
+                            src_dt = ir3::DataType::S32;
+                            dst_dt = dst_p->reg.is_half() ? ir3::DataType::S16 : ir3::DataType::S32;
+                        } else if (ins.op == Op::ZExt || ins.op == Op::ITrunc) {
+                            src_dt = ir3::DataType::U32;
+                            dst_dt = dst_p->reg.is_half() ? ir3::DataType::U16 : ir3::DataType::U32;
+                        } else if (ins.op == Op::SIToFP) {
+                            src_dt = ir3::DataType::S32;
+                            dst_dt = dst_p->reg.is_half() ? ir3::DataType::F16 : ir3::DataType::F32;
+                        } else if (ins.op == Op::UIToFP) {
+                            src_dt = ir3::DataType::U32;
+                            dst_dt = dst_p->reg.is_half() ? ir3::DataType::F16 : ir3::DataType::F32;
+                        } else if (ins.op == Op::FPToSI) {
+                            src_dt = ir3::DataType::F32;
+                            dst_dt = dst_p->reg.is_half() ? ir3::DataType::S16 : ir3::DataType::S32;
+                        } else { // Op::FPToUI
+                            src_dt = ir3::DataType::F32;
+                            dst_dt = dst_p->reg.is_half() ? ir3::DataType::U16 : ir3::DataType::U32;
+                        }
+                        out_shader->code.push_back(
+                            ir3::emit_cov_const(dst_p->reg, dst_dt, pcit->second.first, src_dt));
+                        record_alu_write(dst_p->reg);
+                        ++out_shader->stats.cov_ops;
+                        break;
+                    }
+                }
+                const ir3::Reg s0 = ensure_gpr(ins.operands[0], src_ty);
                 const ir3::SyncFlags sync = prepare_reads({s0}, 3u);
                 ir3::DataType src_dt = ir3::DataType::U32;
                 ir3::DataType dst_dt = ir3::DataType::U32;
@@ -11486,23 +15425,30 @@ bool compile_ir3_impl(SnapFunction fn,
                 const RegAlloc base = ensure_ptr_val(ins.operands[0], &base_ok);
                 const RegAlloc* dst = get_dst_alloc(ins.id);
                 if (!base_ok || !dst) break;
+                cur_inst_temp_mask.or_with(mask_for_reg(base.reg));
+                cur_inst_temp_mask.or_with(mask_for_reg(base.hi_reg));
+                cur_inst_temp_mask.or_with(mask_for_reg(dst->reg));
+                cur_inst_temp_mask.or_with(mask_for_reg(dst->hi_reg));
                 if (ins.offset_bytes > 0) {
                     const uint32_t mag = static_cast<uint32_t>(ins.offset_bytes);
+                    const bool lo_clobbers_hi = (dst->reg.encoded_id() == base.hi_reg.encoded_id());
+                    const ir3::Reg lo_out = lo_clobbers_hi ? alloc_temp_scalar(false) : dst->reg;
                     const bool reuse_hi_for_carry =
                         (dst->hi_reg.encoded_id() != base.hi_reg.encoded_id()) &&
+                        (dst->hi_reg.encoded_id() != lo_out.encoded_id()) &&
                         (dst->hi_reg.encoded_id() != dst->reg.encoded_id());
                     if (mag <= 1023u) {
                         const ir3::SyncFlags sync = prepare_reads({base.reg}, 3u);
                         out_shader->code.push_back(ir3::emit_cat2(
-                            ir3::Cat2Op::AddU, dst->reg, ir3::MultiSrc::from_gpr(base.reg),
+                            ir3::Cat2Op::AddU, lo_out, ir3::MultiSrc::from_gpr(base.reg),
                             ir3::MultiSrc::from_imm11(static_cast<int32_t>(mag)), true, false,
                             ir3::Cond::Lt, sync));
-                        record_alu_write(dst->reg);
+                        record_alu_write(lo_out);
                         const ir3::Reg carry =
                             reuse_hi_for_carry ? dst->hi_reg : alloc_temp_scalar(false);
-                        const ir3::SyncFlags sc = prepare_reads({dst->reg}, 3u);
+                        const ir3::SyncFlags sc = prepare_reads({lo_out}, 3u);
                         out_shader->code.push_back(ir3::emit_cat2(
-                            ir3::Cat2Op::CmpsU, carry, ir3::MultiSrc::from_gpr(dst->reg),
+                            ir3::Cat2Op::CmpsU, carry, ir3::MultiSrc::from_gpr(lo_out),
                             ir3::MultiSrc::from_imm11(static_cast<int32_t>(mag)), true, false,
                             ir3::Cond::Lt, sc));
                         record_alu_write(carry);
@@ -11517,16 +15463,16 @@ bool compile_ir3_impl(SnapFunction fn,
                         record_alu_write(tmp);
                         const ir3::SyncFlags sync = prepare_reads({base.reg, tmp}, 3u);
                         out_shader->code.push_back(ir3::emit_cat2(
-                            ir3::Cat2Op::AddU, dst->reg, ir3::MultiSrc::from_gpr(base.reg),
+                            ir3::Cat2Op::AddU, lo_out, ir3::MultiSrc::from_gpr(base.reg),
                             ir3::MultiSrc::from_gpr(tmp), true, false, ir3::Cond::Lt, sync));
-                        record_alu_write(dst->reg);
+                        record_alu_write(lo_out);
                         const ir3::Reg carry =
                             (reuse_hi_for_carry && dst->hi_reg.encoded_id() != tmp.encoded_id())
                                 ? dst->hi_reg
                                 : alloc_temp_scalar(false);
-                        const ir3::SyncFlags sc = prepare_reads({dst->reg, tmp}, 3u);
+                        const ir3::SyncFlags sc = prepare_reads({lo_out, tmp}, 3u);
                         out_shader->code.push_back(ir3::emit_cat2(
-                            ir3::Cat2Op::CmpsU, carry, ir3::MultiSrc::from_gpr(dst->reg),
+                            ir3::Cat2Op::CmpsU, carry, ir3::MultiSrc::from_gpr(lo_out),
                             ir3::MultiSrc::from_gpr(tmp), true, false, ir3::Cond::Lt, sc));
                         record_alu_write(carry);
                         const ir3::SyncFlags sh = prepare_reads({base.hi_reg, carry}, 3u);
@@ -11535,29 +15481,39 @@ bool compile_ir3_impl(SnapFunction fn,
                             ir3::MultiSrc::from_gpr(carry), true, false, ir3::Cond::Lt, sh));
                         record_alu_write(dst->hi_reg);
                     }
+                    if (lo_clobbers_hi) {
+                        const ir3::SyncFlags sm = prepare_reads({lo_out}, 3u);
+                        out_shader->code.push_back(ir3::emit_mov_gpr(
+                            dst->reg, ir3::DataType::U32, lo_out, ir3::DataType::U32, sm));
+                        record_alu_write(dst->reg);
+                    }
                 } else {
-                    // Negative signed offset: subtract magnitude from low word and propagate
-                    // unsigned borrow (`base_lo < mag`) into high word.
+                    // Negative signed offset: compute borrow BEFORE writing dst->reg so
+                    // in-place reuse (`dst->reg == base.reg` or `dst->reg == base.hi_reg`) never
+                    // clobbers `base.reg` / `base.hi_reg` before borrow & high-word subtraction!
                     const uint32_t mag =
                         static_cast<uint32_t>(-static_cast<int64_t>(ins.offset_bytes));
+                    const bool lo_clobbers_hi = (dst->reg.encoded_id() == base.hi_reg.encoded_id());
+                    const ir3::Reg lo_out = lo_clobbers_hi ? alloc_temp_scalar(false) : dst->reg;
                     const bool reuse_hi_for_borrow =
                         (dst->hi_reg.encoded_id() != base.hi_reg.encoded_id()) &&
                         (dst->hi_reg.encoded_id() != base.reg.encoded_id()) &&
+                        (dst->hi_reg.encoded_id() != lo_out.encoded_id()) &&
                         (dst->hi_reg.encoded_id() != dst->reg.encoded_id());
                     if (mag <= 1023u) {
                         const ir3::Reg borrow =
                             reuse_hi_for_borrow ? dst->hi_reg : alloc_temp_scalar(false);
                         const ir3::SyncFlags sync = prepare_reads({base.reg}, 3u);
                         out_shader->code.push_back(ir3::emit_cat2(
-                            ir3::Cat2Op::SubU, dst->reg, ir3::MultiSrc::from_gpr(base.reg),
-                            ir3::MultiSrc::from_imm11(static_cast<int32_t>(mag)), true, false,
-                            ir3::Cond::Lt, sync));
-                        record_alu_write(dst->reg);
-                        out_shader->code.push_back(ir3::emit_cat2(
                             ir3::Cat2Op::CmpsU, borrow, ir3::MultiSrc::from_gpr(base.reg),
                             ir3::MultiSrc::from_imm11(static_cast<int32_t>(mag)), true, false,
-                            ir3::Cond::Lt));
+                            ir3::Cond::Lt, sync));
                         record_alu_write(borrow);
+                        out_shader->code.push_back(ir3::emit_cat2(
+                            ir3::Cat2Op::SubU, lo_out, ir3::MultiSrc::from_gpr(base.reg),
+                            ir3::MultiSrc::from_imm11(static_cast<int32_t>(mag)), true, false,
+                            ir3::Cond::Lt));
+                        record_alu_write(lo_out);
                         const ir3::SyncFlags sh = prepare_reads({base.hi_reg, borrow}, 3u);
                         out_shader->code.push_back(ir3::emit_cat2(
                             ir3::Cat2Op::SubU, dst->hi_reg, ir3::MultiSrc::from_gpr(base.hi_reg),
@@ -11573,18 +15529,24 @@ bool compile_ir3_impl(SnapFunction fn,
                         record_alu_write(tmp);
                         const ir3::SyncFlags sync = prepare_reads({base.reg, tmp}, 3u);
                         out_shader->code.push_back(ir3::emit_cat2(
-                            ir3::Cat2Op::SubU, dst->reg, ir3::MultiSrc::from_gpr(base.reg),
-                            ir3::MultiSrc::from_gpr(tmp), true, false, ir3::Cond::Lt, sync));
-                        record_alu_write(dst->reg);
-                        out_shader->code.push_back(ir3::emit_cat2(
                             ir3::Cat2Op::CmpsU, borrow, ir3::MultiSrc::from_gpr(base.reg),
-                            ir3::MultiSrc::from_gpr(tmp), true, false, ir3::Cond::Lt));
+                            ir3::MultiSrc::from_gpr(tmp), true, false, ir3::Cond::Lt, sync));
                         record_alu_write(borrow);
+                        out_shader->code.push_back(ir3::emit_cat2(
+                            ir3::Cat2Op::SubU, lo_out, ir3::MultiSrc::from_gpr(base.reg),
+                            ir3::MultiSrc::from_gpr(tmp), true, false, ir3::Cond::Lt));
+                        record_alu_write(lo_out);
                         const ir3::SyncFlags sh = prepare_reads({base.hi_reg, borrow}, 3u);
                         out_shader->code.push_back(ir3::emit_cat2(
                             ir3::Cat2Op::SubU, dst->hi_reg, ir3::MultiSrc::from_gpr(base.hi_reg),
                             ir3::MultiSrc::from_gpr(borrow), true, false, ir3::Cond::Lt, sh));
                         record_alu_write(dst->hi_reg);
+                    }
+                    if (lo_clobbers_hi) {
+                        const ir3::SyncFlags sm = prepare_reads({lo_out}, 3u);
+                        out_shader->code.push_back(ir3::emit_mov_gpr(
+                            dst->reg, ir3::DataType::U32, lo_out, ir3::DataType::U32, sm));
+                        record_alu_write(dst->reg);
                     }
                 }
                 break;
@@ -11595,8 +15557,15 @@ bool compile_ir3_impl(SnapFunction fn,
                 if (known_null_ptrs.count(ins.operands[0])) {
                     known_null_ptrs.insert(ins.id);
                 }
-                if (known_valid_ptrs.count(ins.operands[0]) && ins.offset_bytes >= 0) {
-                    known_valid_ptrs.insert(ins.id);
+                // Propagate known_valid_ptrs through Op::PtrAdd ONLY when operands[1] is proven
+                // non-negative (`<= 0x7fffffff`): sign-extension off_hi is guaranteed 0, so base + off
+                // cannot underflow hi_reg to 0 (eliminates divergent null-guard branches on array loads!).
+                {
+                    uint32_t off_root = ins.operands[1];
+                    if (auto ait = alias_root.find(off_root); ait != alias_root.end()) off_root = ait->second;
+                    if (known_valid_ptrs.count(ins.operands[0]) && nonneg_max.count(off_root)) {
+                        known_valid_ptrs.insert(ins.id);
+                    }
                 }
                 bool base_ok = false;
                 const RegAlloc base = ensure_ptr_val(ins.operands[0], &base_ok);
@@ -11604,26 +15573,39 @@ bool compile_ir3_impl(SnapFunction fn,
                 off = coerce_reg_width(off, ValueType::U32);
                 const RegAlloc* dst = get_dst_alloc(ins.id);
                 if (!base_ok || !dst) break;
+                cur_inst_temp_mask.or_with(mask_for_reg(base.reg));
+                cur_inst_temp_mask.or_with(mask_for_reg(base.hi_reg));
+                cur_inst_temp_mask.or_with(mask_for_reg(off));
+                cur_inst_temp_mask.or_with(mask_for_reg(dst->reg));
+                cur_inst_temp_mask.or_with(mask_for_reg(dst->hi_reg));
+                // Protect against RA aliasing (dst->reg == base.reg / base.hi_reg / off):
+                // never clobber base.reg, base.hi_reg, or off before computing off_hi & carry!
+                const bool lo_aliases_src =
+                    (dst->reg.encoded_id() == base.reg.encoded_id()) ||
+                    (dst->reg.encoded_id() == base.hi_reg.encoded_id()) ||
+                    (dst->reg.encoded_id() == off.encoded_id());
+                const ir3::Reg sum_lo = lo_aliases_src ? alloc_temp_scalar(false) : dst->reg;
                 const bool reuse_hi_for_carry =
                     (dst->hi_reg.encoded_id() != base.reg.encoded_id()) &&
                     (dst->hi_reg.encoded_id() != base.hi_reg.encoded_id()) &&
                     (dst->hi_reg.encoded_id() != off.encoded_id()) &&
+                    (dst->hi_reg.encoded_id() != sum_lo.encoded_id()) &&
                     (dst->hi_reg.encoded_id() != dst->reg.encoded_id());
                 const ir3::Reg carry =
                     reuse_hi_for_carry ? dst->hi_reg : alloc_temp_scalar(false);
                 const ir3::Reg off_hi = alloc_temp_scalar(false);
                 const ir3::SyncFlags sync = prepare_reads({base.reg, off}, 3u);
                 out_shader->code.push_back(
-                    ir3::emit_cat2(ir3::Cat2Op::AddU, dst->reg, ir3::MultiSrc::from_gpr(base.reg),
+                    ir3::emit_cat2(ir3::Cat2Op::AddU, sum_lo, ir3::MultiSrc::from_gpr(base.reg),
                                    ir3::MultiSrc::from_gpr(off), true, false, ir3::Cond::Lt, sync));
-                record_alu_write(dst->reg);
+                record_alu_write(sum_lo);
                 out_shader->code.push_back(
                     ir3::emit_cat2(ir3::Cat2Op::AshrB, off_hi, ir3::MultiSrc::from_gpr(off),
                                    ir3::MultiSrc::from_imm11(31), true, false, ir3::Cond::Lt));
                 record_alu_write(off_hi);
-                const ir3::SyncFlags sc = prepare_reads({dst->reg, base.reg}, 3u);
+                const ir3::SyncFlags sc = prepare_reads({sum_lo, base.reg}, 3u);
                 out_shader->code.push_back(
-                    ir3::emit_cat2(ir3::Cat2Op::CmpsU, carry, ir3::MultiSrc::from_gpr(dst->reg),
+                    ir3::emit_cat2(ir3::Cat2Op::CmpsU, carry, ir3::MultiSrc::from_gpr(sum_lo),
                                    ir3::MultiSrc::from_gpr(base.reg), true, false, ir3::Cond::Lt,
                                    sc));
                 record_alu_write(carry);
@@ -11640,6 +15622,12 @@ bool compile_ir3_impl(SnapFunction fn,
                                    ir3::MultiSrc::from_gpr(carry), true, false, ir3::Cond::Lt,
                                    sh2));
                 record_alu_write(dst->hi_reg);
+                if (lo_aliases_src) {
+                    const ir3::SyncFlags sm = prepare_reads({sum_lo}, 3u);
+                    out_shader->code.push_back(ir3::emit_mov_gpr(
+                        dst->reg, ir3::DataType::U32, sum_lo, ir3::DataType::U32, sm));
+                    record_alu_write(dst->reg);
+                }
                 break;
             }
 
@@ -11647,8 +15635,8 @@ bool compile_ir3_impl(SnapFunction fn,
                 if (auto plit = promoted_load_specs.find(ins.id);
                     plit != promoted_load_specs.end()) {
                     const PromotedLoadSpec& spec = plit->second;
-                    if (spec.direct_c32) {
-                        // Value resides directly in constant RAM `c[cid]` (0 instructions, 0 GPRs).
+                    if (spec.is_direct_const() && promoted_const_cids.count(ins.id) != 0u) {
+                        // Value resides directly in constant RAM `c[cid]`/`hc[hcid]` (0 insns, 0 GPRs).
                         break;
                     }
                     const RegAlloc* dst_p = get_dst_alloc(ins.id);
@@ -11660,9 +15648,21 @@ bool compile_ir3_impl(SnapFunction fn,
                     if (!ins.flag) {
                         // 16-bit promoted UBO load (avoid dst_conv on bitwise shr.b).
                         if (byte_in_dw == 0u) {
-                            out_shader->code.push_back(ir3::emit_cov_const(
-                                dst_p->reg, ir3::DataType::U16, dw_cid, ir3::DataType::U32));
-                            record_alu_write(dst_p->reg);
+                            if (dst_p->reg.is_half()) {
+                                out_shader->code.push_back(ir3::emit_cov_const(
+                                    dst_p->reg, ir3::DataType::U16, dw_cid, ir3::DataType::U32));
+                                record_alu_write(dst_p->reg);
+                            } else {
+                                const ir3::Reg mask = alloc_temp_scalar(false);
+                                out_shader->code.push_back(
+                                    ir3::emit_mov_imm(mask, ir3::DataType::U32, 0xffffu));
+                                record_alu_write(mask);
+                                const ir3::SyncFlags sy = prepare_reads({mask}, 3u);
+                                out_shader->code.push_back(ir3::emit_cat2(
+                                    ir3::Cat2Op::AndB, dst_p->reg, ir3::MultiSrc::from_const(dw_cid),
+                                    ir3::MultiSrc::from_gpr(mask), true, false, ir3::Cond::Lt, sy));
+                                record_alu_write(dst_p->reg);
+                            }
                         } else {
                             const ir3::Reg tmp = alloc_temp_scalar(false);
                             out_shader->code.push_back(ir3::emit_cat2(
@@ -11754,21 +15754,98 @@ bool compile_ir3_impl(SnapFunction fn,
                         }
                     }
                 };
+                auto normalize_ldg_addr = [&](RegAlloc b, int32_t off, int32_t* out_off) -> RegAlloc {
+                    if (off >= -4096 && off <= 4095) {
+                        *out_off = off;
+                        return b;
+                    }
+                    const auto [nlo, nhi] = alloc_temp_vec2();
+                    const int64_t off64 = static_cast<int64_t>(off);
+                    const uint32_t off_lo = static_cast<uint32_t>(off64 & 0xffffffffLL);
+                    const uint32_t off_hi = static_cast<uint32_t>((off64 >> 32) & 0xffffffffLL);
+                    const ir3::Reg olo_r = alloc_temp_scalar(false);
+                    const ir3::Reg ohi_r = alloc_temp_scalar(false);
+                    out_shader->code.push_back(ir3::emit_mov_imm(olo_r, ir3::DataType::U32, off_lo));
+                    record_alu_write(olo_r);
+                    out_shader->code.push_back(ir3::emit_mov_imm(ohi_r, ir3::DataType::U32, off_hi));
+                    record_alu_write(ohi_r);
+                    const ir3::SyncFlags s_lo = prepare_reads({b.reg, olo_r}, 3u);
+                    out_shader->code.push_back(ir3::emit_cat2(
+                        ir3::Cat2Op::AddU, nlo, ir3::MultiSrc::from_gpr(b.reg),
+                        ir3::MultiSrc::from_gpr(olo_r), true, false, ir3::Cond::Lt, s_lo));
+                    record_alu_write(nlo);
+                    const ir3::SyncFlags s_c = prepare_reads({nlo, b.reg}, 3u);
+                    const ir3::Reg carry_r = alloc_temp_scalar(false);
+                    out_shader->code.push_back(ir3::emit_cat2(
+                        ir3::Cat2Op::CmpsU, carry_r, ir3::MultiSrc::from_gpr(nlo),
+                        ir3::MultiSrc::from_gpr(b.reg), true, false, ir3::Cond::Lt, s_c));
+                    record_alu_write(carry_r);
+                    const ir3::SyncFlags s_h1 = prepare_reads({b.hi_reg, ohi_r}, 3u);
+                    const ir3::Reg hi_tmp = alloc_temp_scalar(false);
+                    out_shader->code.push_back(ir3::emit_cat2(
+                        ir3::Cat2Op::AddU, hi_tmp, ir3::MultiSrc::from_gpr(b.hi_reg),
+                        ir3::MultiSrc::from_gpr(ohi_r), true, false, ir3::Cond::Lt, s_h1));
+                    record_alu_write(hi_tmp);
+                    const ir3::SyncFlags s_h2 = prepare_reads({hi_tmp, carry_r}, 3u);
+                    out_shader->code.push_back(ir3::emit_cat2(
+                        ir3::Cat2Op::AddU, nhi, ir3::MultiSrc::from_gpr(hi_tmp),
+                        ir3::MultiSrc::from_gpr(carry_r), true, false, ir3::Cond::Lt, s_h2));
+                    record_alu_write(nhi);
+                    *out_off = 0;
+                    return RegAlloc{nlo, nhi, false};
+                };
                 if (known_valid_ptrs.count(ins.operands[0]) != 0u) {
-                    // Pointer is proven derived from a non-null Op::Param buffer slot (runtime
-                    // always populates UBO #0 with valid GPUVA >= 0x100000000 or safe_zero_bo):
+                    // Pointer is proven derived from a non-null Op::Param buffer slot, ConstGlobalBase,
+                    // or PrivateMemPtr (runtime always populates UBO #0 with valid GPUVA >= 0x100000000):
                     // emit direct unguarded Cat6 `ldg` without redundant 5-insn branch/NOP guard.
-                    const ir3::SyncFlags sync = prepare_reads({base.reg, base.hi_reg}, 6u);
+                    int32_t ldg_off = 0;
+                    const RegAlloc eff_base = normalize_ldg_addr(base, ins.offset_bytes, &ldg_off);
+                    const ir3::SyncFlags sync = prepare_cat56_reads({eff_base.reg, eff_base.hi_reg});
                     out_shader->code.push_back(ir3::emit_ldg_imm(
-                        dst_p->reg, base.reg, ins.offset_bytes, ld_dt, ld_dwords, sync));
+                        dst_p->reg, eff_base.reg, ldg_off, ld_dt, ld_dwords, sync));
                     record_ldg_dst_writes();
                     ++out_shader->stats.mem_ops;
                     break;
                 }
                 // Pre-zero destination and guard against runtime null/sub-4GiB (hi == 0) addresses
                 // across ALL stages (VS, FS, and CS). On Adreno 750 (va_start >= 0x01_0000_0000),
-                // every valid GPU VA has ptr_hi != 0, so a single `cmps.u.eq p0.x, base.hi_reg, (0)`
+                // every valid GPU VA has ptr_hi != 0, so a single `cmps.u.eq p0.x, guard_base.hi_reg, (0)`
                 // blocks both null and truncated 32-bit VAs.
+                // CRITICAL: If any destination lane overlaps `base.reg` or `base.hi_reg` (common
+                // when `base` dies at this load!), copy `base` into a fresh temp vec2 BEFORE
+                // pre-zeroing destination registers so we NEVER clobber the load address!
+                RegAlloc guard_base = base;
+                {
+                    RegMask dst_mask{};
+                    if (is_vec_ld) {
+                        for (uint8_t c = 0u; c < ld_dwords; ++c) {
+                            const uint32_t lid = ins.vector_defs[c];
+                            if (lid != 0u && allocs.count(lid)) {
+                                dst_mask.or_with(mask_for_reg(allocs.at(lid).reg));
+                            }
+                        }
+                    } else {
+                        dst_mask.or_with(mask_for_reg(dst_p->reg));
+                        if (ins.type == ValueType::Ptr64) {
+                            dst_mask.or_with(mask_for_reg(dst_p->hi_reg));
+                        }
+                    }
+                    const RegMask base_mask =
+                        mask_for_reg(base.reg).combined(mask_for_reg(base.hi_reg));
+                    if (dst_mask.intersects(base_mask)) {
+                        cur_inst_temp_mask.or_with(dst_mask);
+                        cur_inst_temp_mask.or_with(base_mask);
+                        const auto [alo, ahi] = alloc_temp_vec2();
+                        const ir3::SyncFlags s_cp = prepare_reads({base.reg, base.hi_reg}, 3u);
+                        out_shader->code.push_back(ir3::emit_mov_gpr(
+                            alo, ir3::DataType::U32, base.reg, ir3::DataType::U32, s_cp));
+                        record_alu_write(alo);
+                        out_shader->code.push_back(ir3::emit_mov_gpr(
+                            ahi, ir3::DataType::U32, base.hi_reg, ir3::DataType::U32));
+                        record_alu_write(ahi);
+                        guard_base = RegAlloc{alo, ahi, false};
+                    }
+                }
                 if (is_vec_ld) {
                     for (uint8_t c = 0u; c < ld_dwords; ++c) {
                         const uint32_t lid = ins.vector_defs[c];
@@ -11789,9 +15866,9 @@ bool compile_ir3_impl(SnapFunction fn,
                     }
                 }
                 const ir3::Reg p0x = ir3::make_p0_reg(0u);
-                const ir3::SyncFlags sync_hi = prepare_reads({base.hi_reg}, 3u);
+                const ir3::SyncFlags sync_hi = prepare_reads({guard_base.hi_reg}, 3u);
                 out_shader->code.push_back(ir3::emit_cat2(
-                    ir3::Cat2Op::CmpsU, p0x, ir3::MultiSrc::from_gpr(base.hi_reg),
+                    ir3::Cat2Op::CmpsU, p0x, ir3::MultiSrc::from_gpr(guard_base.hi_reg),
                     ir3::MultiSrc::from_imm11(0), true, false, ir3::Cond::Eq, sync_hi));
                 record_alu_write(p0x);
                 (void)prepare_reads({p0x}, 6u);
@@ -11799,9 +15876,11 @@ bool compile_ir3_impl(SnapFunction fn,
                 out_shader->code.push_back(ir3::emit_br(0u, 0, false));
                 ++cycle;
                 mark_block_boundary();
-                const ir3::SyncFlags sync = prepare_reads({base.reg, base.hi_reg}, 6u);
+                int32_t ldg_off = 0;
+                const RegAlloc eff_base = normalize_ldg_addr(guard_base, ins.offset_bytes, &ldg_off);
+                const ir3::SyncFlags sync = prepare_cat56_reads({eff_base.reg, eff_base.hi_reg});
                 out_shader->code.push_back(ir3::emit_ldg_imm(
-                    dst_p->reg, base.reg, ins.offset_bytes, ld_dt, ld_dwords, sync));
+                    dst_p->reg, eff_base.reg, ldg_off, ld_dt, ld_dwords, sync));
                 record_ldg_dst_writes();
                 const int32_t rel = static_cast<int32_t>(out_shader->code.size() - br_idx);
                 out_shader->code[br_idx] = ir3::emit_br(0u, rel, false);
@@ -11818,6 +15897,50 @@ bool compile_ir3_impl(SnapFunction fn,
                     break;
                 }
                 out_shader->has_global_store = true;
+                // Defense-in-depth for A750 stg.imm 8-bit signed offset [-128, +127]:
+                // if any pass produces an out-of-range offset, materialize base+offset via add.u/addc.u.
+                auto normalize_stg_addr = [&](RegAlloc b, int32_t off, int32_t* out_off) -> RegAlloc {
+                    if (off >= -128 && off <= 127) {
+                        *out_off = off;
+                        return b;
+                    }
+                    const auto [nlo, nhi] = alloc_temp_vec2();
+                    const int64_t off64 = static_cast<int64_t>(off);
+                    const uint32_t off_lo = static_cast<uint32_t>(off64 & 0xffffffffLL);
+                    const uint32_t off_hi = static_cast<uint32_t>((off64 >> 32) & 0xffffffffLL);
+                    const ir3::Reg olo_r = alloc_temp_scalar(false);
+                    const ir3::Reg ohi_r = alloc_temp_scalar(false);
+                    out_shader->code.push_back(ir3::emit_mov_imm(olo_r, ir3::DataType::U32, off_lo));
+                    record_alu_write(olo_r);
+                    out_shader->code.push_back(ir3::emit_mov_imm(ohi_r, ir3::DataType::U32, off_hi));
+                    record_alu_write(ohi_r);
+                    const ir3::SyncFlags s_lo = prepare_reads({b.reg, olo_r}, 3u);
+                    out_shader->code.push_back(ir3::emit_cat2(
+                        ir3::Cat2Op::AddU, nlo, ir3::MultiSrc::from_gpr(b.reg),
+                        ir3::MultiSrc::from_gpr(olo_r), true, false, ir3::Cond::Lt, s_lo));
+                    record_alu_write(nlo);
+                    const ir3::SyncFlags s_c = prepare_reads({nlo, b.reg}, 3u);
+                    const ir3::Reg carry_r = alloc_temp_scalar(false);
+                    out_shader->code.push_back(ir3::emit_cat2(
+                        ir3::Cat2Op::CmpsU, carry_r, ir3::MultiSrc::from_gpr(nlo),
+                        ir3::MultiSrc::from_gpr(b.reg), true, false, ir3::Cond::Lt, s_c));
+                    record_alu_write(carry_r);
+                    const ir3::SyncFlags s_hi1 = prepare_reads({b.hi_reg, ohi_r}, 3u);
+                    out_shader->code.push_back(ir3::emit_cat2(
+                        ir3::Cat2Op::AddU, nhi, ir3::MultiSrc::from_gpr(b.hi_reg),
+                        ir3::MultiSrc::from_gpr(ohi_r), true, false, ir3::Cond::Lt, s_hi1));
+                    record_alu_write(nhi);
+                    const ir3::SyncFlags s_hi2 = prepare_reads({nhi, carry_r}, 3u);
+                    out_shader->code.push_back(ir3::emit_cat2(
+                        ir3::Cat2Op::AddU, nhi, ir3::MultiSrc::from_gpr(nhi),
+                        ir3::MultiSrc::from_gpr(carry_r), true, false, ir3::Cond::Lt, s_hi2));
+                    record_alu_write(nhi);
+                    *out_off = 0;
+                    RegAlloc nb = b;
+                    nb.reg = nlo;
+                    nb.hi_reg = nhi;
+                    return nb;
+                };
                 // Vectorized stg.2 / stg.4 coalesced global store!
                 if (ins.operands.size() == 3u || ins.operands.size() == 5u) {
                     const uint8_t st_elems = static_cast<uint8_t>(ins.operands.size() - 1u);
@@ -11831,8 +15954,10 @@ bool compile_ir3_impl(SnapFunction fn,
                         vregs.push_back(ensure_gpr(ins.operands[1u + c], val_ty));
                     }
                     bool base_ok = false;
-                    const RegAlloc base = ensure_ptr_val(ins.operands[0], &base_ok);
+                    RegAlloc base = ensure_ptr_val(ins.operands[0], &base_ok);
                     if (!base_ok) break;
+                    int32_t stg_off = ins.offset_bytes;
+                    base = normalize_stg_addr(base, stg_off, &stg_off);
                     bool contiguous = (vregs[0].is_half() == is_h && vregs[0].num < 48u);
                     for (uint8_t c = 1u; c < st_elems && contiguous; ++c) {
                         if (vregs[c].is_half() != is_h || vregs[c].num >= 48u ||
@@ -11871,9 +15996,9 @@ bool compile_ir3_impl(SnapFunction fn,
                         for (ir3::Reg r : vregs) read_regs.push_back(r);
                     }
                     if (known_valid_ptrs.count(ins.operands[0]) != 0u) {
-                        const ir3::SyncFlags sync = prepare_reads(read_regs, 6u);
+                        const ir3::SyncFlags sync = prepare_cat56_reads(read_regs);
                         out_shader->code.push_back(ir3::emit_stg_imm(
-                            base.reg, ins.offset_bytes, src_base, st_ty, st_elems, sync));
+                            base.reg, stg_off, src_base, st_ty, st_elems, sync));
                     } else {
                         const ir3::Reg p0x = ir3::make_p0_reg(0u);
                         const ir3::SyncFlags sync_hi = prepare_reads({base.hi_reg}, 3u);
@@ -11886,9 +16011,9 @@ bool compile_ir3_impl(SnapFunction fn,
                         out_shader->code.push_back(ir3::emit_br(0u, 0, false));
                         ++cycle;
                         mark_block_boundary();
-                        const ir3::SyncFlags sync = prepare_reads(read_regs, 6u);
+                        const ir3::SyncFlags sync = prepare_cat56_reads(read_regs);
                         out_shader->code.push_back(ir3::emit_stg_imm(
-                            base.reg, ins.offset_bytes, src_base, st_ty, st_elems, sync));
+                            base.reg, stg_off, src_base, st_ty, st_elems, sync));
                         const int32_t rel = static_cast<int32_t>(out_shader->code.size() - br_idx);
                         out_shader->code[br_idx] = ir3::emit_br(0u, rel, false);
                         jp_insn_indices.push_back(out_shader->code.size());
@@ -11905,8 +16030,10 @@ bool compile_ir3_impl(SnapFunction fn,
                     const RegAlloc val_ptr = ensure_ptr_val(ins.operands[1], &val_ok);
                     if (!val_ok) break;
                     bool base_ok = false;
-                    const RegAlloc base = ensure_ptr_val(ins.operands[0], &base_ok);
+                    RegAlloc base = ensure_ptr_val(ins.operands[0], &base_ok);
                     if (!base_ok) break;
+                    int32_t stg_off = ins.offset_bytes;
+                    base = normalize_stg_addr(base, stg_off, &stg_off);
                     ir3::Reg v_lo = val_ptr.reg;
                     ir3::Reg v_hi = val_ptr.hi_reg;
                     if (v_lo.is_half() || v_hi.is_half() || v_lo.num >= 48u ||
@@ -11923,6 +16050,50 @@ bool compile_ir3_impl(SnapFunction fn,
                         v_lo = p0;
                         v_hi = p1;
                     }
+                    if (known_valid_ptrs.count(ins.operands[0]) != 0u) {
+                        const ir3::SyncFlags sync =
+                            prepare_cat56_reads({base.reg, base.hi_reg, v_lo, v_hi});
+                        out_shader->code.push_back(ir3::emit_stg_imm(
+                            base.reg, stg_off, v_lo, ir3::DataType::U32, 2u, sync));
+                    } else {
+                        const ir3::Reg p0x = ir3::make_p0_reg(0u);
+                        const ir3::SyncFlags sync_hi = prepare_reads({base.hi_reg}, 3u);
+                        out_shader->code.push_back(ir3::emit_cat2(
+                            ir3::Cat2Op::CmpsU, p0x, ir3::MultiSrc::from_gpr(base.hi_reg),
+                            ir3::MultiSrc::from_imm11(0), true, false, ir3::Cond::Eq, sync_hi));
+                        record_alu_write(p0x);
+                        (void)prepare_reads({p0x}, 6u);
+                        const size_t br_idx = out_shader->code.size();
+                        out_shader->code.push_back(ir3::emit_br(0u, 0, false));
+                        ++cycle;
+                        mark_block_boundary();
+                        const ir3::SyncFlags sync =
+                            prepare_cat56_reads({base.reg, base.hi_reg, v_lo, v_hi});
+                        out_shader->code.push_back(ir3::emit_stg_imm(
+                            base.reg, stg_off, v_lo, ir3::DataType::U32, 2u, sync));
+                        const int32_t rel = static_cast<int32_t>(out_shader->code.size() - br_idx);
+                        out_shader->code[br_idx] = ir3::emit_br(0u, rel, false);
+                        jp_insn_indices.push_back(out_shader->code.size());
+                        mark_block_boundary();
+                    }
+                    pending_stg_sync = true;
+                    ++out_shader->stats.mem_ops;
+                    break;
+                }
+                const ir3::Reg val = ensure_gpr(ins.operands[1], val_ty);
+                bool base_ok = false;
+                RegAlloc base = ensure_ptr_val(ins.operands[0], &base_ok);
+                if (!base_ok) break;
+                int32_t stg_off = ins.offset_bytes;
+                base = normalize_stg_addr(base, stg_off, &stg_off);
+                const ir3::DataType st_ty =
+                    ins.flag ? (is_half_type(val_ty) ? ir3::DataType::U8 : ir3::DataType::U8_32)
+                             : (is_half_type(val_ty) ? ir3::DataType::U16 : ir3::DataType::U32);
+                if (known_valid_ptrs.count(ins.operands[0]) != 0u) {
+                    const ir3::SyncFlags sync = prepare_cat56_reads({base.reg, base.hi_reg, val});
+                    out_shader->code.push_back(
+                        ir3::emit_stg_imm(base.reg, stg_off, val, st_ty, 1u, sync));
+                } else {
                     const ir3::Reg p0x = ir3::make_p0_reg(0u);
                     const ir3::SyncFlags sync_hi = prepare_reads({base.hi_reg}, 3u);
                     out_shader->code.push_back(ir3::emit_cat2(
@@ -11934,43 +16105,14 @@ bool compile_ir3_impl(SnapFunction fn,
                     out_shader->code.push_back(ir3::emit_br(0u, 0, false));
                     ++cycle;
                     mark_block_boundary();
-                    const ir3::SyncFlags sync =
-                        prepare_reads({base.reg, base.hi_reg, v_lo, v_hi}, 6u);
-                    out_shader->code.push_back(ir3::emit_stg_imm(
-                        base.reg, ins.offset_bytes, v_lo, ir3::DataType::U32, 2u, sync));
+                    const ir3::SyncFlags sync = prepare_cat56_reads({base.reg, base.hi_reg, val});
+                    out_shader->code.push_back(
+                        ir3::emit_stg_imm(base.reg, stg_off, val, st_ty, 1u, sync));
                     const int32_t rel = static_cast<int32_t>(out_shader->code.size() - br_idx);
                     out_shader->code[br_idx] = ir3::emit_br(0u, rel, false);
                     jp_insn_indices.push_back(out_shader->code.size());
                     mark_block_boundary();
-                    pending_stg_sync = true;
-                    ++out_shader->stats.mem_ops;
-                    break;
                 }
-                const ir3::Reg val = ensure_gpr(ins.operands[1], val_ty);
-                bool base_ok = false;
-                const RegAlloc base = ensure_ptr_val(ins.operands[0], &base_ok);
-                if (!base_ok) break;
-                const ir3::DataType st_ty =
-                    ins.flag ? (is_half_type(val_ty) ? ir3::DataType::U8 : ir3::DataType::U8_32)
-                             : (is_half_type(val_ty) ? ir3::DataType::U16 : ir3::DataType::U32);
-                const ir3::Reg p0x = ir3::make_p0_reg(0u);
-                const ir3::SyncFlags sync_hi = prepare_reads({base.hi_reg}, 3u);
-                out_shader->code.push_back(ir3::emit_cat2(
-                    ir3::Cat2Op::CmpsU, p0x, ir3::MultiSrc::from_gpr(base.hi_reg),
-                    ir3::MultiSrc::from_imm11(0), true, false, ir3::Cond::Eq, sync_hi));
-                record_alu_write(p0x);
-                (void)prepare_reads({p0x}, 6u);
-                const size_t br_idx = out_shader->code.size();
-                out_shader->code.push_back(ir3::emit_br(0u, 0, false));
-                ++cycle;
-                mark_block_boundary();
-                const ir3::SyncFlags sync = prepare_reads({base.reg, base.hi_reg, val}, 6u);
-                out_shader->code.push_back(
-                    ir3::emit_stg_imm(base.reg, ins.offset_bytes, val, st_ty, 1u, sync));
-                const int32_t rel = static_cast<int32_t>(out_shader->code.size() - br_idx);
-                out_shader->code[br_idx] = ir3::emit_br(0u, rel, false);
-                jp_insn_indices.push_back(out_shader->code.size());
-                mark_block_boundary();
                 pending_stg_sync = true;
                 ++out_shader->stats.mem_ops;
                 break;
@@ -12027,7 +16169,7 @@ bool compile_ir3_impl(SnapFunction fn,
                                                        .combined(v_dst_mask);
                         const bool can_alloc_v4 =
                             is_h ? find_half_vec4(check_busy).has_value()
-                                 : find_full_vec4(check_busy, prefer_high).has_value();
+                                 : find_full_vec4(check_busy, prefer_high, reserve_low_for_half).has_value();
                         if (direct_contig || can_alloc_v4) {
                             vec_n = run;
                             cur_inst_temp_mask.or_with(v_dst_mask);
@@ -12059,10 +16201,27 @@ bool compile_ir3_impl(SnapFunction fn,
                     }
                 }
                 const ir3::Reg ld_base = direct_contig ? v_dst[0] : alloc_temp_vec4(is_h);
+                int32_t ldl_off = ins.offset_bytes;
+                if (ldl_off < -4096 || ldl_off > 4095) {
+                    const ir3::Reg imm_r = alloc_temp_scalar(false);
+                    out_shader->code.push_back(
+                        ir3::emit_mov_imm(imm_r, ir3::DataType::U32, static_cast<uint32_t>(ldl_off)));
+                    record_alu_write(imm_r);
+                    const ir3::Reg sum_r = (off_r.encoded_id() != off_src.encoded_id())
+                                               ? off_r
+                                               : alloc_temp_scalar(false);
+                    const ir3::SyncFlags sa = prepare_reads({off_r, imm_r}, 3u);
+                    out_shader->code.push_back(ir3::emit_cat2(
+                        ir3::Cat2Op::AddU, sum_r, ir3::MultiSrc::from_gpr(off_r),
+                        ir3::MultiSrc::from_gpr(imm_r), true, false, ir3::Cond::Lt, sa));
+                    record_alu_write(sum_r);
+                    off_r = sum_r;
+                    ldl_off = 0;
+                }
                 const ir3::SyncFlags sync = prepare_cat56_reads({off_r});
                 // Adreno A750 compute/tile threadgroup LM (`SP_CS_CNTL_1`, 32 KiB) uses `ldl` (`(ss)` producer).
                 out_shader->code.push_back(ir3::emit_ldl_imm(
-                    ld_base, off_r, ins.offset_bytes, ld_ty, static_cast<uint8_t>(vec_n), sync));
+                    ld_base, off_r, ldl_off, ld_ty, static_cast<uint8_t>(vec_n), sync));
                 for (uint32_t b = 0u; b < vec_n; ++b) {
                     const uint8_t eid = static_cast<uint8_t>(ld_base.encoded_id() + b);
                     const ir3::Reg rb = is_h ? ir3::make_half_reg(eid >> 2u, eid & 3u)
@@ -12174,7 +16333,7 @@ bool compile_ir3_impl(SnapFunction fn,
                                                                .combined(cur_inst_temp_mask);
                                 const bool can_alloc_v4 =
                                     is_h ? find_half_vec4(check_busy).has_value()
-                                         : find_full_vec4(check_busy, prefer_high).has_value();
+                                         : find_full_vec4(check_busy, prefer_high, reserve_low_for_half).has_value();
                                 if (direct_contig || can_alloc_v4) {
                                     vec_n = run;
                                 }
@@ -12210,10 +16369,28 @@ bool compile_ir3_impl(SnapFunction fn,
                 } else {
                     for (uint32_t b = 0u; b < vec_n; ++b) st_srcs.push_back(vrs[b]);
                 }
+                int32_t stl_off = ins.offset_bytes;
+                if (stl_off < -4096 || stl_off > 4095) {
+                    const ir3::Reg imm_r = alloc_temp_scalar(false);
+                    out_shader->code.push_back(
+                        ir3::emit_mov_imm(imm_r, ir3::DataType::U32, static_cast<uint32_t>(stl_off)));
+                    record_alu_write(imm_r);
+                    const ir3::Reg sum_r = (off_r.encoded_id() != off_src.encoded_id())
+                                               ? off_r
+                                               : alloc_temp_scalar(false);
+                    const ir3::SyncFlags sa = prepare_reads({off_r, imm_r}, 3u);
+                    out_shader->code.push_back(ir3::emit_cat2(
+                        ir3::Cat2Op::AddU, sum_r, ir3::MultiSrc::from_gpr(off_r),
+                        ir3::MultiSrc::from_gpr(imm_r), true, false, ir3::Cond::Lt, sa));
+                    record_alu_write(sum_r);
+                    off_r = sum_r;
+                    st_srcs[0] = off_r;
+                    stl_off = 0;
+                }
                 const ir3::SyncFlags sync = prepare_cat56_reads(st_srcs);
                 // Adreno A750 compute/tile threadgroup LM (`SP_CS_CNTL_1`, 32 KiB) uses `stl`.
                 out_shader->code.push_back(ir3::emit_stl_imm(
-                    off_r, ins.offset_bytes, st_base, st_ty, static_cast<uint8_t>(vec_n), sync));
+                    off_r, stl_off, st_base, st_ty, static_cast<uint8_t>(vec_n), sync));
                 if (vec_n > 1u) {
                     idx += static_cast<size_t>(vec_n - 1u);
                 }
@@ -12772,8 +16949,13 @@ bool compile_ir3_impl(SnapFunction fn,
                 out_shader->uses_shared_regs = true;
                 const SimdSubOp sop = static_cast<SimdSubOp>(ins.subop);
                 if (sop == SimdSubOp::Barrier) {
-                    out_shader->code.push_back(ir3::emit_nop(ir3::SyncFlags{.sy = true, .ss = true}));
+                    out_shader->code.push_back(ir3::emit_nop());
                     ++cycle;
+                    out_shader->code.push_back(ir3::emit_fence(
+                        true, true, true, true,
+                        ir3::SyncFlags{.sy = pending_stg_sync, .ss = true}));
+                    ++cycle;
+                    pending_stg_sync = false;
                     break;
                 }
                 const RegAlloc* dst_p = get_dst_alloc(ins.id);
@@ -13069,9 +17251,94 @@ bool compile_ir3_impl(SnapFunction fn,
                         for (uint32_t b = 0u; b < batch_n; ++b) {
                             vals[b] = coerce_reg_width(
                                 ensure_gpr(b_ins[b]->operands[0], b_ins[b]->type), b_ins[b]->type);
+                            cur_inst_temp_mask.or_with(mask_for_reg(vals[b]));
                             if (has_fill_op) {
                                 fills[b] = coerce_reg_width(
                                     ensure_gpr(b_ins[b]->operands[1], b_ins[b]->type), b_ins[b]->type);
+                                cur_inst_temp_mask.or_with(mask_for_reg(fills[b]));
+                            }
+                        }
+
+                        // Packed 2xU16 -> U32 MERGEDREGS shuffle/select helper:
+                        // Under MERGEDREGS=1, an aligned even-odd half pair (hr[2f], hr[2f+1]) IS
+                        // full scalar r[f] bit-for-bit, so one `shfl.*.u32` shuffles 2 half channels
+                        // simultaneously (2x Cat6 throughput, 100% bit-exact!).
+                        auto try_half_pair_as_full = [](ir3::Reg lo, ir3::Reg hi,
+                                                        ir3::Reg* out_full) noexcept -> bool {
+                            if (!lo.is_half() || !hi.is_half()) return false;
+                            const uint32_t lid = lo.encoded_id();
+                            const uint32_t hid = hi.encoded_id();
+                            if (lid >= 192u || (lid & 1u) != 0u || hid != lid + 1u) return false;
+                            const uint32_t fid = lid >> 1u;
+                            if (fid >= 192u) return false;
+                            if (out_full) {
+                                *out_full = ir3::make_full_reg(static_cast<uint8_t>(fid >> 2u),
+                                                               static_cast<uint8_t>(fid & 3u));
+                            }
+                            return true;
+                        };
+                        auto full_to_half_pair = [](ir3::Reg f, ir3::Reg* out_lo,
+                                                    ir3::Reg* out_hi) noexcept {
+                            const uint32_t hid = static_cast<uint32_t>(f.encoded_id()) << 1u;
+                            *out_lo = ir3::make_half_reg(static_cast<uint8_t>(hid >> 2u),
+                                                         static_cast<uint8_t>(hid & 3u));
+                            *out_hi = ir3::make_half_reg(static_cast<uint8_t>((hid + 1u) >> 2u),
+                                                         static_cast<uint8_t>((hid + 1u) & 3u));
+                        };
+                        struct PackedPair {
+                            uint32_t lo_ch = 0u;
+                            uint32_t hi_ch = 0u;
+                            ir3::Reg v_full{};
+                            ir3::Reg f_full{};
+                            ir3::Reg sh_full{};
+                            ir3::Reg fb_full{};
+                            bool dst_aligned = false;
+                            ir3::Reg dst_full{};
+                        };
+                        std::array<PackedPair, 2> packed_pairs{};
+                        uint32_t packed_cnt = 0u;
+                        std::array<bool, 4> ch_packed{false, false, false, false};
+                        if (dst_h && batch_n >= 2u) {
+                            const RegMask cur_busy_now =
+                                inst_live_mask[cur_idx]
+                                    .combined(cur_inst_const_mask)
+                                    .combined(cur_inst_temp_mask);
+                            const uint32_t free_full_now = count_free_scalars(cur_busy_now, false);
+                            const uint32_t need_per_pair = has_fill_op ? 2u : 1u;
+                            for (uint32_t i0 = 0u; i0 < batch_n && packed_cnt < 2u; ++i0) {
+                                if (ch_packed[i0]) continue;
+                                for (uint32_t i1 = 0u; i1 < batch_n; ++i1) {
+                                    if (i1 == i0 || ch_packed[i1]) continue;
+                                    ir3::Reg vf{}, ff{};
+                                    if (!try_half_pair_as_full(vals[i0], vals[i1], &vf)) continue;
+                                    if (has_fill_op &&
+                                        !try_half_pair_as_full(fills[i0], fills[i1], &ff)) {
+                                        continue;
+                                    }
+                                    if (free_full_now < (packed_cnt + 1u) * need_per_pair + 4u) {
+                                        break;
+                                    }
+                                    PackedPair pp{};
+                                    pp.lo_ch = i0;
+                                    pp.hi_ch = i1;
+                                    pp.v_full = vf;
+                                    pp.f_full = ff;
+                                    pp.dst_aligned =
+                                        try_half_pair_as_full(b_dst[i0], b_dst[i1], &pp.dst_full);
+                                    packed_pairs[packed_cnt++] = pp;
+                                    ch_packed[i0] = true;
+                                    ch_packed[i1] = true;
+                                    break;
+                                }
+                            }
+                        }
+                        bool need_half_cond = !dst_h;
+                        if (dst_h) {
+                            for (uint32_t b = 0u; b < batch_n; ++b) {
+                                if (!ch_packed[b]) need_half_cond = true;
+                            }
+                            for (uint32_t pi = 0u; pi < packed_cnt; ++pi) {
+                                if (!packed_pairs[pi].dst_aligned) need_half_cond = true;
                             }
                         }
 
@@ -13089,20 +17356,82 @@ bool compile_ir3_impl(SnapFunction fn,
                                 ir3::MultiSrc::from_imm11(static_cast<int32_t>(is_up ? d : (32u - d))),
                                 true, false, is_up ? ir3::Cond::Ge : ir3::Cond::Lt, s0));
                             record_alu_write(ok32);
-                            const ir3::Reg cond_w = dst_h ? coerce_reg_width(ok32, ValueType::U16) : ok32;
+                            const ir3::Reg cond_w =
+                                (dst_h && need_half_cond) ? coerce_reg_width(ok32, ValueType::U16) : ok32;
+                            // 1. Issue all packed 32-bit shfl.u32 pairs (2 half channels per Cat6 insn!).
+                            for (uint32_t pi = 0u; pi < packed_cnt; ++pi) {
+                                auto& pp = packed_pairs[pi];
+                                pp.sh_full = alloc_temp_scalar(false);
+                                const ir3::SyncFlags s_sh =
+                                    prepare_shfl_reads({pp.v_full}, false, ir3::Reg{});
+                                out_shader->code.push_back(ir3::emit_shfl(
+                                    is_up ? 2u : 3u, pp.sh_full, pp.v_full, d, true,
+                                    ir3::DataType::U32, s_sh));
+                                record_alu_write(pp.sh_full, HazardKind::Ss);
+                                ++out_shader->stats.int_ops;
+                            }
+                            if (has_fill_op) {
+                                for (uint32_t pi = 0u; pi < packed_cnt; ++pi) {
+                                    auto& pp = packed_pairs[pi];
+                                    pp.fb_full = alloc_temp_scalar(false);
+                                    const ir3::SyncFlags s_sh =
+                                        prepare_shfl_reads({pp.f_full}, false, ir3::Reg{});
+                                    out_shader->code.push_back(ir3::emit_shfl(
+                                        is_up ? 3u : 2u, pp.fb_full, pp.f_full, comp_d, true,
+                                        ir3::DataType::U32, s_sh));
+                                    record_alu_write(pp.fb_full, HazardKind::Ss);
+                                    ++out_shader->stats.int_ops;
+                                }
+                            } else {
+                                for (uint32_t pi = 0u; pi < packed_cnt; ++pi) {
+                                    packed_pairs[pi].fb_full = packed_pairs[pi].v_full;
+                                }
+                            }
+                            // 2. Issue any remaining unpaired scalar channels.
                             for (uint32_t b = 0u; b < batch_n; ++b) {
+                                if (ch_packed[b]) continue;
                                 sh_res[b] = alloc_temp_scalar(dst_h);
                                 emit_shfl_safe(is_up ? 2u : 3u, sh_res[b], vals[b], d, true, ir3::Reg{});
                             }
                             if (has_fill_op) {
                                 for (uint32_t b = 0u; b < batch_n; ++b) {
+                                    if (ch_packed[b]) continue;
                                     fallback_v[b] = alloc_temp_scalar(dst_h);
                                     emit_shfl_safe(is_up ? 3u : 2u, fallback_v[b], fills[b], comp_d, true, ir3::Reg{});
                                 }
                             } else {
-                                for (uint32_t b = 0u; b < batch_n; ++b) fallback_v[b] = vals[b];
+                                for (uint32_t b = 0u; b < batch_n; ++b) {
+                                    if (!ch_packed[b]) fallback_v[b] = vals[b];
+                                }
+                            }
+                            // 3. Emit packed sel.b32 (or direct half-pair sel.b16) + unpaired sels.
+                            for (uint32_t pi = 0u; pi < packed_cnt; ++pi) {
+                                const auto& pp = packed_pairs[pi];
+                                if (pp.dst_aligned) {
+                                    const ir3::SyncFlags s_sel =
+                                        prepare_reads({pp.sh_full, ok32, pp.fb_full}, 3u);
+                                    out_shader->code.push_back(ir3::emit_cat3(
+                                        ir3::Cat3Op::SelB32, pp.dst_full, pp.sh_full, ok32,
+                                        pp.fb_full, false, s_sel));
+                                    record_alu_write(pp.dst_full);
+                                } else {
+                                    ir3::Reg sh_lo{}, sh_hi{}, fb_lo{}, fb_hi{};
+                                    full_to_half_pair(pp.sh_full, &sh_lo, &sh_hi);
+                                    full_to_half_pair(pp.fb_full, &fb_lo, &fb_hi);
+                                    const ir3::SyncFlags s0 =
+                                        prepare_reads({sh_lo, cond_w, fb_lo}, 3u);
+                                    out_shader->code.push_back(ir3::emit_cat3(
+                                        sel_val_op, b_dst[pp.lo_ch], sh_lo, cond_w, fb_lo, false, s0));
+                                    record_alu_write(b_dst[pp.lo_ch]);
+                                    const ir3::SyncFlags s1 =
+                                        prepare_reads({sh_hi, cond_w, fb_hi}, 3u);
+                                    out_shader->code.push_back(ir3::emit_cat3(
+                                        sel_val_op, b_dst[pp.hi_ch], sh_hi, cond_w, fb_hi, false, s1));
+                                    record_alu_write(b_dst[pp.hi_ch]);
+                                }
                             }
                             for (uint32_t b = 0u; b < batch_n; ++b) {
+                                if (ch_packed[b]) continue;
                                 const ir3::SyncFlags s_sel = prepare_reads({sh_res[b], cond_w, fallback_v[b]}, 3u);
                                 out_shader->code.push_back(ir3::emit_cat3(
                                     sel_val_op, b_dst[b], sh_res[b], cond_w, fallback_v[b], false, s_sel));
@@ -13148,42 +17477,76 @@ bool compile_ir3_impl(SnapFunction fn,
                                     ir3::MultiSrc::from_imm11(32), true, false, ir3::Cond::Lt, s2));
                                 record_alu_write(ok32);
                             }
-                            const ir3::Reg cond_w = dst_h ? coerce_reg_width(ok32, ValueType::U16) : ok32;
-                            if (dst_h && batch_n > 1u) {
-                                // Batched dynamic-delta U16 -> U32 shuffle: widen all batch_n
-                                // channels upfront, issue shfl.*.u32 back-to-back, and narrow with
-                                // a single (ss) barrier, reusing the same 2*batch_n full temps for
-                                // both main and fill phases to stay well inside FD750 occupancy.
+                            const ir3::Reg cond_w =
+                                (dst_h && need_half_cond) ? coerce_reg_width(ok32, ValueType::U16) : ok32;
+                            // Dynamic-delta packed 2xU16 -> U32 shfl (zero widen/narrow!).
+                            for (uint32_t pi = 0u; pi < packed_cnt; ++pi) {
+                                auto& pp = packed_pairs[pi];
+                                pp.sh_full = alloc_temp_scalar(false);
+                                const ir3::SyncFlags s_sh =
+                                    prepare_shfl_reads({pp.v_full, d31}, (pi == 0u), d31);
+                                out_shader->code.push_back(ir3::emit_shfl(
+                                    is_up ? 2u : 3u, pp.sh_full, pp.v_full, d31.encoded_id(), false,
+                                    ir3::DataType::U32, s_sh));
+                                record_alu_write(pp.sh_full, HazardKind::Ss);
+                                ++out_shader->stats.int_ops;
+                            }
+                            if (has_fill_op) {
+                                for (uint32_t pi = 0u; pi < packed_cnt; ++pi) {
+                                    auto& pp = packed_pairs[pi];
+                                    pp.fb_full = alloc_temp_scalar(false);
+                                    const ir3::SyncFlags s_sh =
+                                        prepare_shfl_reads({pp.f_full, comp_r}, (pi == 0u), comp_r);
+                                    out_shader->code.push_back(ir3::emit_shfl(
+                                        is_up ? 3u : 2u, pp.fb_full, pp.f_full, comp_r.encoded_id(),
+                                        false, ir3::DataType::U32, s_sh));
+                                    record_alu_write(pp.fb_full, HazardKind::Ss);
+                                    ++out_shader->stats.int_ops;
+                                }
+                            } else {
+                                for (uint32_t pi = 0u; pi < packed_cnt; ++pi) {
+                                    packed_pairs[pi].fb_full = packed_pairs[pi].v_full;
+                                }
+                            }
+                            // Unpaired dynamic-delta channels.
+                            uint32_t unpaired_n = 0u;
+                            std::array<uint32_t, 4> unpaired_idx{};
+                            for (uint32_t b = 0u; b < batch_n; ++b) {
+                                if (!ch_packed[b]) unpaired_idx[unpaired_n++] = b;
+                            }
+                            if (dst_h && unpaired_n > 1u) {
                                 std::array<ir3::Reg, 4> w_in{};
                                 std::array<ir3::Reg, 4> w_out{};
-                                for (uint32_t b = 0u; b < batch_n; ++b) {
-                                    w_in[b] = alloc_temp_scalar(false);
-                                    w_out[b] = alloc_temp_scalar(false);
+                                for (uint32_t u = 0u; u < unpaired_n; ++u) {
+                                    w_in[u] = alloc_temp_scalar(false);
+                                    w_out[u] = alloc_temp_scalar(false);
                                 }
                                 auto run_u16_dyn_batch = [&](uint8_t mode,
                                                              const std::array<ir3::Reg, 4>& src_h,
                                                              ir3::Reg delta_r,
                                                              std::array<ir3::Reg, 4>& dst_h_arr) {
-                                    for (uint32_t b = 0u; b < batch_n; ++b) {
+                                    for (uint32_t u = 0u; u < unpaired_n; ++u) {
+                                        const uint32_t b = unpaired_idx[u];
                                         const ir3::SyncFlags s_w = prepare_reads({src_h[b]}, 3u);
                                         out_shader->code.push_back(ir3::emit_mov_gpr(
-                                            w_in[b], ir3::DataType::U32, src_h[b], ir3::DataType::U16, s_w));
-                                        record_alu_write(w_in[b]);
+                                            w_in[u], ir3::DataType::U32, src_h[b], ir3::DataType::U16, s_w));
+                                        record_alu_write(w_in[u]);
                                     }
-                                    for (uint32_t b = 0u; b < batch_n; ++b) {
+                                    for (uint32_t u = 0u; u < unpaired_n; ++u) {
                                         const ir3::SyncFlags s_sh =
-                                            prepare_shfl_reads({w_in[b], delta_r}, (b == 0u), delta_r);
+                                            prepare_shfl_reads({w_in[u], delta_r}, (u == 0u), delta_r);
                                         out_shader->code.push_back(ir3::emit_shfl(
-                                            mode, w_out[b], w_in[b], delta_r.encoded_id(), false,
+                                            mode, w_out[u], w_in[u], delta_r.encoded_id(), false,
                                             ir3::DataType::U32, s_sh));
-                                        record_alu_write(w_out[b], HazardKind::Ss);
+                                        record_alu_write(w_out[u], HazardKind::Ss);
                                         ++out_shader->stats.int_ops;
                                     }
-                                    for (uint32_t b = 0u; b < batch_n; ++b) {
+                                    for (uint32_t u = 0u; u < unpaired_n; ++u) {
+                                        const uint32_t b = unpaired_idx[u];
                                         dst_h_arr[b] = alloc_temp_scalar(true);
-                                        const ir3::SyncFlags s_n = prepare_reads({w_out[b]}, 3u);
+                                        const ir3::SyncFlags s_n = prepare_reads({w_out[u]}, 3u);
                                         out_shader->code.push_back(ir3::emit_mov_gpr(
-                                            dst_h_arr[b], ir3::DataType::U16, w_out[b], ir3::DataType::U32, s_n));
+                                            dst_h_arr[b], ir3::DataType::U16, w_out[u], ir3::DataType::U32, s_n));
                                         record_alu_write(dst_h_arr[b]);
                                     }
                                 };
@@ -13191,23 +17554,57 @@ bool compile_ir3_impl(SnapFunction fn,
                                 if (has_fill_op) {
                                     run_u16_dyn_batch(is_up ? 3u : 2u, fills, comp_r, fallback_v);
                                 } else {
-                                    for (uint32_t b = 0u; b < batch_n; ++b) fallback_v[b] = vals[b];
+                                    for (uint32_t u = 0u; u < unpaired_n; ++u) {
+                                        const uint32_t b = unpaired_idx[u];
+                                        fallback_v[b] = vals[b];
+                                    }
                                 }
                             } else {
-                                for (uint32_t b = 0u; b < batch_n; ++b) {
+                                for (uint32_t u = 0u; u < unpaired_n; ++u) {
+                                    const uint32_t b = unpaired_idx[u];
                                     sh_res[b] = alloc_temp_scalar(dst_h);
                                     emit_shfl_safe(is_up ? 2u : 3u, sh_res[b], vals[b], 0u, false, d31);
                                 }
                                 if (has_fill_op) {
-                                    for (uint32_t b = 0u; b < batch_n; ++b) {
+                                    for (uint32_t u = 0u; u < unpaired_n; ++u) {
+                                        const uint32_t b = unpaired_idx[u];
                                         fallback_v[b] = alloc_temp_scalar(dst_h);
                                         emit_shfl_safe(is_up ? 3u : 2u, fallback_v[b], fills[b], 0u, false, comp_r);
                                     }
                                 } else {
-                                    for (uint32_t b = 0u; b < batch_n; ++b) fallback_v[b] = vals[b];
+                                    for (uint32_t u = 0u; u < unpaired_n; ++u) {
+                                        const uint32_t b = unpaired_idx[u];
+                                        fallback_v[b] = vals[b];
+                                    }
                                 }
                             }
-                            for (uint32_t b = 0u; b < batch_n; ++b) {
+                            for (uint32_t pi = 0u; pi < packed_cnt; ++pi) {
+                                const auto& pp = packed_pairs[pi];
+                                if (pp.dst_aligned) {
+                                    const ir3::SyncFlags s_sel =
+                                        prepare_reads({pp.sh_full, ok32, pp.fb_full}, 3u);
+                                    out_shader->code.push_back(ir3::emit_cat3(
+                                        ir3::Cat3Op::SelB32, pp.dst_full, pp.sh_full, ok32,
+                                        pp.fb_full, false, s_sel));
+                                    record_alu_write(pp.dst_full);
+                                } else {
+                                    ir3::Reg sh_lo{}, sh_hi{}, fb_lo{}, fb_hi{};
+                                    full_to_half_pair(pp.sh_full, &sh_lo, &sh_hi);
+                                    full_to_half_pair(pp.fb_full, &fb_lo, &fb_hi);
+                                    const ir3::SyncFlags s0 =
+                                        prepare_reads({sh_lo, cond_w, fb_lo}, 3u);
+                                    out_shader->code.push_back(ir3::emit_cat3(
+                                        sel_val_op, b_dst[pp.lo_ch], sh_lo, cond_w, fb_lo, false, s0));
+                                    record_alu_write(b_dst[pp.lo_ch]);
+                                    const ir3::SyncFlags s1 =
+                                        prepare_reads({sh_hi, cond_w, fb_hi}, 3u);
+                                    out_shader->code.push_back(ir3::emit_cat3(
+                                        sel_val_op, b_dst[pp.hi_ch], sh_hi, cond_w, fb_hi, false, s1));
+                                    record_alu_write(b_dst[pp.hi_ch]);
+                                }
+                            }
+                            for (uint32_t u = 0u; u < unpaired_n; ++u) {
+                                const uint32_t b = unpaired_idx[u];
                                 const ir3::SyncFlags s_sel = prepare_reads({sh_res[b], cond_w, fallback_v[b]}, 3u);
                                 out_shader->code.push_back(ir3::emit_cat3(
                                     sel_val_op, b_dst[b], sh_res[b], cond_w, fallback_v[b], false, s_sel));
@@ -14292,9 +18689,7 @@ bool compile_ir3_impl(SnapFunction fn,
                     const ir3::Reg tw_t = alloc_temp_scalar(false);
                     auto compute_bin_coord = [&](uint8_t comp, ir3::Reg loc_r, ir3::Reg out_r) {
                         const uint16_t mt_c = static_cast<uint16_t>(sz_cbase + (comp == 0u ? 3u : 7u));
-                        out_shader->code.push_back(ir3::emit_mov_gpr(
-                            wg_t, ir3::DataType::U32, ir3::make_full_reg(48u, comp), ir3::DataType::U32));
-                        record_alu_write(wg_t);
+                        emit_group_id(wg_t, comp);
                         out_shader->code.push_back(ir3::emit_mov_const(tw_t, ir3::DataType::U32, mt_c));
                         record_alu_write(tw_t);
                         const ir3::SyncFlags sy = prepare_reads({wg_t, tw_t, loc_r}, 3u);
@@ -14368,6 +18763,8 @@ bool compile_ir3_impl(SnapFunction fn,
                 const ir3::DataType dst_dt = to_ir3_type(ins.type);
                 out_shader->code.push_back(ir3::emit_isaml_2d(
                     dst_base, px_r, lod_r, hw_tex_slot, 0u, dst_dt, 0xfu, true, sync_cf));
+                pending_tex_war_mask.or_with(mask_for_ptr(px_r, py_r));
+                pending_tex_war_mask.or_with(mask_for_reg(lod_r));
                 const bool dst_h = dst_base.is_half();
                 for (uint8_t c = 0; c < 4u; ++c) {
                     const ir3::Reg lane_r =
@@ -14415,9 +18812,7 @@ bool compile_ir3_impl(SnapFunction fn,
                 const ir3::Reg tw_t = alloc_temp_scalar(false);
                 auto compute_bin_coord = [&](uint8_t comp, ir3::Reg loc_r, ir3::Reg out_r) {
                     const uint16_t mt_c = static_cast<uint16_t>(sz_cbase + (comp == 0u ? 3u : 7u));
-                    out_shader->code.push_back(ir3::emit_mov_gpr(
-                        wg_t, ir3::DataType::U32, ir3::make_full_reg(48u, comp), ir3::DataType::U32));
-                    record_alu_write(wg_t);
+                    emit_group_id(wg_t, comp);
                     out_shader->code.push_back(ir3::emit_mov_const(tw_t, ir3::DataType::U32, mt_c));
                     record_alu_write(tw_t);
                     const ir3::SyncFlags sy = prepare_reads({wg_t, tw_t, loc_r}, 3u);
@@ -14485,39 +18880,63 @@ bool compile_ir3_impl(SnapFunction fn,
                     (fn.stage == ShaderStage::Tile) ? (8u + ins.slot) : ins.slot);
                 const ir3::Reg x_src = coerce_reg_width(ensure_gpr(ins.operands[0], ValueType::U32), ValueType::U32);
                 const ir3::Reg y_src = coerce_reg_width(ensure_gpr(ins.operands[1], ValueType::U32), ValueType::U32);
-                const auto [cx, cy] = alloc_temp_vec2();
-                const ir3::SyncFlags sx = prepare_reads({x_src}, 3u);
-                out_shader->code.push_back(ir3::emit_mov_gpr(cx, ir3::DataType::U32, x_src, ir3::DataType::U32, sx));
-                record_alu_write(cx);
-                const ir3::SyncFlags sy = prepare_reads({y_src}, 3u);
-                out_shader->code.push_back(ir3::emit_mov_gpr(cy, ir3::DataType::U32, y_src, ir3::DataType::U32, sy));
-                record_alu_write(cy);
+                const bool coord_contig =
+                    (!x_src.is_half() && !y_src.is_half() && x_src.num < 48u && y_src.num < 48u &&
+                     y_src.encoded_id() == x_src.encoded_id() + 1u);
+                ir3::Reg coord_base = x_src;
+                std::vector<ir3::Reg> st_srcs;
+                st_srcs.reserve(6u);
+                if (coord_contig) {
+                    st_srcs.push_back(x_src);
+                    st_srcs.push_back(y_src);
+                } else {
+                    const auto [cx, cy] = alloc_temp_vec2();
+                    const ir3::SyncFlags sx = prepare_reads({x_src}, 3u);
+                    out_shader->code.push_back(ir3::emit_mov_gpr(cx, ir3::DataType::U32, x_src, ir3::DataType::U32, sx));
+                    record_alu_write(cx);
+                    const ir3::SyncFlags sy = prepare_reads({y_src}, 3u);
+                    out_shader->code.push_back(ir3::emit_mov_gpr(cy, ir3::DataType::U32, y_src, ir3::DataType::U32, sy));
+                    record_alu_write(cy);
+                    coord_base = cx;
+                    st_srcs.push_back(cx);
+                    st_srcs.push_back(cy);
+                }
                 const bool val_h = is_half_type(ins.type);
                 const ir3::DataType val_dt = to_ir3_type(ins.type);
                 const uint8_t ncomp = static_cast<uint8_t>(std::min<size_t>(4u, ins.operands.size() - 2u));
-                const ir3::Reg val_base = (ncomp == 1u) ? alloc_temp_scalar(val_h) : alloc_temp_vec4(val_h);
-                std::vector<ir3::Reg> st_srcs = {cx, cy};
+                std::array<ir3::Reg, 4> srs{};
+                bool val_contig = true;
                 for (uint8_t c = 0u; c < ncomp; ++c) {
                     const uint32_t vid = ins.operands[2u + c];
                     const ValueType oty = val_types.count(vid) ? val_types.at(vid) : ins.type;
-                    const ir3::Reg sr = coerce_reg_width(ensure_gpr(vid, oty), ins.type);
-                    const ir3::Reg dr = (ncomp == 1u)
-                                            ? val_base
-                                            : (val_h ? ir3::make_half_reg(val_base.num, c)
-                                                     : ir3::make_full_reg(val_base.num, c));
-                    const ir3::SyncFlags sm = prepare_reads({sr}, 3u);
-                    out_shader->code.push_back(ir3::emit_mov_gpr(dr, val_dt, sr, val_dt, sm));
-                    record_alu_write(dr);
-                    st_srcs.push_back(dr);
+                    srs[c] = coerce_reg_width(ensure_gpr(vid, oty), ins.type);
+                    if (srs[c].is_half() != val_h || srs[c].num >= 48u ||
+                        (c > 0u && srs[c].encoded_id() != srs[0].encoded_id() + c)) {
+                        val_contig = false;
+                    }
                 }
-                ir3::SyncFlags sync_st = prepare_reads(st_srcs, 6u);
-                if (sync_st.ss) {
-                    out_shader->code.push_back(ir3::emit_nop(ir3::SyncFlags{.ss = true}));
-                    ++cycle;
-                    sync_st.ss = false;
+                ir3::Reg val_base = srs[0];
+                if (val_contig) {
+                    for (uint8_t c = 0u; c < ncomp; ++c) st_srcs.push_back(srs[c]);
+                } else {
+                    val_base = (ncomp == 1u) ? alloc_temp_scalar(val_h) : alloc_temp_vec4(val_h);
+                    for (uint8_t c = 0u; c < ncomp; ++c) {
+                        const ir3::Reg dr = (ncomp == 1u)
+                                                ? val_base
+                                                : (val_h ? ir3::make_half_reg(val_base.num, c)
+                                                         : ir3::make_full_reg(val_base.num, c));
+                        const ir3::SyncFlags sm = prepare_reads({srs[c]}, 3u);
+                        out_shader->code.push_back(ir3::emit_mov_gpr(dr, val_dt, srs[c], val_dt, sm));
+                        record_alu_write(dr);
+                        st_srcs.push_back(dr);
+                    }
                 }
+                const ir3::SyncFlags sync_st = prepare_cat56_reads(st_srcs);
                 out_shader->code.push_back(ir3::emit_stib_b(
-                    val_base, cx, hw_uav, val_dt, 2u, ncomp, true, sync_st));
+                    val_base, coord_base, hw_uav, val_dt, 2u, ncomp, true, sync_st));
+                for (const ir3::Reg r : st_srcs) {
+                    pending_tex_war_mask.or_with(mask_for_reg(r));
+                }
                 ++cycle;
                 pending_stg_sync = true;
                 out_shader->has_global_store = true;
@@ -14545,6 +18964,19 @@ bool compile_ir3_impl(SnapFunction fn,
                 if (!is_write && !dst_p) break;
                 if (is_write && ins.operands.empty()) break;
                 const uint16_t tc = static_cast<uint16_t>(out_shader->tile_const_vec4 * 4u);
+                // Avoid MERGEDREGS overlap between `lx` (32-bit LM addr) and `ldl` destination
+                // registers so Compute LM reads don't emit a late `mov ld_addr, lx` + `(rpt4)nop`.
+                if (is_compute_lm && !is_write) {
+                    const bool dh = dst_p->reg.is_half();
+                    for (uint32_t b = 0u; b < 4u && (idx + b) < fn.insts.size(); ++b) {
+                        const Inst& cnd = fn.insts[idx + b];
+                        if (cnd.dead || cnd.op != ins.op) break;
+                        const RegAlloc* cdp = get_dst_alloc(cnd.id);
+                        if (cdp && cdp->reg.is_half() == dh) {
+                            cur_inst_temp_mask.or_with(mask_for_reg(cdp->reg));
+                        }
+                    }
+                }
                 const ir3::Reg lx = alloc_temp_scalar(false);
                 const ir3::Reg ly = alloc_temp_scalar(false);
                 const ir3::Reg tmp = alloc_temp_scalar(false);
@@ -14604,9 +19036,7 @@ bool compile_ir3_impl(SnapFunction fn,
                         const ir3::Reg tw_t = alloc_temp_scalar(false);
                         auto calc_tc = [&](uint8_t comp, ir3::Reg loc_r, ir3::Reg out_r) {
                             const uint16_t mt_c = static_cast<uint16_t>(sz_cbase + (comp == 0u ? 3u : 7u));
-                            out_shader->code.push_back(ir3::emit_mov_gpr(
-                                tmp, ir3::DataType::U32, ir3::make_full_reg(48u, comp), ir3::DataType::U32));
-                            record_alu_write(tmp);
+                            emit_group_id(tmp, comp);
                             out_shader->code.push_back(ir3::emit_mov_const(tw_t, ir3::DataType::U32, mt_c));
                             record_alu_write(tw_t);
                             const ir3::SyncFlags sy = prepare_reads({tmp, tw_t, loc_r}, 3u);
@@ -14628,32 +19058,44 @@ bool compile_ir3_impl(SnapFunction fn,
                 record_alu_write(lx);
                 // sample_idx = pixel_idx * samples + sample_id
                 const size_t samp_op_idx = is_write ? 3u : 2u;
-                ir3::Reg samp_r = ly;
                 if (ins.operands.size() > samp_op_idx) {
-                    samp_r = coerce_reg_width(ensure_gpr(ins.operands[samp_op_idx], ValueType::U32), ValueType::U32);
+                    const ir3::Reg samp_r = coerce_reg_width(ensure_gpr(ins.operands[samp_op_idx], ValueType::U32), ValueType::U32);
+                    out_shader->code.push_back(ir3::emit_mov_const(
+                        tmp, ir3::DataType::U32, static_cast<uint16_t>(tc + 7u))); // samples
+                    record_alu_write(tmp);
+                    const ir3::SyncFlags s_smp = prepare_reads({lx, tmp, samp_r}, 3u);
+                    out_shader->code.push_back(ir3::emit_cat3(
+                        ir3::Cat3Op::MadU24, lx, lx, tmp, samp_r, false, s_smp));
+                    record_alu_write(lx);
                 } else {
-                    out_shader->code.push_back(ir3::emit_mov_imm(ly, ir3::DataType::U32, 0u));
-                    record_alu_write(ly);
+                    const ir3::SyncFlags s_smp = prepare_reads({lx}, 3u);
+                    out_shader->code.push_back(ir3::emit_cat2(
+                        ir3::Cat2Op::MulU24, lx, ir3::MultiSrc::from_gpr(lx),
+                        ir3::MultiSrc::from_const(static_cast<uint16_t>(tc + 7u)),
+                        true, false, ir3::Cond::Lt, s_smp));
+                    record_alu_write(lx);
                 }
-                out_shader->code.push_back(ir3::emit_mov_const(
-                    tmp, ir3::DataType::U32, static_cast<uint16_t>(tc + 7u))); // samples
-                record_alu_write(tmp);
-                const ir3::SyncFlags s_smp = prepare_reads({lx, tmp, samp_r}, 3u);
-                out_shader->code.push_back(ir3::emit_cat3(
-                    ir3::Cat3Op::MadU24, lx, lx, tmp, samp_r, false, s_smp));
-                record_alu_write(lx);
                 // byte_off = sample_idx * ib_stride + ins.offset_bytes
-                out_shader->code.push_back(ir3::emit_mov_const(
-                    tmp, ir3::DataType::U32, static_cast<uint16_t>(tc + 6u))); // ib_stride
-                record_alu_write(tmp);
-                const ir3::Reg off_r = ly;
-                out_shader->code.push_back(ir3::emit_mov_imm(
-                    off_r, ir3::DataType::U32, static_cast<uint32_t>(ins.offset_bytes)));
-                record_alu_write(off_r);
-                const ir3::SyncFlags s_boff = prepare_reads({lx, tmp, off_r}, 3u);
-                out_shader->code.push_back(ir3::emit_cat3(
-                    ir3::Cat3Op::MadU24, lx, lx, tmp, off_r, false, s_boff));
-                record_alu_write(lx);
+                if (ins.offset_bytes == 0) {
+                    const ir3::SyncFlags s_boff = prepare_reads({lx}, 3u);
+                    out_shader->code.push_back(ir3::emit_cat2(
+                        ir3::Cat2Op::MulU24, lx, ir3::MultiSrc::from_gpr(lx),
+                        ir3::MultiSrc::from_const(static_cast<uint16_t>(tc + 6u)),
+                        true, false, ir3::Cond::Lt, s_boff));
+                    record_alu_write(lx);
+                } else {
+                    out_shader->code.push_back(ir3::emit_mov_const(
+                        tmp, ir3::DataType::U32, static_cast<uint16_t>(tc + 6u))); // ib_stride
+                    record_alu_write(tmp);
+                    const ir3::Reg off_r = ly;
+                    out_shader->code.push_back(ir3::emit_mov_imm(
+                        off_r, ir3::DataType::U32, static_cast<uint32_t>(ins.offset_bytes)));
+                    record_alu_write(off_r);
+                    const ir3::SyncFlags s_boff = prepare_reads({lx, tmp, off_r}, 3u);
+                    out_shader->code.push_back(ir3::emit_cat3(
+                        ir3::Cat3Op::MadU24, lx, lx, tmp, off_r, false, s_boff));
+                    record_alu_write(lx);
+                }
 
                 if (is_compute_lm) {
                     // On-chip Local Memory (`ldl`/`stl`): lm_off = min(byte_off + lm_ib_base, lm_ib_sink).
@@ -14724,7 +19166,7 @@ bool compile_ir3_impl(SnapFunction fn,
                                                            .combined(v_dst_mask);
                             const bool can_alloc_v4 =
                                 is_h ? find_half_vec4(check_busy).has_value()
-                                     : find_full_vec4(check_busy, prefer_high).has_value();
+                                     : find_full_vec4(check_busy, prefer_high, reserve_low_for_half).has_value();
                             if (direct_contig || can_alloc_v4) {
                                 vec_n = run;
                                 if (!is_write) cur_inst_temp_mask.or_with(v_dst_mask);
@@ -15920,8 +20362,16 @@ bool compile_ir3_impl(SnapFunction fn,
                 if (is_bindless) {
                     base = ins.slot & 7u;
                     if (op_limit > static_cast<size_t>(in_coord_cnt) + 1u) {
-                        const ir3::Reg ureg = coerce_reg_width(
+                        ir3::Reg ureg = coerce_reg_width(
                             ensure_gpr(ins.operands[op_limit - 1u], ValueType::U32), ValueType::U32);
+                        if (ureg.num >= 48u) {
+                            const ir3::Reg ut = alloc_temp_scalar(false);
+                            const ir3::SyncFlags su = prepare_reads({ureg}, 3u);
+                            out_shader->code.push_back(
+                                ir3::emit_mov_gpr(ut, ir3::DataType::U32, ureg, ir3::DataType::U32, su));
+                            record_alu_write(ut);
+                            ureg = ut;
+                        }
                         uav_slot_or_reg = ureg.encoded_id();
                         mode = 1u;
                         st_srcs.push_back(ureg);
@@ -15999,28 +20449,49 @@ bool compile_ir3_impl(SnapFunction fn,
                 const uint8_t ncomp = static_cast<uint8_t>(std::max<size_t>(1u, std::min<size_t>(4u, val_avail)));
                 const bool val_h = is_half_type(ins.type);
                 const ir3::DataType val_dt = to_ir3_type(ins.type);
-                const ir3::Reg val_base = (ncomp == 1u) ? alloc_temp_scalar(val_h) : alloc_temp_vec4(val_h);
-                for (uint8_t c = 0u; c < ncomp; ++c) {
-                    const ir3::Reg dr = (ncomp == 1u)
-                                            ? val_base
-                                            : (val_h ? ir3::make_half_reg(val_base.num, c)
-                                                     : ir3::make_full_reg(val_base.num, c));
-                    if (in_coord_cnt + c < op_limit) {
+                std::array<ir3::Reg, 4> srs{};
+                bool val_contig = (val_avail >= ncomp);
+                if (val_contig) {
+                    for (uint8_t c = 0u; c < ncomp; ++c) {
                         const uint32_t vid = ins.operands[in_coord_cnt + c];
                         const ValueType oty = val_types.count(vid) ? val_types.at(vid) : ins.type;
-                        const ir3::Reg sr = coerce_reg_width(ensure_gpr(vid, oty), ins.type);
-                        const ir3::SyncFlags sm = prepare_reads({sr}, 3u);
-                        out_shader->code.push_back(ir3::emit_mov_gpr(dr, val_dt, sr, val_dt, sm));
-                    } else {
-                        out_shader->code.push_back(ir3::emit_mov_imm(dr, val_dt, 0u));
+                        srs[c] = coerce_reg_width(ensure_gpr(vid, oty), ins.type);
+                        if (srs[c].is_half() != val_h || srs[c].num >= 48u ||
+                            (c > 0u && srs[c].encoded_id() != srs[0].encoded_id() + c)) {
+                            val_contig = false;
+                        }
                     }
-                    record_alu_write(dr);
-                    st_srcs.push_back(dr);
+                }
+                ir3::Reg val_base = srs[0];
+                if (val_contig) {
+                    for (uint8_t c = 0u; c < ncomp; ++c) st_srcs.push_back(srs[c]);
+                } else {
+                    val_base = (ncomp == 1u) ? alloc_temp_scalar(val_h) : alloc_temp_vec4(val_h);
+                    for (uint8_t c = 0u; c < ncomp; ++c) {
+                        const ir3::Reg dr = (ncomp == 1u)
+                                                ? val_base
+                                                : (val_h ? ir3::make_half_reg(val_base.num, c)
+                                                         : ir3::make_full_reg(val_base.num, c));
+                        if (in_coord_cnt + c < op_limit) {
+                            const uint32_t vid = ins.operands[in_coord_cnt + c];
+                            const ValueType oty = val_types.count(vid) ? val_types.at(vid) : ins.type;
+                            const ir3::Reg sr = coerce_reg_width(ensure_gpr(vid, oty), ins.type);
+                            const ir3::SyncFlags sm = prepare_reads({sr}, 3u);
+                            out_shader->code.push_back(ir3::emit_mov_gpr(dr, val_dt, sr, val_dt, sm));
+                        } else {
+                            out_shader->code.push_back(ir3::emit_mov_imm(dr, val_dt, 0u));
+                        }
+                        record_alu_write(dr);
+                        st_srcs.push_back(dr);
+                    }
                 }
                 const ir3::SyncFlags sync_st = prepare_cat56_reads(st_srcs);
                 out_shader->code.push_back(ir3::emit_stib_b_ex(
                     val_base, coords[0], uav_slot_or_reg, val_dt, hw_coord_cnt, ncomp,
                     true, is_bindless, mode, base, sync_st));
+                for (const ir3::Reg r : st_srcs) {
+                    pending_tex_war_mask.or_with(mask_for_reg(r));
+                }
                 ++cycle;
                 pending_stg_sync = true;
                 out_shader->has_global_store = true;
@@ -16671,16 +21142,16 @@ bool compile_ir3_impl(SnapFunction fn,
                         ms0 = ir3::MultiSrc::from_imm11(imm, half);
                         ms1 = ir3::MultiSrc::from_gpr(s1);
                         gpr_srcs.push_back(s1);
-                    } else if (!half && try_const_pool_u32(ic.operands[1], &cid)) {
+                    } else if (try_const_pool_u(ic.operands[1], half, &cid)) {
                         const ir3::Reg s0 =
                             coerce_reg_width(ensure_gpr(ic.operands[0], cmp_ty), cmp_ty);
                         ms0 = ir3::MultiSrc::from_gpr(s0);
-                        ms1 = ir3::MultiSrc::from_const(cid, false);
+                        ms1 = ir3::MultiSrc::from_const(cid, half);
                         gpr_srcs.push_back(s0);
-                    } else if (!half && try_const_pool_u32(ic.operands[0], &cid)) {
+                    } else if (try_const_pool_u(ic.operands[0], half, &cid)) {
                         const ir3::Reg s1 =
                             coerce_reg_width(ensure_gpr(ic.operands[1], cmp_ty), cmp_ty);
-                        ms0 = ir3::MultiSrc::from_const(cid, false);
+                        ms0 = ir3::MultiSrc::from_const(cid, half);
                         ms1 = ir3::MultiSrc::from_gpr(s1);
                         gpr_srcs.push_back(s1);
                     } else {
@@ -16724,18 +21195,18 @@ bool compile_ir3_impl(SnapFunction fn,
                             fl, half, fl_neg ? ir3::SrcMod::Neg : ir3::SrcMod::None);
                         ms1 = ir3::MultiSrc::from_gpr(s1);
                         gpr_srcs.push_back(s1);
-                    } else if (!half && try_const_pool_f32(fc.operands[1], &cid, &fl_neg)) {
+                    } else if (try_const_pool_f(fc.operands[1], half, &cid, &fl_neg)) {
                         const ir3::Reg s0 =
                             coerce_reg_width(ensure_gpr(fc.operands[0], op_ty), op_ty);
                         ms0 = ir3::MultiSrc::from_gpr(s0);
                         ms1 = ir3::MultiSrc::from_const(
-                            cid, false, fl_neg ? ir3::SrcMod::Neg : ir3::SrcMod::None);
+                            cid, half, fl_neg ? ir3::SrcMod::Neg : ir3::SrcMod::None);
                         gpr_srcs.push_back(s0);
-                    } else if (!half && try_const_pool_f32(fc.operands[0], &cid, &fl_neg)) {
+                    } else if (try_const_pool_f(fc.operands[0], half, &cid, &fl_neg)) {
                         const ir3::Reg s1 =
                             coerce_reg_width(ensure_gpr(fc.operands[1], op_ty), op_ty);
                         ms0 = ir3::MultiSrc::from_const(
-                            cid, false, fl_neg ? ir3::SrcMod::Neg : ir3::SrcMod::None);
+                            cid, half, fl_neg ? ir3::SrcMod::Neg : ir3::SrcMod::None);
                         ms1 = ir3::MultiSrc::from_gpr(s1);
                         gpr_srcs.push_back(s1);
                     } else {
@@ -16915,10 +21386,10 @@ bool compile_ir3_impl(SnapFunction fn,
                                     scalar_r = rp->reg;
                                 } else {
                                     std::optional<ir3::Reg> cand =
-                                        find_full_scalar(ret_busy, prefer_high);
+                                        find_full_scalar(ret_busy, prefer_high, reserve_low_for_half);
                                     if (!cand.has_value()) {
                                         reset_bb_const_cache();
-                                        cand = find_full_scalar(ret_busy, prefer_high);
+                                        cand = find_full_scalar(ret_busy, prefer_high, reserve_low_for_half);
                                     }
                                     if (!cand.has_value() && reg_pressure_err.empty()) {
                                         reg_pressure_err =
@@ -17010,11 +21481,11 @@ bool compile_ir3_impl(SnapFunction fn,
                         } else {
                             std::optional<ir3::Reg> cand =
                                 is_h ? find_half_vec4(ret_busy)
-                                     : find_full_vec4(ret_busy, prefer_high);
+                                     : find_full_vec4(ret_busy, prefer_high, reserve_low_for_half);
                             if (!cand.has_value()) {
                                 reset_bb_const_cache();
                                 cand = is_h ? find_half_vec4(ret_busy)
-                                            : find_full_vec4(ret_busy, prefer_high);
+                                            : find_full_vec4(ret_busy, prefer_high, reserve_low_for_half);
                             }
                             if (!cand.has_value()) {
                                 if (reg_pressure_err.empty()) {
@@ -17213,11 +21684,11 @@ bool compile_ir3_impl(SnapFunction fn,
                             ret_busy.combined(live_ret_busy).combined(cur_inst_temp_mask);
                         std::optional<ir3::Reg> cand =
                             tmp_h ? find_half_scalar(pref_busy)
-                                  : find_full_scalar(pref_busy, prefer_high);
+                                  : find_full_scalar(pref_busy, prefer_high, reserve_low_for_half);
                         if (!cand.has_value()) {
                             reset_bb_const_cache();
                             cand = tmp_h ? find_half_scalar(live_ret_busy)
-                                         : find_full_scalar(live_ret_busy, prefer_high);
+                                         : find_full_scalar(live_ret_busy, prefer_high, reserve_low_for_half);
                         }
                         if (!cand.has_value()) {
                             if (reg_pressure_err.empty()) {
@@ -17552,6 +22023,7 @@ bool compile_ir3_impl(SnapFunction fn,
     }
 
     schedule_ir3_basic_blocks(out_shader->code, &out_shader->stats.nop_delay_cycles);
+    vectorize_ir3_alu_rpt(out_shader->code);
     legalize_sync_hazards(out_shader->code);
 
     // Compute conservative upper bound on nested divergent `br` and forward `jump` reconvergence
@@ -17659,9 +22131,10 @@ bool compile_ir3_impl(SnapFunction fn,
 
     // Populate Vertex/Fragment/Compute/Tile reflection metadata for NativeAdrenoMetal runtime.
     for (const auto& b : fn.bindings) {
-        if (b.kind == BindingKind::Buffer) {
+        if (is_ubo0_ptr_binding(b.kind)) {
+            const uint32_t eff_as = (b.kind == BindingKind::Buffer) ? b.addr_space : 1u;
             out_shader->buffer_bindings.push_back(
-                BufferBindingInfo{b.slot, b.slot, b.addr_space});
+                BufferBindingInfo{b.slot, b.slot, eff_as});
         } else if (b.kind == BindingKind::Texture2D) {
             out_shader->texture_bindings.push_back(TextureBindingInfo{b.slot, b.slot, false});
         } else if (b.kind == BindingKind::RwTexture) {
@@ -17802,9 +22275,34 @@ bool Ir3Codegen::compile(SnapFunction fn,
         if (out_error) *out_error = "null output shader";
         return false;
     }
+    if (fn.private_memory == PrivateMemory::Registers || fn.ra_definition_order) {
+        return compile_tiers(std::move(fn), out_shader, out_error);
+    }
+    // Private memory: every tier with the usual colouring order first, then all of them again in
+    // definition order (each order builds kernels the other cannot).
+    SnapFunction second = fn;
+    std::string first_err;
+    if (compile_tiers(std::move(fn), out_shader, &first_err)) {
+        if (out_error) out_error->clear();
+        return true;
+    }
+    second.ra_definition_order = true;
+    std::string second_err;
+    if (compile_tiers(std::move(second), out_shader, &second_err)) {
+        if (out_error) out_error->clear();
+        return true;
+    }
+    if (out_error) *out_error = first_err;
+    return false;
+}
+
+bool Ir3Codegen::compile_tiers(SnapFunction fn,
+                               CompiledShader* out_shader,
+                               std::string* out_error) {
 
     // Run target-independent SnapIR optimization passes ONCE before any register-pressure retry.
     fold_const_branches_pass(fn);
+    const SnapFunction fn_pre_unroll = fn;
     unroll_const_loops_pass(fn);
     fold_ptr_add_imm_pass(fn);
     opt_snapir_pass(fn);
@@ -17834,22 +22332,140 @@ bool Ir3Codegen::compile(SnapFunction fn,
         // with barriers require eff_full <= 12 (8 waves x 128 fibers x 12 vec4 = 96 vec4 RF).
         // If aggressive scheduling pushed a barrier compute/tile shader past the 12-vec4 cliff,
         // automatically retry in compact register mode and keep the tightest valid compilation.
-        if (out_shader->uses_barrier && is_compute_like_stage(out_shader->stage) &&
-            out_shader->full_reg_footprint > 12u) {
-            if (!start_compact_barrier) {
-                CompiledShader compact_sh;
-                std::string compact_err;
-                if (compile_ir3_impl(fn, false, true, true, &compact_sh, &compact_err) &&
-                    compact_sh.full_reg_footprint < out_shader->full_reg_footprint) {
-                    *out_shader = std::move(compact_sh);
+        if (out_shader->uses_barrier && is_compute_like_stage(out_shader->stage)) {
+            auto eff_full_of = [](const CompiledShader& sh) noexcept -> uint32_t {
+                return std::max<uint32_t>(sh.full_reg_footprint, (sh.half_reg_footprint + 1u) / 2u);
+            };
+            if (eff_full_of(*out_shader) > 12u) {
+                if (!start_compact_barrier) {
+                    CompiledShader compact_sh;
+                    std::string compact_err;
+                    if (compile_ir3_impl(fn, false, true, true, &compact_sh, &compact_err) &&
+                        eff_full_of(compact_sh) < eff_full_of(*out_shader)) {
+                        *out_shader = std::move(compact_sh);
+                    }
+                }
+                if (eff_full_of(*out_shader) > 12u) {
+                    CompiledShader compact_sh2;
+                    std::string compact_err2;
+                    if (compile_ir3_impl(fn, false, false, true, &compact_sh2, &compact_err2) &&
+                        eff_full_of(compact_sh2) < eff_full_of(*out_shader)) {
+                        *out_shader = std::move(compact_sh2);
+                    }
+                }
+                // Before spilling to DRAM private memory on a 1024-thread barrier kernel, try
+                // compiling the pre-unroll SnapIR (without loop unrolling/LICM) in compact mode
+                // and with half-reg low reservation — often drops 13-15 reg blur kernels cleanly
+                // to <= 12 regs with ZERO DRAM spill traffic!
+                if (eff_full_of(*out_shader) > 12u) {
+                    SnapFunction fn_no_unroll_bar = fn_pre_unroll;
+                    fold_ptr_add_imm_pass(fn_no_unroll_bar);
+                    opt_snapir_pass(fn_no_unroll_bar);
+                    fuse_fma_pass(fn_no_unroll_bar);
+                    dce_pass(fn_no_unroll_bar);
+                    for (bool reserve_low : {false, true}) {
+                        CompiledShader nu_sh;
+                        std::string nu_err;
+                        if (compile_ir3_impl(fn_no_unroll_bar, false, false, true, &nu_sh, &nu_err,
+                                             reserve_low) &&
+                            eff_full_of(nu_sh) <= 12u &&
+                            nu_sh.private_mem_bytes <= out_shader->private_mem_bytes) {
+                            *out_shader = std::move(nu_sh);
+                            break;
+                        }
+                    }
+                }
+                const uint32_t cur_eff_full = eff_full_of(*out_shader);
+                // Only spill barrier kernels that are actually near the 12-reg 1024-thread cliff
+                // (e.g. QuartzCore 13-14 reg blur kernels with no pre-existing private arrays).
+                // Never forcibly spill large MPSGraph kernels (PreG13: 20 reg / 1750 insts,
+                // NNA14: 27 reg / 114 KiB private mem) — forcing them to 12 regs causes 100s+
+                // CPU compile spins and 1000+ DRAM spill ops inside inner GEMM loops!
+                const bool near_12reg_cliff =
+                    cur_eff_full > 12u && cur_eff_full <= 16u &&
+                    fn.private_mem_bytes == 0u && out_shader->private_mem_bytes == 0u &&
+                    fn.insts.size() <= 1024u &&
+                    (fn.max_work_group_size == 0u || fn.max_work_group_size > 512u);
+                if (near_12reg_cliff && fn.private_memory != PrivateMemory::Registers) {
+                    for (uint32_t target : {120u, 108u, 96u, 88u, 80u, 72u, 64u, 56u, 48u}) {
+                        SnapFunction spilled = fn;
+                        if (!spill_to_private_memory_pass(spilled, target)) continue;
+                        CompiledShader spill_sh;
+                        std::string spill_err;
+                        if (compile_ir3_impl(spilled, false, false, true, &spill_sh, &spill_err) &&
+                            eff_full_of(spill_sh) <= 12u) {
+                            *out_shader = std::move(spill_sh);
+                            break;
+                        }
+                    }
                 }
             }
-            if (out_shader->full_reg_footprint > 12u) {
-                CompiledShader compact_sh2;
-                std::string compact_err2;
-                if (compile_ir3_impl(fn, false, false, true, &compact_sh2, &compact_err2) &&
-                    compact_sh2.full_reg_footprint < out_shader->full_reg_footprint) {
-                    *out_shader = std::move(compact_sh2);
+        }
+        // FD750 occupancy-cliff recovery for heavy Fragment & Compute shaders (Liquid Glass + games):
+        // If aggressive pre-RA scheduling pushed a shader across a hardware wave-occupancy cliff
+        // (e.g. 6 waves [r<=8, hr<=16] -> 4 waves [r<=12], or 4 waves -> 2/3 waves, or T128 -> T64),
+        // retry with tight-pressure SnapIR scheduling (then unscheduled SnapIR; post-RA IR3 scheduling
+        // still runs in both!) and keep the compilation only if it strictly increases hardware waves/SP.
+        if ((out_shader->stage == ShaderStage::Fragment || is_compute_like_stage(out_shader->stage)) &&
+            out_shader->code.size() >= 128u && !start_compact_barrier) {
+            auto fd750_fiber_waves = [](const CompiledShader& sh) noexcept -> uint32_t {
+                const uint32_t eff =
+                    std::max<uint32_t>({1u, sh.full_reg_footprint, (sh.half_reg_footprint + 1u) / 2u});
+                const bool t128 = (sh.full_reg_footprint <= 24u && sh.half_reg_footprint <= 48u);
+                if (t128) {
+                    if (eff <= 3u) return 32u; // 16 x 128-fiber waves
+                    if (eff <= 4u) return 24u; // 12 x 128-fiber waves
+                    if (eff <= 6u) return 16u; // 8 x 128-fiber waves
+                    if (eff <= 8u) return 12u; // 6 x 128-fiber waves
+                    if (eff <= 12u) return 8u; // 4 x 128-fiber waves
+                    return 4u;                 // 2 x 128-fiber waves
+                }
+                return std::max<uint32_t>(1u, std::min<uint32_t>(8u, 48u / eff)); // 64-fiber waves
+            };
+            const uint32_t cur_waves = fd750_fiber_waves(*out_shader);
+            const uint32_t cur_eff = std::max<uint32_t>(
+                {1u, out_shader->full_reg_footprint, (out_shader->half_reg_footprint + 1u) / 2u});
+            const bool cur_t128 =
+                (out_shader->full_reg_footprint <= 24u && out_shader->half_reg_footprint <= 48u);
+            // Always retry when `cur_eff` is in 9..12 (highest-value 8 -> 12 wave occupancy cliff),
+            // or within 4 vec4s of the 12-vec4 / 24-vec4 cliffs; skip wasted retries only when
+            // `cur_eff` sits deep inside 17..24 (4 waves, >4 vec4s above the 12-vec4 cliff).
+            const bool near_cliff =
+                (cur_t128 && cur_eff <= 16u) ||
+                (!cur_t128 && cur_eff <= 28u && out_shader->half_reg_footprint <= 56u);
+            if (cur_waves < 12u && near_cliff) {
+                // First try tight-pressure SnapIR scheduling (retains latency hiding + stays under cliff).
+                SnapFunction fn_tight = fn;
+                schedule_snapir_pass(fn_tight, /*tight_pressure=*/true);
+                CompiledShader tight_sh;
+                std::string tight_err;
+                bool improved = false;
+                bool tight_reduced_eff = false;
+                if (compile_ir3_impl(fn_tight, /*run_sched=*/false, true, false, &tight_sh, &tight_err)) {
+                    const uint32_t tight_eff = std::max<uint32_t>(
+                        {1u, tight_sh.full_reg_footprint, (tight_sh.half_reg_footprint + 1u) / 2u});
+                    tight_reduced_eff = (tight_eff < cur_eff);
+                    if (fd750_fiber_waves(tight_sh) > cur_waves &&
+                        tight_sh.private_mem_bytes <= out_shader->private_mem_bytes &&
+                        tight_sh.code.size() <= out_shader->code.size() + out_shader->code.size() / 5u) {
+                        *out_shader = std::move(tight_sh);
+                        improved = true;
+                    }
+                }
+                // Always allow unscheduled retry for 9..12 (12-wave cliff) and <= 2 vec4s above
+                // lower cliffs, or whenever tight scheduling reduced pressure.
+                const bool very_near_cliff =
+                    (cur_t128 && cur_eff <= 14u) ||
+                    (!cur_t128 && cur_eff <= 26u);
+                if (!improved && (tight_reduced_eff || very_near_cliff)) {
+                    CompiledShader unsched_sh;
+                    std::string unsched_err;
+                    if (compile_ir3_impl(fn, /*run_sched=*/false, true, false, &unsched_sh, &unsched_err) &&
+                        fd750_fiber_waves(unsched_sh) > cur_waves &&
+                        unsched_sh.private_mem_bytes <= out_shader->private_mem_bytes &&
+                        unsched_sh.code.size() <= out_shader->code.size() + out_shader->code.size() / 5u) {
+                        *out_shader = std::move(unsched_sh);
+                    }
                 }
             }
         }
@@ -17857,6 +22473,19 @@ bool Ir3Codegen::compile(SnapFunction fn,
     }
     const bool ra_err = (err.find("register") != std::string::npos) ||
                         (err.find("48") != std::string::npos);
+    // Private memory: after the register-only tiers below, spill from `base_fn` (fn_no_unroll)
+    // so spilling never re-bloat-spills an already-unrolled loop body!
+    const auto spill_tiers = [&](const SnapFunction& base_fn, std::string* last) -> bool {
+        if (base_fn.private_memory == PrivateMemory::Registers) return false;
+        for (uint32_t target : {320u, 256u, 192u, 144u, 96u}) {
+            SnapFunction spilled = base_fn;
+            if (!spill_to_private_memory_pass(spilled, target)) continue;
+            std::string spill_err;
+            if (compile_ir3_impl(spilled, false, false, true, out_shader, &spill_err)) return true;
+            *last = spill_err + " (spilling to " + std::to_string(target) + ")";
+        }
+        return false;
+    };
     if (ra_err) {
         std::string err2;
         if (!start_compact_barrier && compile_ir3_impl(fn, false, true, true, out_shader, &err2)) {
@@ -17866,11 +22495,47 @@ bool Ir3Codegen::compile(SnapFunction fn,
         if (compile_ir3_impl(fn, false, false, true, out_shader, &err3)) {
             return true;
         }
-        if (out_error) *out_error = err3;
+        // Tier 3: reserve low r0..r23 for hr0..hr47 by packing full regs into r24..r47 first.
+        std::string err4;
+        if (compile_ir3_impl(fn, false, false, true, out_shader, &err4, true)) {
+            return true;
+        }
+        // Tier 4: skip loop unroll & LICM, keep low registers reserved for half regs.
+        SnapFunction fn_no_unroll = fn_pre_unroll;
+        fold_ptr_add_imm_pass(fn_no_unroll);
+        opt_snapir_pass(fn_no_unroll);
+        fuse_fma_pass(fn_no_unroll);
+        dce_pass(fn_no_unroll);
+        std::string err5;
+        if (compile_ir3_impl(fn_no_unroll, false, false, true, out_shader, &err5, true)) {
+            return true;
+        }
+        // Tier 5: promote pure F16 scalar ALU ops to F32 to spill into r24..r47 (100% first for
+        // load/texture-heavy shaders, then 50%/33% for massive pure-F16 shaders).
+        std::string last_err = err5;
+        for (uint32_t pct : {100u, 50u, 33u}) {
+            SnapFunction fn_prom = fn_no_unroll;
+            if (!promote_f16_alu_to_f32_pass(fn_prom, pct)) continue;
+            std::string err_p;
+            if (compile_ir3_impl(fn_prom, false, false, true, out_shader, &err_p, true)) {
+                return true;
+            }
+            last_err = err_p;
+        }
+        if (spill_tiers(fn_no_unroll, &last_err)) return true;
+        if (out_error) *out_error = last_err;
         return false;
     }
     if (out_error) *out_error = err;
     return false;
+}
+
+void Ir3Codegen::private_slots_for_test(SnapFunction& fn) {
+    private_slot_pass(fn);
+}
+
+bool Ir3Codegen::spill_for_test(SnapFunction& fn, uint32_t target) {
+    return spill_to_private_memory_pass(fn, target);
 }
 
 void Ir3Codegen::unroll_loops_for_test(SnapFunction& fn) {
@@ -17885,9 +22550,17 @@ void Ir3Codegen::licm_for_test(SnapFunction& fn) {
     licm_pass(fn);
 }
 
+void Ir3Codegen::fold_ptr_add_imm_for_test(SnapFunction& fn) {
+    fold_ptr_add_imm_pass(fn);
+}
+
 void Ir3Codegen::schedule_basic_blocks_for_test(std::vector<ir3::Insn>& code) {
     uint32_t dummy_nops = 0u;
     schedule_ir3_basic_blocks(code, &dummy_nops);
+}
+
+void Ir3Codegen::vectorize_alu_rpt_for_test(std::vector<ir3::Insn>& code) {
+    vectorize_ir3_alu_rpt(code);
 }
 
 } // namespace snapmetal::compiler

@@ -14,6 +14,7 @@ Modes:
 Run  python3 scripts/preflight.py --full  to check every input before building.
 """
 import argparse
+import concurrent.futures
 import hashlib
 import json
 import os
@@ -132,6 +133,12 @@ def main() -> None:
         action='store_true',
         help='Skip packing vpu33_4v.mbn into gpuaddon.bin',
     )
+    parser.add_argument(
+        '--framefix',
+        type=int,
+        default=1,
+        help='Default SNAPMETAL_FRAMEFIX_DEFAULT bitmask (default: 1)',
+    )
     args = parser.parse_args()
 
     workspace_root = args.workspace.resolve() if args.workspace else None
@@ -215,6 +222,21 @@ def main() -> None:
     bundle_dir = addons_root / 'NativeAdrenoMetal.bundle'
     bundle_dir.mkdir(parents=True, exist_ok=True)
 
+    # Everything that decides what a compiled shader looks like: part of the on-device cache version.
+    fp = hashlib.sha256()
+    for src in sorted([*(SNAPMETAL_ROOT / 'src/compiler').glob('*.cpp'),
+                       *(SNAPMETAL_ROOT / 'src/compiler').glob('*.inc'),
+                       SNAPMETAL_ROOT / 'src/ir3_isa.cpp',
+                       *(SNAPMETAL_ROOT / 'include/snapmetal').glob('ir3_*.hpp'),
+                       SNAPMETAL_ROOT / 'include/snapmetal/snap_ir.hpp',
+                       SNAPMETAL_ROOT / 'include/snapmetal/bitcode_air_reader.hpp',
+                       SNAPMETAL_ROOT / 'include/snapmetal/metallib_reader.hpp',
+                       SNAPMETAL_ROOT / 'include/snapmetal/dag_parser.hpp',
+                       SNAPMETAL_ROOT / 'src/runtime.cpp']):
+        fp.update(src.name.encode() + b'\0' + src.read_bytes())
+    fingerprint_flag = '-DSNAPMETAL_COMPILER_FINGERPRINT=%du' % (int(fp.hexdigest()[:8], 16) | 1)
+    print('shader cache version:', fingerprint_flag)
+
     common_flags = [
         clangxx,
         '-target', args.ios_target,
@@ -224,6 +246,8 @@ def main() -> None:
         '-std=c++20',
         '-Wall', '-Wextra', '-Werror', '-Wpedantic',
         '-DSNAPMETAL_WITH_IOKIT=1',
+        '-DSNAPMETAL_FRAMEFIX_DEFAULT=%du' % args.framefix,
+        fingerprint_flag,
         '-I' + str(SNAPMETAL_ROOT / 'include'),
     ]
 
@@ -235,25 +259,30 @@ def main() -> None:
         SNAPMETAL_ROOT / 'src/a750_context.cpp',
         SNAPMETAL_ROOT / 'src/apple8_engines.cpp',
         SNAPMETAL_ROOT / 'src/compiler/bitcode_air_reader.cpp',
+        SNAPMETAL_ROOT / 'src/compiler/dag_parser.cpp',
         SNAPMETAL_ROOT / 'src/compiler/ir3_codegen.cpp',
         SNAPMETAL_ROOT / 'src/compiler/metallib_reader.cpp',
         SNAPMETAL_ROOT / 'src/compiler/snap_ir.cpp',
         SNAPMETAL_ROOT / 'src/forensic_probe.cpp',
         SNAPMETAL_ROOT / 'src/gmem_planner.cpp',
+        SNAPMETAL_ROOT / 'src/gpu_bvh8_builder.cpp',
         SNAPMETAL_ROOT / 'src/ir3_isa.cpp',
         SNAPMETAL_ROOT / 'src/kmd_houji.cpp',
         SNAPMETAL_ROOT / 'src/m1_probe_runner.cpp',
         SNAPMETAL_ROOT / 'src/pm4_encoder.cpp',
         SNAPMETAL_ROOT / 'src/runtime.cpp',
     ]
-    core_objs = []
-    for src in core_srcs:
-        obj = obj_dir / (src.stem + '.o')
-        subprocess.run([*common_flags, '-fPIC', '-c', str(src), '-o', str(obj)], check=True, env=env)
-        core_objs.append(str(obj))
-
+    core_objs = [str(obj_dir / (src.stem + '.o')) for src in core_srcs]
     mm_obj = obj_dir / 'snapmetal_metal_bundle.o'
-    subprocess.run([
+    compile_jobs = [
+        [
+            *common_flags,
+            *(['-O1'] if src.name == 'ir3_codegen.cpp' else []),
+            '-fPIC', '-c', str(src), '-o', str(obj_dir / (src.stem + '.o')),
+        ]
+        for src in core_srcs
+    ]
+    compile_jobs.append([
         clangxx,
         '-target', args.ios_target,
         '-isysroot', sdk,
@@ -264,13 +293,16 @@ def main() -> None:
         '-Wprotocol', '-Wmethod-signatures', '-Woverriding-method-mismatch',
         '-Wno-deprecated-declarations',
         '-DSNAPMETAL_WITH_IOKIT=1',
+        fingerprint_flag,
         '-I' + str(SNAPMETAL_ROOT / 'include'),
         '-I' + str(SNAPMETAL_ROOT / 'src/ios'),
         '-fobjc-arc',
         '-x', 'objective-c++',
         '-c', str(SNAPMETAL_ROOT / 'src/ios/snapmetal_metal_bundle.mm'),
         '-o', str(mm_obj),
-    ], check=True, env=env)
+    ])
+    with concurrent.futures.ThreadPoolExecutor(max_workers=min(8, os.cpu_count() or 4)) as ex:
+        list(ex.map(lambda cmd: subprocess.run(cmd, check=True, env=env), compile_jobs))
 
     display_bundle_obj = obj_dir / 'houji_display_hooks_bundle.o'
     subprocess.run([

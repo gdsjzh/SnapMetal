@@ -1,23 +1,97 @@
 #include "snapmetal/a750_context.hpp"
 #include "snapmetal/a750_regs.hpp"
+#include <cstdlib>
 
 namespace snapmetal::a750 {
 
-bool A750Context::emit_preamble(Pm4Stream& stream, const kmd::AbiDeviceInfo& info) noexcept {
+namespace {
+
+/// Returns true for Adreno A750 BR-only registers (`RB_*`, `SP_PS_*`, `SP_RENDER_CNTL`,
+/// `SP_WINDOW_OFFSET`, `TPL1_*`) that must NEVER be emitted on `CpThread::Bv` or `CpThread::Both`.
+constexpr bool is_br_only_preamble_reg(uint16_t r) noexcept {
+    return (r >= 0x8800u && r <= 0x8fffu) ||
+           (r >= 0xa980u && r <= 0xaa0fu) ||
+           (r >= 0xab03u && r <= 0xab05u) ||
+           (r == regs::kSpWindowOffset) ||
+           (r >= 0xb000u && r <= 0xbfffu);
+}
+
+} // namespace
+
+bool A750Context::emit_preamble(Pm4Stream& stream,
+                                const kmd::AbiDeviceInfo& info,
+                                bool concurrent_binning,
+                                bool stay_on_both) noexcept {
     (void)info;
+    (void)stay_on_both;
     // XNU kernel `HoujiAdrenoA750InitNative` already programs and write-locks
     // UCHE_TRAP_BASE / WRITE_THRU_BASE / GMEM_RANGE_{MIN,MAX} (`0x0e07..0x0e0f`)
     // via CP_PROTECT; writing them from user-mode triggers CP_PROTECT_ERROR.
-    // KMD ring prologue enters user IBs with THREAD=BOTH + IFPC marker; synchronize BR/BV
-    // (`SYNC_THREADS=1`) when transitioning to BR-only direct/sysmem execution.
+    // KMD ring prologue enters user IBs with THREAD=BOTH + IFPC marker:
+    // - When `concurrent_binning` is true, initialize ONLY BV+BR-shared state on CpThread::Both
+    //   (reset BV/BR counters with BR_OFFSET=2, LRZ/UCHE invalidate, non-RB/non-PS/non-TPL1 regs),
+    //   then transition to CpThread::Br (cb_dis=false) and emit ALL BR-only registers (`RB_*`,
+    //   `SP_PS_*`, `TPL1_*`, CCU invalidates) strictly on BR (v85 P0: zero illegal BV writes!).
+    // - When `concurrent_binning` is false, synchronize and switch to BR-only with `cb_dis = true`.
+    if (concurrent_binning) {
+        if (!stream.emit_thread_control(CpThread::Both, true, false) ||
+            !stream.emit_bv_br_count_ops(PipeCountOp::ClearBvBr) ||
+            !stream.emit_bv_br_count_ops(PipeCountOp::SetBrOffset, 2u) ||
+            !stream.emit_event_write7(A7xxEvent::LrzCacheInvalidate) ||
+            !stream.emit_event_write7(A7xxEvent::CacheInvalidate7) ||
+            !stream.emit_wait_for_idle() ||
+            !stream.emit_reg(regs::kSpUpdateCntl, 0x00000001u)) {
+            return false;
+        }
+        for (const auto& pair : regs::kFd750RawMagicRegs) {
+            if (is_br_only_preamble_reg(pair.reg)) continue;
+            if (!stream.emit_reg(pair.reg, pair.value)) {
+                return false;
+            }
+        }
+        if (!stream.emit_reg(regs::kSpNcModeCntl2, 0x00000000u) ||
+            !stream.emit_reg(regs::kSpPerfctrShaderMask, 0x0000003fu) ||
+            !stream.emit_reg(regs::kSpGfxUsize, 0x00000000u) ||
+            !stream.emit_reg(regs::kVpcLbModeCntl, 0x00000000u) ||
+            !stream.emit_reg(regs::kPcContextSwitchGfxPreemptionMode, 0x00000000u) ||
+            !stream.emit_wait_for_idle() ||
+            !stream.emit_thread_control(CpThread::Br, false, false)) {
+            return false;
+        }
+        // Strictly on PIPE_BR: emit CCU/RB/SP_PS/TPL1 initialization registers.
+        if (!stream.emit_reg(regs::kRbCcuCntl, 0u) ||
+            !stream.emit_event_write7(A7xxEvent::CcuInvalidateColor) ||
+            !stream.emit_event_write7(A7xxEvent::CcuInvalidateDepth) ||
+            !stream.emit_reg(regs::kSpUpdateCntl, 0x01fffeffu)) {
+            return false;
+        }
+        for (const auto& pair : regs::kFd750RawMagicRegs) {
+            if (!is_br_only_preamble_reg(pair.reg)) continue;
+            if (!stream.emit_reg(pair.reg, pair.value)) {
+                return false;
+            }
+        }
+        if (!stream.emit_reg(regs::kRbDbgEcoCntl, 0x00000001u) ||
+            !stream.emit_reg(regs::kRbRbpCntl, 0x00000000u) ||
+            !stream.emit_reg(regs::kRbUnknown8E09, 0x00000007u) ||
+            !stream.emit_reg(regs::kRbA2dDestBufferArrayPitch, 0x00000000u) ||
+            !stream.emit_reg(regs::kSpUnknownA9A8, 0x00000000u) ||
+            !stream.emit_reg(regs::kRbUnknown8818, 0x00000000u) ||
+            !stream.emit_reg(regs::kRbAlphaTestCntl, 0x00000000u) ||
+            !stream.emit_reg(regs::kSpPsCntl0, 0x00000000u) ||
+            !stream.emit_wait_for_idle()) {
+            return false;
+        }
+        return true;
+    }
+
     if (!stream.emit_thread_control(CpThread::Br, true, true) ||
         !stream.emit_reg(regs::kRbCcuCntl, 0u) ||
         !stream.emit_event_write7(A7xxEvent::CcuInvalidateColor) ||
         !stream.emit_event_write7(A7xxEvent::CcuInvalidateDepth) ||
         !stream.emit_event_write7(A7xxEvent::CacheInvalidate7) ||
         !stream.emit_wait_for_idle() ||
-        !stream.emit_reg(regs::kSpUpdateCntl, 0x01fffeffu) ||
-        !stream.emit_wait_for_idle()) {
+        !stream.emit_reg(regs::kSpUpdateCntl, 0x01fffeffu)) {
         return false;
     }
 
@@ -72,8 +146,9 @@ bool A750Context::emit_a2d_solid_fill(Pm4Stream& stream,
         desc.ubwc && desc.tile_mode == TileMode::Tile3 &&
         desc.flag_iova != 0ull && (desc.flag_iova & 63ull) == 0ull &&
         desc.flag_pitch_bytes >= 64u && (desc.flag_pitch_bytes & 63u) == 0u;
-    const uint32_t swap = use_ubwc ? static_cast<uint32_t>(ColorSwap::Wzyx)
-                                   : (static_cast<uint32_t>(desc.swap) & 0x3u);
+    const uint32_t swap = (desc.tile_mode != TileMode::Linear)
+                              ? static_cast<uint32_t>(ColorSwap::Wzyx)
+                              : (static_cast<uint32_t>(desc.swap) & 0x3u);
 
     const bool is_tiled_ds = (desc.tile_mode == TileMode::Tile3);
 
@@ -131,7 +206,7 @@ bool A750Context::emit_a2d_solid_fill(Pm4Stream& stream,
     const uint32_t br_xy = ((desc.height - 1u) << 16) | (desc.width - 1u);
     const uint32_t flag_pitch_reg =
         use_ubwc ? (((desc.flag_pitch_bytes >> 6u) & 0x7ffu) |
-                    (((desc.flag_array_pitch_bytes >> 9u) & 0x3ffffu) << 11u))
+                    (((desc.flag_array_pitch_bytes >> 7u) & 0x3ffffu) << 11u))
                  : 0u;
 
     if (!stream.emit_reg(regs::kRbA2dPixelCntl, 0x00000000u) ||
@@ -187,10 +262,14 @@ bool A750Context::emit_compute_dispatch(Pm4Stream& stream,
             return false;
         }
     }
-    if (!stream.emit_reg(regs::kSpModeCntl, 2u << 1u) ||            // ISAMMODE_GL
-        !stream.emit_reg(regs::kTpl1ModeCntl, 2u | (1u << 7u)) ||   // ISAMMODE_GL | DESTDATATYPEOVERRIDE
-        !stream.emit_reg(regs::kSpUpdateCntl, 0x0001fe60u) ||       // CS_STATE | CS_UAV | CS_BINDLESS
-        !stream.emit_reg(regs::kSpPsWaveCntl, 0u)) {
+    if (!desc.same_pipeline_as_prev) {
+        if (!stream.emit_reg(regs::kSpModeCntl, 2u << 1u) ||            // ISAMMODE_GL
+            !stream.emit_reg(regs::kTpl1ModeCntl, 2u | (1u << 7u)) ||   // ISAMMODE_GL | DESTDATATYPEOVERRIDE
+            !stream.emit_reg(regs::kSpUpdateCntl, 0x0001fe60u) ||       // CS_STATE | CS_UAV | CS_BINDLESS
+            !stream.emit_reg(regs::kSpPsWaveCntl, 0u)) {
+            return false;
+        }
+    } else if (!stream.emit_reg(regs::kSpUpdateCntl, 0x0001fe60u)) {
         return false;
     }
 
@@ -209,11 +288,12 @@ bool A750Context::emit_compute_dispatch(Pm4Stream& stream,
         (desc.round_robin_mode ? (1u << 22) : 0u) |
         (desc.has_early_preamble ? (1u << 23) : 0u) |
         (desc.merged_regs ? (1u << 31) : 0u);
-    const uint32_t ntex_samp = std::max(desc.tex_count, desc.sampler_count);
-    const uint32_t nsamp = (ntex_samp > 0u) ? std::min(ntex_samp, 31u) : 0u;
+    const bool any_ts = (desc.tex_count > 0u || desc.sampler_count > 0u);
+    const uint32_t ntex = any_ts ? std::min<uint32_t>(std::max<uint32_t>(1u, desc.tex_count), 128u) : 0u;
+    const uint32_t nsamp = any_ts ? std::min<uint32_t>(std::max<uint32_t>(1u, desc.sampler_count), 16u) : 0u;
     const uint32_t nuav = std::min<uint32_t>(desc.uav_count, 64u);
     uint32_t sp_cs_config =
-        (1u << 8) /* ENABLED */ | ((ntex_samp & 0xffu) << 9u) | ((nsamp & 0x1fu) << 17u) |
+        (1u << 8) /* ENABLED */ | ((ntex & 0xffu) << 9u) | ((nsamp & 0x1fu) << 17u) |
         ((nuav & 0x7fu) << 22u);
     if (desc.uses_bindless_tex)  sp_cs_config |= (1u << 0u);
     if (desc.uses_bindless_samp) sp_cs_config |= (1u << 1u);
@@ -266,30 +346,35 @@ bool A750Context::emit_compute_dispatch(Pm4Stream& stream,
 
     // Program all SP_CS_* registers (including CONFIG, CONST_CONFIG, TSIZE, and descriptor bases)
     // BEFORE CP_LOAD_STATE6_FRAG packets (matching Mesa fd6_compute.cc / A7XX state ordering).
-    if (!stream.emit_reg(regs::kSpCsCntl0, sp_cs_cntl_0) ||
-        !stream.emit_reg(regs::kSpCsCntl1, sp_cs_cntl_1) ||
-        !stream.emit_reg(regs::kSpCsBooleanCfMask, 0u) ||
-        !stream.emit_reg(regs::kSpCsProgramCounterOffset, 0u) ||
-        !stream.emit_reg64(regs::kSpCsBaseLo, desc.shader_iova) ||
-        !stream.emit_reg(regs::kSpCsPvtMemParam, 0u) ||
-        !stream.emit_reg64(regs::kSpCsPvtMemBaseLo, desc.pvt_mem_gpu_va) ||
-        !stream.emit_reg(regs::kSpCsPvtMemSize, 0u) ||
-        !stream.emit_reg(regs::kSpCsTsize, ntex_samp) ||
-        !stream.emit_reg(regs::kSpCsConfig, sp_cs_config) ||
-        !stream.emit_reg(regs::kSpCsInstrSize, desc.shader_instrlen) ||
-        !stream.emit_reg(regs::kSpCsPvtMemStackOffset, 0u) ||
-        !stream.emit_reg(regs::kSpCsHysteresis, 0u) ||
-        !stream.emit_reg(regs::kSpCsVgsCntl, 0u) ||
-        !stream.emit_reg(regs::kSpCsConstConfig, sp_cs_const_config) ||
-        !stream.emit_reg(regs::kSpCsUsize, nuav) ||
-        !stream.emit_reg(regs::kSpCsWieCntl0, wie_cntl_0) ||
-        !stream.emit_reg(regs::kSpCsWieCntl1, wie_cntl_1) ||
-        !stream.emit_reg(regs::kSpCsWgeCntl, wge_cntl)) {
-        return false;
-    }
-    if (desc.border_color_gpu_va != 0u &&
-        !stream.emit_reg64(regs::kTpl1CsBorderColorBaseLo, desc.border_color_gpu_va)) {
-        return false;
+    // When `same_pipeline_as_prev` is set, the caller proved all invariant CS pipeline regs
+    // (shader VA/len, footprints, shared mem, constlen, ntex/nsamp/nuav, local dims, border/pvt)
+    // match the immediately preceding dispatch in this compute encoder with no intervening reset.
+    if (!desc.same_pipeline_as_prev) {
+        if (!stream.emit_reg(regs::kSpCsCntl0, sp_cs_cntl_0) ||
+            !stream.emit_reg(regs::kSpCsCntl1, sp_cs_cntl_1) ||
+            !stream.emit_reg(regs::kSpCsBooleanCfMask, 0u) ||
+            !stream.emit_reg(regs::kSpCsProgramCounterOffset, 0u) ||
+            !stream.emit_reg64(regs::kSpCsBaseLo, desc.shader_iova) ||
+            !stream.emit_reg(regs::kSpCsPvtMemParam, 0u) ||
+            !stream.emit_reg64(regs::kSpCsPvtMemBaseLo, desc.pvt_mem_gpu_va) ||
+            !stream.emit_reg(regs::kSpCsPvtMemSize, 0u) ||
+            !stream.emit_reg(regs::kSpCsTsize, ntex) ||
+            !stream.emit_reg(regs::kSpCsConfig, sp_cs_config) ||
+            !stream.emit_reg(regs::kSpCsInstrSize, desc.shader_instrlen) ||
+            !stream.emit_reg(regs::kSpCsPvtMemStackOffset, 0u) ||
+            !stream.emit_reg(regs::kSpCsHysteresis, 0u) ||
+            !stream.emit_reg(regs::kSpCsVgsCntl, 0u) ||
+            !stream.emit_reg(regs::kSpCsConstConfig, sp_cs_const_config) ||
+            !stream.emit_reg(regs::kSpCsUsize, nuav) ||
+            !stream.emit_reg(regs::kSpCsWieCntl0, wie_cntl_0) ||
+            !stream.emit_reg(regs::kSpCsWieCntl1, wie_cntl_1) ||
+            !stream.emit_reg(regs::kSpCsWgeCntl, wge_cntl)) {
+            return false;
+        }
+        if (desc.border_color_gpu_va != 0u &&
+            !stream.emit_reg64(regs::kTpl1CsBorderColorBaseLo, desc.border_color_gpu_va)) {
+            return false;
+        }
     }
     if (desc.samp_descs_gpu_va != 0u &&
         !stream.emit_reg64(regs::kSpCsSamplerBaseLo, desc.samp_descs_gpu_va)) {
@@ -386,10 +471,10 @@ bool A750Context::emit_compute_dispatch(Pm4Stream& stream,
             return false;
         }
     }
-    if (ntex_samp > 0u && desc.tex_descs_gpu_va != 0u) {
+    if (ntex > 0u && desc.tex_descs_gpu_va != 0u) {
         if (!stream.emit_pkt7(Pm4Opcode::CP_LOAD_STATE6_FRAG, 3u) ||
             !stream.emit_raw((1u << 14u) /* ST6_CONSTANTS */ | (2u << 16u) /* SS6_INDIRECT */ |
-                             (5u << 18u) /* SB6_CS_TEX */ | ((ntex_samp & 0x3ffu) << 22u)) ||
+                             (5u << 18u) /* SB6_CS_TEX */ | ((ntex & 0x3ffu) << 22u)) ||
             !stream.emit_u64(desc.tex_descs_gpu_va)) {
             return false;
         }
@@ -426,9 +511,18 @@ bool A750Context::emit_compute_dispatch(Pm4Stream& stream,
     }
 
     if (desc.uses_hw_rt) {
-        // Adreno 750 requires MODE = 0 (0x200 = kCpMarkerShaderUsesRt) right before CS dispatch.
-        if (!stream.emit_set_marker_flags(static_cast<RenderMode>(0u), kCpMarkerShaderUsesRt)) {
-            return false;
+        const char* rm = std::getenv("SNAPMETAL_RT_MARKER");
+        if (rm && rm[0] == '0' && rm[1] == '\0') {
+            // Diagnostic skip: omit RT marker to isolate silicon behavior.
+        } else if (rm && rm[0] == '2' && rm[1] == '\0') {
+            if (!stream.emit_set_marker_flags(RenderMode::RM6_COMPUTE, kCpMarkerShaderUsesRt)) {
+                return false;
+            }
+        } else {
+            // Adreno 750 requires MODE = 0 (0x200 = kCpMarkerShaderUsesRt) right before CS dispatch.
+            if (!stream.emit_set_marker_flags(static_cast<RenderMode>(0u), kCpMarkerShaderUsesRt)) {
+                return false;
+            }
         }
     }
 

@@ -24,6 +24,8 @@ inline constexpr uint32_t kScanoutMemoryType = 0x5343u;
 inline constexpr uint32_t kScanoutMapOptions = 0x00000101u; // kIOMapAnywhere | kIOMapInhibitCache
 inline constexpr uint32_t kMetadataBytes = 64u;
 inline constexpr uint32_t kNoteWords = 30u;
+inline constexpr uint32_t kNoteKindStutter = 3u;
+inline constexpr uint32_t kNoteCountStutter = 14u;
 
 enum Method : uint32_t {
     kMethodQuery = 1,
@@ -129,6 +131,24 @@ struct AbiStatus {
     uint64_t faults = 0;
     uint64_t suspends = 0;
 };
+
+struct GpuPoolStatus {
+    uint32_t total_mib = 0;
+    uint32_t free_mib = 0;
+    bool memory_pressure = false;
+};
+
+[[nodiscard]] inline GpuPoolStatus decode_pool_status_from_abi(
+    uint32_t device_info_reserved,
+    uint32_t params_flags) noexcept {
+    GpuPoolStatus st{};
+    if (device_info_reserved != 0u) {
+        st.total_mib = device_info_reserved >> 16u;
+        st.free_mib = device_info_reserved & 0xffffu;
+    }
+    st.memory_pressure = (params_flags & kParamsMemoryPressure) != 0u;
+    return st;
+}
 
 struct AbiMetadata {
     uint64_t handle = 0;
@@ -256,8 +276,29 @@ public:
         (void)background;
         return true;
     }
+    virtual bool note(const AbiNote& req) {
+        (void)req;
+        return false;
+    }
     [[nodiscard]] virtual int32_t last_status() const noexcept { return 0; }
+    [[nodiscard]] virtual GpuPoolStatus read_pool_status() const noexcept { return {}; }
 };
+
+/// Returns unified-clock monotonic ticks (`mach_absolute_time()` on Darwin, ns steady_clock on host).
+[[nodiscard]] uint64_t mach_now_ticks() noexcept;
+
+/// Encodes and emits a `NativeAdrenoNoteStutter` (`kind=3`, `count=14`) event on `kmd`.
+bool send_stutter_event(KmdTransport* kmd,
+                        uint64_t ts_mach,
+                        uint32_t dur_us,
+                        uint32_t a,
+                        uint32_t b,
+                        uint32_t c,
+                        uint32_t d,
+                        uint8_t layer,
+                        uint8_t ev,
+                        uint8_t flags,
+                        const char* tag) noexcept;
 
 /// Host-side deterministic Adreno 750 mock KMD transport implementing ABI v2 validation
 /// and CP_MEM_WRITE PM4 execution into CPU-mapped BO memory.
@@ -279,14 +320,47 @@ public:
     bool submit(const AbiSubmit& req, AbiSubmitReply* out) override;
     bool wait_fence(const AbiWaitFence& req) override;
     bool get_timestamp(AbiTimestamp* out) override;
+    bool note(const AbiNote& req) override;
+    [[nodiscard]] GpuPoolStatus read_pool_status() const noexcept override;
+    [[nodiscard]] std::vector<AbiNote> mock_notes() const {
+        std::lock_guard<std::mutex> lock(mock_mu_);
+        return notes_;
+    }
+    void set_mock_pool_status(uint32_t total_mib,
+                              uint32_t free_mib,
+                              bool pressure = false) noexcept;
 
     [[nodiscard]] uint64_t submitted_batches() const noexcept {
         std::lock_guard<std::mutex> lock(mock_mu_);
         return submitted_batches_;
     }
+    /// CPU views handed out and not unmapped: how many, and the address space they stand for.
+    [[nodiscard]] uint64_t mock_live_cpu_views() const noexcept {
+        std::lock_guard<std::mutex> lock(mock_mu_);
+        uint64_t n = 0u;
+        for (const auto& kv : bos_) n += (kv.second.cpu_token != 0u) ? 1u : 0u;
+        return n;
+    }
+    [[nodiscard]] uint64_t mock_live_cpu_view_bytes() const noexcept {
+        std::lock_guard<std::mutex> lock(mock_mu_);
+        uint64_t n = 0u;
+        for (const auto& kv : bos_) n += (kv.second.cpu_token != 0u) ? kv.second.bytes : 0u;
+        return n;
+    }
+    [[nodiscard]] uint64_t mock_live_bos() const noexcept {
+        std::lock_guard<std::mutex> lock(mock_mu_);
+        return bos_.size();
+    }
+    /// Fault injection: the next views are reported as not Normal memory, or cannot be made.
+    void set_mock_cpu_map_normal(bool normal) noexcept { mock_cpu_map_normal_ = normal; }
+    void set_mock_cpu_map_fail(bool fail) noexcept { mock_cpu_map_fail_ = fail; }
+    [[nodiscard]] bool last_bo_cpu_map_normal() const noexcept override { return mock_cpu_map_normal_; }
     [[nodiscard]] uint64_t last_fence() const noexcept {
         std::lock_guard<std::mutex> lock(mock_mu_);
         return next_fence_ - 1u;
+    }
+    bool mock_read_gpu_va(uint64_t iova, void* out_buf, size_t bytes) const {
+        return read_gpu_va(iova, out_buf, bytes);
     }
 
 private:
@@ -301,6 +375,7 @@ private:
     bool write_gpu_va(uint64_t iova, const uint32_t* words, size_t dword_count);
     bool read_gpu_va(uint64_t iova, void* out_buf, size_t bytes) const;
     bool write_gpu_va_bytes(uint64_t iova, const void* src_buf, size_t bytes);
+    mutable std::vector<AbiNote> notes_;
     void simulate_a2d_blit(const std::unordered_map<uint16_t, uint32_t>& regs);
     void simulate_compute_dispatch(const std::unordered_map<uint16_t, uint32_t>& regs,
                                    const std::vector<uint32_t>& const_ram);
@@ -311,6 +386,9 @@ private:
     uint64_t next_fence_ = 1u;
     uint64_t timestamp_ticks_ = 1000u;
     uint64_t submitted_batches_ = 0;
+    GpuPoolStatus mock_pool_status_{};
+    std::atomic<bool> mock_cpu_map_normal_{true};
+    std::atomic<bool> mock_cpu_map_fail_{false};
     std::unordered_map<uint64_t, BoEntry> bos_;
 };
 

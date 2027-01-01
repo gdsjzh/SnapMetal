@@ -209,7 +209,11 @@ GmemPlan GmemPlanner::plan(const RenderPassConfig& cfg, uint32_t total_gmem_byte
         //   0x2ac000..0x2b8000: CCU Color Cache (EIGHTH = 3, 6 * 0x2000 = 0xc000)
         //   0x24c000..0x2ac000: CCU Depth Cache (QUARTER = 2, 6 * 0x10000 = 0x60000)
         // Note: A7XX DEPTH_CACHE_SIZE has no "disabled" encoding (0=FULL 0x180000, 3=THREE_QUARTER
-        // 0x120000), so QUARTER at 0x24c000 is always reserved above usable attachment GMEM.
+        // 0x120000), and emit_begin_render_pass_gmem() always programs DEPTH_CACHE_SIZE=QUARTER
+        // at 0x24c000..0x2ac000. Reclaiming 0x24c000..0x2ac000 for color attachments overlaps the
+        // hardware-active CCU Depth Cache by up to 300 KiB and triggered live RBBM_GPC_ERROR
+        // (rbbm=0x80) on v79. Always keep usable_gmem strictly disjoint from CCU Depth Cache.
+        (void)cfg.reclaim_depth_cache;
         ccu_color_off = 0x2ac000u;
         ccu_depth_off = 0x24c000u;
         usable_gmem = 0x24c000u;
@@ -257,7 +261,7 @@ GmemPlan GmemPlanner::plan(const RenderPassConfig& cfg, uint32_t total_gmem_byte
     const uint32_t th = cfg.tile_h;
 
     GmemPlan best{};
-    uint32_t best_bins = UINT32_MAX;
+    uint64_t best_score = UINT64_MAX;
     uint32_t best_area = 0;
 
     for (uint32_t bw = bw_step; bw <= max_bin_w; bw += bw_step) {
@@ -270,12 +274,36 @@ GmemPlan GmemPlanner::plan(const RenderPassConfig& cfg, uint32_t total_gmem_byte
             }
             const uint32_t bins = cand.num_bins_x * cand.num_bins_y;
             const uint32_t area = bw * bh;
-            // Minimize total number of bins first; break ties by full-width strips and larger tile area.
-            if (bins < best_bins ||
-                (bins == best_bins && bw > best.bin_w) ||
-                (bins == best_bins && bw == best.bin_w && area > best_area)) {
+            // v85 (P1): Cost model balancing total bin count, tile aspect ratio, and bottom-strip
+            // shadow bounce height (100 units = 1 equivalent bin):
+            // - Rejects 1:7 skinny vertical strips (e.g. 96x672 on Maps 4x MSAA D32F+S8, which
+            //   caused 13 horizontal bin columns and a 654-row = 24.5% bottom shadow bounce) in
+            //   favor of balanced tiles (288x224 = 5x12, 1.29:1 aspect, 206-row bottom strip).
+            // - Preserves full-width horizontal strips (num_bins_x == 1, e.g. backboardd 1248x480
+            //   = 6 bins) and compact 2-column layouts (e.g. 672x288 = 20 bins).
+            uint64_t score = static_cast<uint64_t>(bins) * 100ull;
+            if (cand.num_bins_x > 1u) {
+                if (cfg.target_width >= 600u && bw < 192u) {
+                    score += static_cast<uint64_t>(bins) * 35ull;
+                }
+                if (bh > 2u * bw) {
+                    const uint32_t excess_x100 = (bh * 100u) / bw - 200u;
+                    score += (static_cast<uint64_t>(bins) * excess_x100) / 10ull;
+                } else if (bw > 3u * bh) {
+                    const uint32_t excess_x100 = (bw * 100u) / bh - 300u;
+                    score += (static_cast<uint64_t>(bins) * excess_x100) / 20ull;
+                }
+            }
+            if (cand.num_bins_y > 1u && (cfg.target_height & 31u) != 0u) {
+                const uint32_t rem = cfg.target_height % bh;
+                const uint32_t bottom_h = (rem == 0u) ? bh : rem;
+                score += (static_cast<uint64_t>(bottom_h) * 2000ull) / cfg.target_height;
+            }
+            if (score < best_score ||
+                (score == best_score && bw > best.bin_w) ||
+                (score == best_score && bw == best.bin_w && area > best_area)) {
                 best = cand;
-                best_bins = bins;
+                best_score = score;
                 best_area = area;
             }
         }
@@ -339,11 +367,11 @@ bool GmemPlanner::should_use_gmem(const GmemPlan& plan, const FlexRenderHint& hi
     const uint32_t bins = plan.num_bins_x * plan.num_bins_y;
     if (hint.has_fb_fetch || hint.has_rog) {
         // Without hardware VSC binning (`want_vsc=false`), direct bin replay over > 6 bins
-        // (or >= 6 bins with very few draws < 3) multiplies unresolve/resolve overhead;
-        // for 6-bin full-screen targets (1200x2670) with >= 3 fb_fetch draws, on-chip GMEM
+        // (or 6 bins with > 24 unculled draws or < 3 draws) multiplies unresolve/replay cost;
+        // for 6-bin full-screen targets (1200x2670) with 3..24 fb_fetch draws, on-chip GMEM
         // avoids expensive Sysmem DRAM fb_fetch barriers (`SF/d4..15` took 5.5-14.5 ms!).
         if (!hint.want_vsc &&
-            (bins > 6u || (bins == 6u && (hint.draw_count < 3u || hint.draw_count > 12u)))) {
+            (bins > 6u || (bins == 6u && (hint.draw_count < 3u || hint.draw_count > 24u)))) {
             return false;
         }
         return true;
@@ -370,6 +398,10 @@ bool GmemPlanner::should_use_gmem(const GmemPlan& plan, const FlexRenderHint& hi
     //   enter on-chip GMEM at draw_count >= 6!
     if (hint.draw_count == 0u) return false;
     if (hint.any_load) {
+        if (hint.target_bytes >= (8ull * 1024ull * 1024ull) &&
+            hint.want_vsc && hint.draw_count >= 4u && bins <= 24u) {
+            return true;
+        }
         if (hint.target_bytes >= (4ull * 1024ull * 1024ull) &&
             hint.draw_count >= 8u && bins <= 16u) {
             return true;
@@ -380,13 +412,17 @@ bool GmemPlanner::should_use_gmem(const GmemPlan& plan, const FlexRenderHint& hi
         !hint.has_depth_or_stencil && hint.active_color_count < 2u && hint.draw_count < 16u) {
         return false;
     }
-    // With VSC + LRZ + Concurrent Resolve, multi-MRT and depth passes up to 24-32 bins
-    // stay fast on-chip in GMEM instead of thrashing Sysmem DRAM!
-    if (hint.has_depth_or_stencil && hint.draw_count >= 6u && bins <= 32u) return true;
-    if (hint.any_dontcare_store && hint.draw_count >= 4u && bins <= 24u) return true;
-    if (hint.active_color_count >= 2u && hint.draw_count >= 6u && bins <= 24u) return true;
+    // With VSC + LRZ + Concurrent Resolve, multi-MRT, depth, and DontCare passes up to 24-32 bins
+    // stay fast on-chip in GMEM from >= 2 draws (keeping 1-draw color-only Clear/DontCare in Sysmem).
+    if (hint.has_depth_or_stencil && hint.draw_count >= 2u && bins <= 32u) return true;
+    if (hint.any_dontcare_store && hint.draw_count >= 2u && bins <= 24u) return true;
+    if (hint.active_color_count >= 2u && hint.draw_count >= 2u && bins <= 24u) return true;
+    if (hint.target_bytes >= (8ull * 1024ull * 1024ull) &&
+        hint.draw_count >= 3u && bins <= 12u) {
+        return true;
+    }
     if (hint.target_bytes >= (4ull * 1024ull * 1024ull) &&
-        hint.draw_count >= 6u && bins <= 24u) {
+        hint.draw_count >= 4u && bins <= 24u) {
         return true;
     }
     if (hint.draw_count >= 16u && bins <= 16u) return true;

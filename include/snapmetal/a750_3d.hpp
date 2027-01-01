@@ -114,6 +114,7 @@ enum class PrimitiveTopology : uint8_t {
     LineList = 2,
     LineStrip = 3,
     TriangleList = 4,
+    TriangleFan = 5,
     TriangleStrip = 6,
 };
 
@@ -343,6 +344,16 @@ struct ColorAttachmentTarget {
     uint32_t edge_shadow_pitch_bytes = 0;
     uint32_t edge_shadow_array_pitch_bytes = 0;
     bool edge_on_resolve = false;
+    /// Vertical bottom-strip split (`bottom_y0 = height & ~31u`): when non-zero and
+    /// `y0 < resolve_y_limit <= y1`, the direct store resolves `[y0, resolve_y_limit)` zero-copy
+    /// and ONLY rows `[resolve_y_limit, y1]` bounce into `bottom_shadow_va` (with
+    /// `bottom_shadow_y_offset` subtracted while keeping `RB_RESOLVE_WINDOW_OFFSET.y = y0 - y_shift`).
+    uint32_t resolve_y_limit = 0;
+    uint64_t bottom_shadow_va = 0;
+    uint32_t bottom_shadow_pitch_bytes = 0;
+    uint32_t bottom_shadow_array_pitch_bytes = 0;
+    uint32_t bottom_shadow_y_offset = 0;
+    bool bottom_on_resolve = false;
 };
 
 struct DepthAttachmentTarget {
@@ -360,6 +371,15 @@ struct DepthAttachmentTarget {
     uint32_t resolve_pitch_bytes = 0;
     uint32_t resolve_array_pitch_bytes = 0;
     TileMode resolve_tile_mode = TileMode::Tile3;
+    /// Optional Adreno A750 UBWC 4.0 flag buffer for Private 2D Depth32Float / Depth16Unorm attachments.
+    bool ubwc = false;
+    uint64_t flag_gpu_va = 0;
+    uint32_t flag_pitch_bytes = 0;
+    uint32_t flag_array_pitch_bytes = 0;
+    bool resolve_ubwc = false;
+    uint64_t resolve_flag_gpu_va = 0;
+    uint32_t resolve_flag_pitch_bytes = 0;
+    uint32_t resolve_flag_array_pitch_bytes = 0;
 };
 
 struct StencilAttachmentTarget {
@@ -385,7 +405,7 @@ struct LrzBufferLayout {
     uint32_t height_blocks = 0;  ///< LRZ blocks in Y (8px/block for 1x MSAA)
     uint32_t pitch_bytes = 0;    ///< 64-byte aligned pitch (`width_blocks * 2`)
     uint64_t buffer_bytes = 0;   ///< 4 KiB-aligned LRZ buffer size
-    uint64_t fast_clear_bytes = 1024u; ///< 1 KiB LRZ fast-clear RAM
+    uint64_t fast_clear_bytes = 0x1800u; ///< A7XX 0x1800B fd_lrzfc_layout fast-clear + metadata
 };
 
 /// Active per-pass hardware LRZ state passed into VSC binning & GMEM render encoders.
@@ -393,10 +413,16 @@ struct LrzBufferDesc {
     bool enabled = false;
     bool direction_greater = false; ///< false = LESS/LEQUAL, true = GREATER/GEQUAL
     bool enable_write_in_binning = true;
+    bool fc_enable = true;          ///< Enables A7XX GRAS_LRZ_CNTL2.FC_ENABLE (bit 1)
+    bool reused_from_prev = false;  ///< True when reusing prior pass's LRZ pyramid (LoadAction::Load)
+    float clear_depth = 1.0f;       ///< Depth clear value for GRAS_LRZ_DEPTH_CLEAR (0x8111)
     uint64_t buffer_gpu_va = 0;     ///< 256-byte aligned LRZ depth buffer GPU VA
-    uint32_t pitch_bytes = 0;       ///< 64-byte aligned LRZ pitch (programmed as pitch >> 5)
+    uint32_t pitch_bytes = 0;       ///< 64-byte aligned LRZ pitch (programmed as pitch >> 6)
     uint32_t height_blocks = 0;
-    uint64_t fast_clear_gpu_va = 0; ///< 64-byte aligned 1 KiB LRZ fast-clear buffer GPU VA
+    uint32_t array_pitch_bytes = 0; ///< 256-byte aligned slice stride (`GRAS_LRZ_BUFFER_PITCH.ARRAY_PITCH`)
+    uint32_t double_buffer_pitch_bytes = 0; ///< 256-byte aligned CB stride (`GRAS_LRZ_CB_CNTL.DOUBLE_BUFFER_PITCH`)
+    uint32_t depth_format = 4u;     ///< `a6xx_depth_format`: 1 = DEPTH6_16, 4 = DEPTH6_32
+    uint64_t fast_clear_gpu_va = 0; ///< 64-byte aligned A7XX 0x1800B LRZ fast-clear buffer GPU VA
 };
 
 struct RenderPassTargetDesc {
@@ -410,6 +436,7 @@ struct RenderPassTargetDesc {
     uint8_t msaa_samples = 1;    ///< 1, 2, or 4
     uint32_t render_target_array_length = 1; ///< Layered rendering slice count (`GRAS_CL_ARRAY_SIZE`)
     bool concurrent_resolve = false; ///< Enables A750 `RB_CCU_CNTL.CONCURRENT_RESOLVE` + `CcuEndResolveGroup`
+    bool disable_gmem_fast_clear = false; ///< Sets `RB_CCU_CNTL.GMEM_FAST_CLEAR_DISABLE` on fb_fetch/tile passes
     bool concurrent_binning = false; ///< Enables A750 BV/BR concurrent binning (`CpThread::Bv` / `CpThread::Br`)
     LrzBufferDesc lrz{};             ///< Hardware LRZ buffer & direction state for GMEM passes
 };
@@ -483,10 +510,22 @@ struct GraphicsPipelineDesc {
     uint64_t bindless_bases[8]{};
     uint8_t bindless_desc_sizes[8]{};
     uint8_t bindless_mask = 0;
+    /// When true, emit_depth_stencil_state() preserves pass-level GRAS_LRZ_CNTL / RB_LRZ_CNTL
+    /// programmed by emit_begin_render_pass_gmem() instead of zeroing LRZ on every draw.
+    bool preserve_pass_lrz = false;
+    /// LRZ Phase-2 per-draw control: when true, emit_depth_stencil_state() programs exact
+    /// per-draw `gras_lrz_cntl`, `gras_lrz_cntl2`, and `rb_lrz_enable` directly (overriding `preserve_pass_lrz`).
+    bool emit_per_draw_lrz = false;
+    uint32_t gras_lrz_cntl = 0u;
+    uint32_t gras_lrz_cntl2 = 0u;
+    bool rb_lrz_enable = false;
     bool uses_hw_rt = false; ///< Emits `CP_SET_MARKER(... | kCpMarkerShaderUsesRt)` when binding pipeline.
     uint32_t multiview_count = 1; ///< Hardware multiview / vertex amplification view count (1..16).
     uint32_t multiview_mask = 0;  ///< Optional 16-bit multiview mask (`VPC/PC_STEREO_RENDERING_VIEWMASK`).
     bool uses_view_id = false;    ///< Injects `VFD_CNTL_1.REGID4VIEWID` (and `VFD_CNTL_4.REGID_DSVIEWID`).
+    /// Broadcast fragment shader `color_outputs` slot 0 to all active MRT slots (`0..color_target_count-1`),
+    /// gated per-slot by `color_blends[i].write_mask` (used by Sysmem multi-MRT 3D clear).
+    bool broadcast_rt0_to_all_active_mrts = false;
     uint8_t view_id_reg_id = kUnusedRegId;
     bool sysmem_pass = false;     ///< True when encoding for Sysmem Direct Render (`fb_fetch` uses `SINGLE_PRIM_MODE=1`).
 };
@@ -511,6 +550,16 @@ struct GraphicsPipelineDesc {
                                              uint32_t array_layers = 1u,
                                              bool is_r8g8 = false) noexcept;
 
+/// Computes exact Adreno A750 uncompressed `TILE6_3` (`TILE_ALL=1, FLAG=0`) 2D mipmap layout.
+/// Matches Mesa `fd6_layout.c` + `fdl_pitch(l) = align_up(max(1, pitch0 >> l), pitch_align)`
+/// with 16/32-row macro-tile height alignment (every mip level is an exact multiple of 4 KiB).
+[[nodiscard]] LinearMipLayout compute_tile3_mip_layout(uint32_t width0,
+                                                       uint32_t height0,
+                                                       uint32_t cpp,
+                                                       uint32_t mip_levels,
+                                                       uint32_t array_layers = 1u,
+                                                       bool is_r8g8 = false) noexcept;
+
 /// Computes exact Adreno A750 `TILE6_LINEAR` (`PITCHALIGN=0`, 64B pitch align) mipmap layout.
 /// Matches hardware `fdl_pitch(l) = align_up(max(1, pitch0 >> l), 64)` and 4 KiB `ARRAY_PITCH`.
 [[nodiscard]] LinearMipLayout compute_linear_mip_layout(uint32_t width0,
@@ -521,6 +570,21 @@ struct GraphicsPipelineDesc {
                                                         uint32_t array_layers,
                                                         uint32_t explicit_pitch0 = 0u,
                                                         bool is_3d = false) noexcept;
+
+/// Mipmap layout of a block-compressed `TILE6_LINEAR` texture as the sampler derives it: level L's
+/// pitch is `align(max(1, pitch0 >> L), 64 << PITCHALIGN)`, where `encode_tex_descriptor_2d` picks
+/// PITCHALIGN from `max(64, 16 * block_bytes)` when pitch0 is aligned to it; levels follow each
+/// other with no gap. Widths and heights are in texels; rows are rows of blocks.
+[[nodiscard]] LinearMipLayout compute_compressed_mip_layout(uint32_t width0,
+                                                            uint32_t height0,
+                                                            uint32_t depth0,
+                                                            uint32_t block_bytes,
+                                                            uint32_t block_w,
+                                                            uint32_t block_h,
+                                                            uint32_t mip_levels,
+                                                            uint32_t array_layers,
+                                                            uint32_t explicit_pitch0 = 0u,
+                                                            bool is_3d = false) noexcept;
 
 /// Decodes an Apple AIR `@__air_sampler_state.*` 64-bit constexpr sampler word into `SamplerDesc`.
 [[nodiscard]] SamplerDesc decode_air_inline_sampler(uint64_t inline_bits) noexcept;
@@ -537,6 +601,52 @@ bool map_pixel_format(gmem::PixelFormat fmt, A7xxFormat* out_fmt, ColorSwap* out
 /// Encodes a `gmem::PixelFormat` to `(A7xxFormat, ColorSwap)` for render targets, GMEM resolve,
 /// and A2D destination writes (uses `_DEST` hardware variants such as `FMT6_10_10_10_2_UNORM_DEST`).
 bool map_render_target_format(gmem::PixelFormat fmt, A7xxFormat* out_fmt, ColorSwap* out_swap) noexcept;
+
+/// Compact dynamic depth/stencil + LRZ draw state (avoids copying full `GraphicsPipelineDesc`).
+struct DepthStencilDrawState {
+    bool uses_kill = false;
+    bool writes_depth = false;
+    bool writes_sample_mask = false;
+    bool has_global_store = false;
+    bool depth_test_enable = false;
+    bool depth_write_enable = false;
+    CompareFunc depth_compare = CompareFunc::Always;
+    bool stencil_test_enable = false;
+    StencilFaceState front_stencil{};
+    StencilFaceState back_stencil{};
+    uint8_t stencil_front_ref = 0u;
+    uint8_t stencil_back_ref = 0u;
+    bool preserve_pass_lrz = false;
+    bool emit_per_draw_lrz = false;
+    uint32_t gras_lrz_cntl = 0u;
+    uint32_t gras_lrz_cntl2 = 0u;
+    bool rb_lrz_enable = false;
+};
+
+/// Dynamic per-draw MRT / rasterizer / DS state layered onto an immutable `GraphicsPipelineDesc`
+/// without copying the pipeline descriptor by value.
+struct PipelineMrtDynState {
+    DepthStencilDrawState ds{};
+    CullMode cull_mode = CullMode::None;
+    FrontFace front_face = FrontFace::Clockwise;
+    FillMode fill_mode = FillMode::Fill;
+    float depth_bias = 0.0f;
+    float depth_slope_scale = 0.0f;
+    float depth_bias_clamp = 0.0f;
+    bool clip_depth_clamp = false;
+    bool viewport_transform_enabled = true;
+    bool opengl_mode = false;
+    uint32_t multiview_count = 1u;
+    uint32_t multiview_mask = 0u;
+    uint32_t render_target_array_length = 1u;
+    uint32_t color_target_count = 0u;
+    uint8_t active_rt_mask = 0xffu;
+    gmem::PixelFormat color_formats[gmem::kMaxColorAttachments]{};
+    bool color_srgb[gmem::kMaxColorAttachments]{};
+    uint64_t bindless_bases[8]{};
+    uint8_t bindless_desc_sizes[8]{};
+    uint8_t bindless_mask = 0u;
+};
 
 /// Native SnapMetal 3D rasterization & render-pass PM4 command encoder for Adreno 750 (`FD750`).
 class A750GraphicsEncoder {
@@ -571,11 +681,16 @@ public:
                                        const gmem::GmemPlan& plan,
                                        const VscBinningBuffers& vsc) noexcept;
 
-    /// Ends the hardware VSC visibility binning pass (`VSC_BINNING_END` + `CacheClean` + WFI +
+    /// Ends the hardware VSC visibility binning pass (`VSC_BINNING_END` + optional `CacheClean` + WFI +
     /// optional `VSC_CHANNEL_VISIBILITY` capture to scratch mem, then restores render mode state).
+    /// When `concurrent_binning` is true, captures `VSC_CHANNEL_VISIBILITY` and emits `INC_BV_COUNT` +
+    /// `RM7_BIN_VISIBILITY_END` on BV, switches to BR with `PIPE_BR_WAIT_FOR_BV`, restores BR-side
+    /// `CP_SET_PSEUDO_REG` (when `vsc_for_br` is provided), and loads OC scratch mem on BR.
     static bool emit_end_vsc_binning(Pm4Stream& s,
                                      uint64_t vis_scratch_iova = 0,
-                                     bool concurrent_binning = false) noexcept;
+                                     bool concurrent_binning = false,
+                                     bool had_shader_store = true,
+                                     const VscBinningBuffers* vsc_for_br = nullptr) noexcept;
 
     /// Emits `CP_REG_TEST` (scratch mem) + `CP_COND_REG_EXEC` (`PRED_TEST`) to skip an empty bin body.
     static bool emit_vsc_skip_empty_bin_begin(Pm4Stream& s,
@@ -619,11 +734,19 @@ public:
     /// Restores GMEM 3D render marker (`RM6_BIN_RENDER_START`) after an In-Bin Tile Shader completes.
     static bool emit_gmem_tile_to_gfx_barrier(Pm4Stream& s) noexcept;
 
-    /// Ends a GMEM Tiled Render pass (`RM6_BIN_RENDER_END` + CacheFlush7 + WFI).
+    /// Ends a GMEM Tiled Render pass (`RM6_BIN_RENDER_END` + CcuResolveClean + optional CacheClean + WFI).
+    /// v75 Turnip-model lazy invalidation: `emit_immediate_inval = false` skips the trailing
+    /// `CacheInvalidate7 + WFI #2` so read-only textures/VBOs stay hot in UCHE across passes;
+    /// callers emit a lightweight `CacheInvalidate7 + CP_WAIT_FOR_ME` lazily when reading a resolved RT.
     static bool emit_end_render_pass_gmem(Pm4Stream& s,
                                           bool has_depth_stencil = true,
                                           bool concurrent_resolve = false,
-                                          bool concurrent_binning = false) noexcept;
+                                          bool concurrent_binning = false,
+                                          bool had_shader_store = true,
+                                          bool reset_ccu_cntl = false,
+                                          bool emit_immediate_inval = false,
+                                          bool has_lrz = false,
+                                          bool lrz_fc_enable = false) noexcept;
 
     /// Clears a hardware LRZ 16-bit depth buffer to `clear_depth` via A2D solid fill.
     static bool emit_a2d_clear_lrz(Pm4Stream& s,
@@ -726,6 +849,10 @@ public:
             uav_dirty = false;
             pipe_switched = false;
         }
+        void reset_for_pass() noexcept {
+            clear_all();
+            emitted_draws = 0u;
+        }
     };
 
     /// Filters a recorded GFX IB2 stream into a clean VS-only VSC binning IB2 stream, keeping only
@@ -759,20 +886,27 @@ public:
     /// Programs per-pass MRT outputs/blend/sRGB, depth-stencil, and rasterizer state.
     static bool emit_bind_pipeline_mrt_and_state(Pm4Stream& s, const GraphicsPipelineDesc& pipe) noexcept;
 
+    /// Zero-copy variant layering dynamic per-draw state onto an immutable `GraphicsPipelineDesc`.
+    static bool emit_bind_pipeline_mrt_and_state_dyn(Pm4Stream& s,
+                                                     const GraphicsPipelineDesc& base,
+                                                     const PipelineMrtDynState& dyn) noexcept;
+
     /// Programs full VS+FS shader state, VFD decode, VPC/SP linkage, RB/SP blend & MRT, GRAS cull.
     static bool emit_bind_pipeline(Pm4Stream& s, const GraphicsPipelineDesc& pipe) noexcept;
 
     /// Sets GRAS viewport + screen/viewport/window scissor rects (and depth z-clamp).
     static bool emit_set_viewport_scissor(Pm4Stream& s,
                                           const ViewportDesc& vp,
-                                          const ScissorRect& sc) noexcept;
+                                          const ScissorRect& sc,
+                                          bool opengl_mode = false) noexcept;
 
     /// Programs up to 16 GRAS viewports, Z-clamps, screen scissors, and viewport scissors.
     static bool emit_set_viewports_scissors(Pm4Stream& s,
                                             const ViewportDesc* vps,
                                             uint32_t vp_count,
                                             const ScissorRect* scs,
-                                            uint32_t sc_count) noexcept;
+                                            uint32_t sc_count,
+                                            bool opengl_mode = false) noexcept;
 
     /// Programs RB constant blend color registers (`RB_BLEND_{RED,GREEN,BLUE,ALPHA}_F32`).
     static bool emit_set_blend_color(Pm4Stream& s,
@@ -783,6 +917,9 @@ public:
 
     /// Programs depth & stencil test/write/mask/ref registers cleanly without disturbing SP/TPL1 state.
     static bool emit_depth_stencil_state(Pm4Stream& s, const GraphicsPipelineDesc& pipe) noexcept;
+
+    /// Zero-copy depth & stencil / per-draw LRZ emission directly from `DepthStencilDrawState`.
+    static bool emit_depth_stencil_state_fast(Pm4Stream& s, const DepthStencilDrawState& ds) noexcept;
 
     /// Programs front and back stencil reference values (`RB_STENCIL_REF_CNTL`).
     static bool emit_set_stencil_ref(Pm4Stream& s,
@@ -798,13 +935,15 @@ public:
                                 float slope_scale,
                                 float clamp) noexcept;
 
-    /// Programs dynamic cull mode, front-face winding, depth clip/clamp, polygon offset, and multiview enable.
+    /// Programs dynamic cull mode, front-face winding, depth clip/clamp, polygon offset, multiview, viewport transform, and OpenGL [-w,+w] Z mode.
     static bool emit_rasterizer_state(Pm4Stream& s,
                                       CullMode cull_mode,
                                       FrontFace front_face,
                                       bool clip_depth_clamp,
                                       bool poly_offset_enable = false,
-                                      bool multiview_enable = false) noexcept;
+                                      bool multiview_enable = false,
+                                      bool viewport_transform_enabled = true,
+                                      bool opengl_mode = false) noexcept;
 
     /// Programs native A750 hardware programmable MSAA sample locations across GRAS, RB, and TPL1.
     static bool emit_programmable_sample_positions(Pm4Stream& s,

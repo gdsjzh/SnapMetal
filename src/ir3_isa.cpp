@@ -291,6 +291,7 @@ std::string disassemble(Insn word) {
             return os.str();
         }
         const char* mnem = (src_type == dst_type) ? "mov." : "cov.";
+        const bool src_r = (((word >> 40) & 0x3ull) != 0ull) && ((word & (1ull << 43)) != 0ull);
         os << fmt_sync(word) << mnem << type_name(src_type) << type_name(dst_type) << " "
            << fmt_gpr(dst, dst_half) << ", ";
         if (form == 2u) {
@@ -302,9 +303,9 @@ std::string disassemble(Insn word) {
             char buf[24];
             std::snprintf(buf, sizeof(buf), "%sc%u.%c", src_half ? "h" : "", cid >> 2,
                           swiz_char(cid & 0x3u));
-            os << buf;
+            os << (src_r ? "(r)" : "") << buf;
         } else {
-            os << fmt_gpr(static_cast<uint8_t>(word & 0xffu), src_half);
+            os << (src_r ? "(r)" : "") << fmt_gpr(static_cast<uint8_t>(word & 0xffu), src_half);
         }
         return os.str();
     }
@@ -345,13 +346,17 @@ std::string disassemble(Insn word) {
             std::snprintf(buf, sizeof(buf), "cat2.0x%02x", opc);
             os << buf;
         }
-        os << " " << fmt_gpr(dst, dst_half) << ", " << fmt_multisrc(s1, full);
+        const bool has_rpt = ((word >> 40) & 0x3ull) != 0ull;
+        const bool src1_r = has_rpt && ((word & (1ull << 43)) != 0ull);
+        const bool src2_r = has_rpt && ((word & (1ull << 51)) != 0ull);
+        os << " " << fmt_gpr(dst, dst_half) << ", " << (src1_r ? "(r)" : "")
+           << fmt_multisrc(s1, full);
         const bool one_src = (opc == 0x04 || opc == 0x06 || opc == 0x09 || opc == 0x0a ||
                               opc == 0x0b || opc == 0x0c || opc == 0x0d || opc == 0x1a ||
                               opc == 0x1e || opc == 0x33 || opc == 0x34 || opc == 0x35 ||
                               opc == 0x3c || opc == 0x3d);
         if (!one_src) {
-            os << ", " << fmt_multisrc(s2, full);
+            os << ", " << (src2_r ? "(r)" : "") << fmt_multisrc(s2, full);
         }
         return os.str();
     }
@@ -397,10 +402,15 @@ std::string disassemble(Insn word) {
                 os << "(nop" << static_cast<unsigned>(nop_n) << ")";
             }
         }
+        const bool has_rpt = ((word >> 40) & 0x3ull) != 0ull;
+        const bool src1_r = has_rpt && ((word & (1ull << 43)) != 0ull);
+        const bool src2_r = has_rpt && ((word & (1ull << 15)) != 0ull);
+        const bool src3_r = has_rpt && ((word & (1ull << 29)) != 0ull);
         os << mnem << " " << fmt_gpr(dst, dst_half) << ", "
-           << fmt_cat3_src(src1_raw, (word & (1ull << 14)) != 0) << ", "
-           << (((word & (1ull << 30)) != 0) ? "(neg)" : "") << fmt_gpr(src2, !full) << ", "
-           << fmt_cat3_src(src3_raw, (word & (1ull << 31)) != 0);
+           << (src1_r ? "(r)" : "") << fmt_cat3_src(src1_raw, (word & (1ull << 14)) != 0) << ", "
+           << (((word & (1ull << 30)) != 0) ? "(neg)" : "") << (src2_r ? "(r)" : "")
+           << fmt_gpr(src2, !full) << ", "
+           << (src3_r ? "(r)" : "") << fmt_cat3_src(src3_raw, (word & (1ull << 31)) != 0);
         return os.str();
     }
 

@@ -785,6 +785,25 @@ define <4 x half> @ui_quad_fs(<2 x float> %uv, <4 x half> %tint, ptr addrspace(2
         CHECK(((uav_dw[0] >> 20u) & 0x3u) == 0u); // SAMPLES = 0
         CHECK((uav_dw[2] & 0xfu) == 0u);          // PITCHALIGN = 0
 
+        // v81: Storage UAV on 1/2-channel NV12 planes (R8Unorm / RG8Unorm) must emit Mesa identity
+        // swizzle {0, 1, 2, 3} instead of sampled ZERO/ONE constants!
+        for (const auto pf : {gmem::PixelFormat::R8Unorm, gmem::PixelFormat::RG8Unorm}) {
+            a750::Texture2DDesc yuv_uav{};
+            yuv_uav.gpu_va = 0x200000ull;
+            yuv_uav.width = 1108u;
+            yuv_uav.height = 792u;
+            yuv_uav.pitch_bytes = 2304u;
+            yuv_uav.format = pf;
+            yuv_uav.tile_mode = a750::TileMode::Linear;
+            yuv_uav.is_storage_uav = true;
+            uint32_t ydw[16]{};
+            a750::encode_tex_descriptor_2d(yuv_uav, ydw);
+            CHECK(((ydw[0] >> 4u) & 0x7u) == 0u);
+            CHECK(((ydw[0] >> 7u) & 0x7u) == 1u);
+            CHECK(((ydw[0] >> 10u) & 0x7u) == 2u);
+            CHECK(((ydw[0] >> 13u) & 0x7u) == 3u);
+        }
+
         // Real Apple AIR inline constexpr sampler words from QuartzCore & RenderBox:
         const a750::SamplerDesc s_trilin = a750::decode_air_inline_sampler(0x007bff0000084a49ull);
         CHECK(s_trilin.normalized_coords && s_trilin.mip_linear && !s_trilin.mip_none && s_trilin.max_lod > 15.0f);
@@ -889,8 +908,10 @@ define <4 x half> @ui_quad_fs(<2 x float> %uv, <4 x half> %tint, ptr addrspace(2
         CHECK(rb_zplane == 1u);                                    // LATE_Z when writes_depth
         CHECK(sp_out1 == (0x08u | (1u << 8u)));                    // SP_PS_OUTPUT[1] = hr2.x
         CHECK(((vfd0 >> 20u) & 0xffu) == static_cast<uint32_t>(a750::A7xxFormat::Fmt3232Sint));
+        CHECK((vfd0 & (1u << 30u)) != 0u);                         // A6XX_VFD_DECODE_INSTR_UNK30
         CHECK((vfd0 & (1u << 31u)) == 0u);                         // Int2 is integer (FLOAT=0)
         CHECK(((vfd1 >> 20u) & 0xffu) == static_cast<uint32_t>(a750::A7xxFormat::Fmt1010102Unorm));
+        CHECK((vfd1 & (1u << 30u)) != 0u);                         // A6XX_VFD_DECODE_INSTR_UNK30
         CHECK((vfd1 & (1u << 31u)) != 0u);                         // UInt1010102Norm is float (FLOAT=1)
     }
 
@@ -1009,6 +1030,8 @@ void test_v16_rasterizer_inactive_mrt_and_tile3_pitchalign() {
             st, a750::CullMode::Back, a750::FrontFace::CounterClockwise, false));
         CHECK(a750::A750GraphicsEncoder::emit_rasterizer_state(
             st, a750::CullMode::Front, a750::FrontFace::Clockwise, true));
+        CHECK(a750::A750GraphicsEncoder::emit_rasterizer_state(
+            st, a750::CullMode::None, a750::FrontFace::Clockwise, false, false, false, false));
         std::vector<uint32_t> su_vals, cl_vals;
         for (size_t i = 0u; i < st.size_dwords();) {
             const uint32_t hdr = buf[i];
@@ -1024,13 +1047,16 @@ void test_v16_rasterizer_inactive_mrt_and_tile3_pitchalign() {
                 ++i;
             }
         }
-        CHECK(su_vals.size() == 2u);
-        CHECK(cl_vals.size() == 2u);
+        CHECK(su_vals.size() == 3u);
+        CHECK(cl_vals.size() == 3u);
         CHECK((su_vals[0] & 0x7u) == 0x2u);          // CULL_BACK, CCW
         CHECK((su_vals[1] & 0x7u) == (0x1u | 0x4u)); // CULL_FRONT, CW
         CHECK((cl_vals[0] & ((1u << 1u) | (1u << 2u))) == 0u); // ZNEAR/ZFAR clip enabled
         CHECK((cl_vals[1] & ((1u << 1u) | (1u << 2u))) == ((1u << 1u) | (1u << 2u))); // clamp
         CHECK((cl_vals[0] & (1u << 5u)) != 0u);      // Z_CLAMP_ENABLE
+        CHECK((cl_vals[0] & ((1u << 0u) | (1u << 8u) | (1u << 9u))) == 0u); // VP xform enabled
+        CHECK((cl_vals[2] & ((1u << 0u) | (1u << 8u) | (1u << 9u))) ==
+              ((1u << 0u) | (1u << 8u) | (1u << 9u))); // CLIP|VP_XFORM|PERSP_DIV disabled
     }
 
     // 3. Inactive lower MRT slot (< active_rt_end) clears RB_MRT[0].BUF_INFO to 0.
@@ -1603,7 +1629,7 @@ void test_v1912_a750_uche_sync_lrz_and_active_mrt_count() {
         CHECK(vpc_clip_v2 == 0x00ffff00u);
         CHECK(vpc_siv == 0x00ffffffu);
         CHECK(vpc_siv_v2 == 0x00ffffffu);
-        CHECK(gras_sc_cntl == 2u);
+        CHECK(gras_sc_cntl == 0x202u);
         CHECK(sp_render_cntl == 0u);
         CHECK(((sp_vs_cntl0 >> 13u) & 0x3fu) == 0u);
         CHECK(((sp_ps_cntl0 >> 13u) & 0x3fu) == 0u);
@@ -1650,13 +1676,13 @@ void test_v25_color_swap_gmem_clear_and_formats() {
         a750::encode_tex_descriptor_2d(td, dw_a8_uav);
         CHECK(((dw_a8_uav[0] >> 22u) & 0xffu) == static_cast<uint32_t>(a750::A7xxFormat::FmtA8Unorm));
 
-        // A1BGR5Unorm linear sampling uses Fmt1555Unorm + Wxyz.
+        // A1BGR5Unorm linear sampling uses Fmt1555Unorm + Xyzw (Mesa fd6_format_table.c A=bit0).
         td.format = gmem::PixelFormat::A1BGR5Unorm;
         td.is_storage_uav = false;
         uint32_t dw_a1[16]{};
         a750::encode_tex_descriptor_2d(td, dw_a1);
         CHECK(((dw_a1[0] >> 22u) & 0xffu) == static_cast<uint32_t>(a750::A7xxFormat::Fmt1555Unorm));
-        CHECK(((dw_a1[0] >> 30u) & 0x3u) == static_cast<uint32_t>(a750::ColorSwap::Wxyz));
+        CHECK(((dw_a1[0] >> 30u) & 0x3u) == static_cast<uint32_t>(a750::ColorSwap::Xyzw));
 
         // RGB10A2Uint & RG11B10Float format mappings.
         a750::A7xxFormat hf{};
@@ -1799,7 +1825,7 @@ void test_v30_ubwc_r16f_rg8_layout_and_flag_shifts() {
     CHECK(rg8_64x65.data_pitch_bytes == 128u);
     CHECK(rg8_64x65.data_array_pitch_bytes == 12288u); // 128 * align_up(65, 32=96) = 12288
 
-    // 3. Verify TEX_MEMOBJ_2.PITCHALIGN (1 for RG8, 2 for R16F) and TEX_MEMOBJ_9.FLAG_BUFFER_ARRAY_PITCH (>> 6).
+    // 3. Verify TEX_MEMOBJ_2.PITCHALIGN (1 for RG8, 2 for R16F) and TEX_MEMOBJ_9.FLAG_BUFFER_ARRAY_PITCH (>> 4, a6xx_descriptors.xml:144).
     {
         a750::Texture2DDesc td{};
         td.gpu_va = 0x101001000ull;
@@ -1818,7 +1844,7 @@ void test_v30_ubwc_r16f_rg8_layout_and_flag_shifts() {
         uint32_t dw_rg8[16]{};
         a750::encode_tex_descriptor_2d(td, dw_rg8);
         CHECK((dw_rg8[2] & 0xfu) == 1u); // PITCHALIGN=1 (128B) for RG8!
-        CHECK(dw_rg8[9] == (rg8_64x65.flag_array_pitch_bytes >> 6u)); // 4096 >> 6 = 64!
+        CHECK(dw_rg8[9] == (rg8_64x65.flag_array_pitch_bytes >> 4u)); // 4096 >> 4 = 256!
 
         td.width = 87u;
         td.height = 87u;
@@ -1833,10 +1859,10 @@ void test_v30_ubwc_r16f_rg8_layout_and_flag_shifts() {
         a750::encode_tex_descriptor_2d(td, dw_r16f);
         CHECK((dw_r16f[2] & 0xfu) == 2u); // PITCHALIGN=2 (256B) for R16Float!
         CHECK(((dw_r16f[10] >> 12u) & 0xfu) == 5u); // FLAG_BUFFER_LOGH=5 for 87x87 R16Float!
-        CHECK(dw_r16f[9] == (r16f_87.flag_array_pitch_bytes >> 6u));
+        CHECK(dw_r16f[9] == (r16f_87.flag_array_pitch_bytes >> 4u));
     }
 
-    // 4. Verify RB_MRT_FLAG_BUFFER_PITCH & RB_RESOLVE_SYSTEM_FLAG_BUFFER_PITCH shift >> 9!
+    // 4. Verify RB_MRT_FLAG_BUFFER_PITCH & RB_RESOLVE_SYSTEM_FLAG_BUFFER_PITCH shift >> 7 (a6xx.xml:2617)!
     {
         a750::RenderPassTargetDesc pass{};
         pass.width = 87u;
@@ -1871,7 +1897,7 @@ void test_v30_ubwc_r16f_rg8_layout_and_flag_shifts() {
 
         const uint32_t expected_fpitch =
             ((r16f_87.flag_pitch_bytes >> 6u) & 0x7ffu) |
-            (((r16f_87.flag_array_pitch_bytes >> 9u) & 0x3ffffu) << 11u);
+            (((r16f_87.flag_array_pitch_bytes >> 7u) & 0x3ffffu) << 11u);
         bool saw_mrt_fpitch = false, saw_res_fpitch = false;
         for (size_t i = 0u; i < st.size_dwords();) {
             const uint32_t hdr = buf[i];
@@ -1961,9 +1987,11 @@ void test_v51_gmem_parallelism_lrz_ubwc_a2d_and_planner() {
 
         std::vector<uint32_t> buf(4096u, 0u);
         Pm4Stream s(buf.data(), buf.size());
+        kmd::AbiDeviceInfo dev_info{};
+        CHECK(a750::A750Context::emit_preamble(s, dev_info, /*concurrent_binning=*/true));
         CHECK(a750::A750GraphicsEncoder::emit_a2d_clear_lrz(s, pass.lrz, 1.0f, false));
         CHECK(a750::A750GraphicsEncoder::emit_begin_vsc_binning(s, pass, plan, vsc));
-        CHECK(a750::A750GraphicsEncoder::emit_end_vsc_binning(s, 0ull, true));
+        CHECK(a750::A750GraphicsEncoder::emit_end_vsc_binning(s, 0x104220000ull, true, false, &vsc));
         CHECK(a750::A750GraphicsEncoder::emit_begin_render_pass_gmem(s, pass, plan, true, false));
         CHECK(a750::A750GraphicsEncoder::emit_gmem_tile_pass_begin(s, pass, plan, 0u, 0u, nullptr, true));
         const size_t bind_start = s.size_dwords();
@@ -1975,8 +2003,14 @@ void test_v51_gmem_parallelism_lrz_ubwc_a2d_and_planner() {
         bool saw_ccu_cr_on = false, saw_ccu_cr_off = false;
         bool saw_end_res_group = false, saw_end_of_draws = false;
         bool saw_tc_both = false, saw_tc_bv = false, saw_tc_br_cb = false;
+        bool saw_clear_bv_br = false, saw_set_br_off2 = false;
+        bool saw_bv_wait_br = false, saw_br_wait_bv = false;
+        bool saw_inc_bv = false, saw_inc_br = false, saw_rm7_bv_end = false;
+        bool saw_reg_to_mem_on_bv = false, saw_mem_to_scratch_on_br = false;
+        bool illegal_rb_or_ps_on_bv = false;
         bool saw_lrz_en = false, saw_rb_lrz_en = false, saw_lrz_base = false;
         bool saw_bind_wfi = false, saw_bind_wfm = false, saw_bind_data5 = false;
+        uint32_t cur_thread = 3u; // 1=BR, 2=BV, 3=BOTH
         for (size_t i = 0u; i < s.size_dwords();) {
             const uint32_t hdr = buf[i];
             if ((hdr >> 28u) == 4u) {
@@ -1985,7 +2019,13 @@ void test_v51_gmem_parallelism_lrz_ubwc_a2d_and_planner() {
                 for (uint32_t k = 0u; k < cnt && i + 1u + k < s.size_dwords(); ++k) {
                     const uint16_t r = static_cast<uint16_t>(reg + k);
                     const uint32_t v = buf[i + 1u + k];
-                    if (r == a750::regs::kRbCcuCntl && v == 1u) saw_ccu_cr_on = true;
+                    if (cur_thread == 2u) {
+                        if ((r >= 0x8800u && r <= 0x8effu) ||
+                            (r >= 0xa980u && r <= 0xa9ffu && r != a750::regs::kSpRenderCntl)) {
+                            illegal_rb_or_ps_on_bv = true;
+                        }
+                    }
+                    if (r == a750::regs::kRbCcuCntl && v == 0x4u) saw_ccu_cr_on = true;
                     if (r == a750::regs::kRbCcuCntl && v == 0u) saw_ccu_cr_off = true;
                     if (r == a750::regs::kGrasLrzCntl && (v & 1u) != 0u) saw_lrz_en = true;
                     if (r == a750::regs::kRbLrzCntl && v == 1u) saw_rb_lrz_en = true;
@@ -2001,20 +2041,54 @@ void test_v51_gmem_parallelism_lrz_ubwc_a2d_and_planner() {
                     if (opc == static_cast<uint8_t>(a750::Pm4Opcode::CP_SET_BIN_DATA5_OFFSET)) saw_bind_data5 = true;
                 }
                 if (opc == static_cast<uint8_t>(a750::Pm4Opcode::CP_EVENT_WRITE7) && cnt >= 1u) {
-                    if ((buf[i + 1u] & 0xffu) == static_cast<uint32_t>(a750::A7xxEvent::CcuEndResolveGroup)) {
+                    const uint32_t ev = buf[i + 1u] & 0xffu;
+                    if (ev == static_cast<uint32_t>(a750::A7xxEvent::CcuEndResolveGroup)) {
                         saw_end_res_group = true;
                     }
+                    if (ev == static_cast<uint32_t>(a750::A7xxEvent::DummyEvent) &&
+                        (buf[i + 1u] & a750::kEventIncBvCount) != 0u && cur_thread == 2u) {
+                        saw_inc_bv = true;
+                    }
+                    if (ev == static_cast<uint32_t>(a750::A7xxEvent::DummyEvent) &&
+                        (buf[i + 1u] & a750::kEventIncBrCount) != 0u && cur_thread == 1u) {
+                        saw_inc_br = true;
+                    }
                 } else if (opc == static_cast<uint8_t>(a750::Pm4Opcode::CP_SET_MARKER) && cnt >= 1u) {
-                    if ((buf[i + 1u] & 0xfu) == static_cast<uint32_t>(a750::RenderMode::RM6_BIN_END_OF_DRAWS)) {
+                    const uint32_t mk = buf[i + 1u] & 0xfu;
+                    if (mk == static_cast<uint32_t>(a750::RenderMode::RM6_BIN_END_OF_DRAWS)) {
                         saw_end_of_draws = true;
+                    }
+                    if (mk == static_cast<uint32_t>(a750::RenderMode::RM7_BIN_VISIBILITY_END) &&
+                        cur_thread == 2u) {
+                        saw_rm7_bv_end = true;
                     }
                 } else if (opc == static_cast<uint8_t>(a750::Pm4Opcode::CP_THREAD_CONTROL) && cnt >= 1u) {
                     const uint32_t w0 = buf[i + 1u];
                     const uint32_t th = w0 & 0x3u;
                     const bool dis = (w0 & (1u << 27u)) != 0u;
+                    cur_thread = th;
                     if (th == 3u && !dis) saw_tc_both = true;
                     if (th == 2u && !dis) saw_tc_bv = true;
                     if (th == 1u && !dis) saw_tc_br_cb = true;
+                } else if (opc == static_cast<uint8_t>(a750::Pm4Opcode::CP_BV_BR_COUNT_OPS) && cnt >= 1u) {
+                    const uint32_t op = buf[i + 1u] & 0xfu;
+                    if (op == static_cast<uint32_t>(a750::PipeCountOp::ClearBvBr) && cnt == 1u) {
+                        saw_clear_bv_br = true;
+                    } else if (op == static_cast<uint32_t>(a750::PipeCountOp::SetBrOffset) &&
+                               cnt == 2u && buf[i + 2u] == 2u) {
+                        saw_set_br_off2 = true;
+                    } else if (op == static_cast<uint32_t>(a750::PipeCountOp::BvWaitForBr) &&
+                               cnt == 1u && cur_thread == 2u) {
+                        saw_bv_wait_br = true;
+                    } else if (op == static_cast<uint32_t>(a750::PipeCountOp::BrWaitForBv) &&
+                               cnt == 1u && cur_thread == 1u) {
+                        saw_br_wait_bv = true;
+                    }
+                } else if (opc == static_cast<uint8_t>(a750::Pm4Opcode::CP_REG_TO_MEM) && cur_thread == 2u) {
+                    saw_reg_to_mem_on_bv = true;
+                } else if (opc == static_cast<uint8_t>(a750::Pm4Opcode::CP_MEM_TO_SCRATCH_MEM) &&
+                           cur_thread == 1u) {
+                    saw_mem_to_scratch_on_br = true;
                 }
                 i += 1u + cnt;
             } else {
@@ -2025,6 +2099,10 @@ void test_v51_gmem_parallelism_lrz_ubwc_a2d_and_planner() {
         (void)saw_end_of_draws;
         CHECK(!saw_bind_wfi && saw_bind_wfm && saw_bind_data5);
         CHECK(saw_tc_both && saw_tc_bv && saw_tc_br_cb);
+        CHECK(saw_clear_bv_br && saw_set_br_off2 && saw_bv_wait_br && saw_br_wait_bv);
+        CHECK(saw_inc_bv && saw_inc_br && saw_rm7_bv_end);
+        CHECK(saw_reg_to_mem_on_bv && saw_mem_to_scratch_on_br);
+        CHECK(!illegal_rb_or_ps_on_bv);
         CHECK(saw_lrz_en && saw_rb_lrz_en && saw_lrz_base);
     }
 
@@ -2133,9 +2211,31 @@ void test_v51_gmem_parallelism_lrz_ubwc_a2d_and_planner() {
         hreq.has_memoryless = false;
         hreq.has_tile_shader = true;
         CHECK(gmem::GmemPlanner::should_use_gmem(p24, hreq));
+
+        // Restored policy: large RT (>= 4 MiB) load=Load with >= 8 draws stays on GMEM
+        // (and 5-bin full-screen passes now engage hardware VSC in should_use_vsc_for_pass).
+        gmem::GmemPlan p5{};
+        p5.valid = true;
+        p5.uses_gmem = true;
+        p5.num_bins_x = 1u;
+        p5.num_bins_y = 5u;
+        gmem::FlexRenderHint hload{};
+        hload.force_sysmem_override = 0;
+        hload.gmem_mode_override = 0;
+        hload.target_bytes = 12816000ull; // ~12.2 MiB (1202x2672 BGRA8)
+        hload.active_color_count = 1u;
+        hload.any_load = true;
+        hload.draw_count = 11u;
+        hload.want_vsc = false;
+        CHECK(gmem::GmemPlanner::should_use_gmem(p5, hload));
+        hload.draw_count = 7u;
+        CHECK(!gmem::GmemPlanner::should_use_gmem(p5, hload));
+        hload.draw_count = 24u;
+        CHECK(gmem::GmemPlanner::should_use_gmem(p5, hload));
     }
 
-    // 4. Sysmem fb_fetch SINGLE_PRIM_MODE = 1 (FLUSH_PER_OVERLAP_AND_OVERWRITE) vs GMEM = 3
+    // 4. v71 C2: emit_bind_pipeline_core (Group 0 SDS) intentionally omits GRAS_SC_CNTL so VSC
+    //    tile replay never clobbers inline per-draw SINGLE_PRIM_MODE emitted by runtime.cpp!
     {
         compiler::CompiledShader vs{}, fs{};
         vs.stage = compiler::ShaderStage::Vertex;
@@ -2155,7 +2255,7 @@ void test_v51_gmem_parallelism_lrz_ubwc_a2d_and_planner() {
         std::vector<uint32_t> buf(512u, 0u);
         Pm4Stream s(buf.data(), buf.size());
         CHECK(a750::A750GraphicsEncoder::emit_bind_pipeline_core(s, pd));
-        uint32_t sc_val = 0u;
+        bool saw_gras_sc_cntl = false;
         for (size_t i = 0u; i < s.size_dwords();) {
             const uint32_t hdr = buf[i];
             if ((hdr >> 28u) == 4u) {
@@ -2163,7 +2263,7 @@ void test_v51_gmem_parallelism_lrz_ubwc_a2d_and_planner() {
                 const uint32_t cnt = hdr & 0x7fu;
                 for (uint32_t k = 0u; k < cnt && i + 1u + k < s.size_dwords(); ++k) {
                     if (static_cast<uint16_t>(reg + k) == a750::regs::kGrasScCntl) {
-                        sc_val = buf[i + 1u + k];
+                        saw_gras_sc_cntl = true;
                     }
                 }
                 i += 1u + cnt;
@@ -2173,9 +2273,792 @@ void test_v51_gmem_parallelism_lrz_ubwc_a2d_and_planner() {
                 ++i;
             }
         }
-        CHECK(((sc_val >> 3u) & 0x3u) == 1u); // FLUSH_PER_OVERLAP_AND_OVERWRITE in Sysmem!
+        CHECK(!saw_gras_sc_cntl);
     }
     std::puts("M3 V51 GMEM parallelism (CR/VSC/CB), HW LRZ, A2D UBWC clear, planner limits, and Sysmem fb_fetch verified.");
+}
+
+void test_v52g_a1bgr5_tex3d_min_layersz_and_422() {
+    using namespace snapmetal;
+    // 1. A1BGR5Unorm linear TPL1 descriptor uses FMT6_1_5_5_5_UNORM (0x0c) + ColorSwap::Xyzw (2)
+    {
+        a750::Texture2DDesc td{};
+        td.gpu_va = 0x104000000ull;
+        td.width = 64u;
+        td.height = 64u;
+        td.pitch_bytes = 128u;
+        td.format = gmem::PixelFormat::A1BGR5Unorm;
+        td.tile_mode = a750::TileMode::Linear;
+        uint32_t d[16]{};
+        a750::encode_tex_descriptor_2d(td, d);
+        CHECK(((d[0] >> 22u) & 0xffu) == static_cast<uint32_t>(a750::A7xxFormat::Fmt1555Unorm));
+        CHECK(((d[0] >> 30u) & 0x3u) == static_cast<uint32_t>(a750::ColorSwap::Xyzw));
+    }
+
+    // 2. Tex3D sets TEX_MEMOBJ_3_MIN_LAYERSZ bits [26:23] (and clamps to 0xf without wrapping to 0)
+    {
+        a750::Texture2DDesc td{};
+        td.gpu_va = 0x104100000ull;
+        td.width = 32u;
+        td.height = 32u;
+        td.depth = 32u;
+        td.pitch_bytes = 128u;
+        td.mip_levels = 1u;
+        td.format = gmem::PixelFormat::RGBA8Unorm;
+        td.dim = a750::TextureDim::Tex3D;
+        td.is_3d = true;
+        uint32_t d[16]{};
+        a750::encode_tex_descriptor_2d(td, d);
+        const uint32_t min_lsz = (d[3] >> 23u) & 0xfu;
+        CHECK(min_lsz == 1u); // 32*32*4 = 4096 -> 0x1000 >> 12 == 1
+
+        // Large 3D slice (>= 64 KiB -> >>12 >= 16) must clamp to 0xf, never wrap to 0!
+        td.width = 128u;
+        td.height = 128u;
+        td.depth = 16u;
+        td.pitch_bytes = 512u;
+        a750::encode_tex_descriptor_2d(td, d);
+        CHECK(((d[3] >> 23u) & 0xfu) == 0xfu);
+    }
+
+    // 3. Packed 4:2:2 sampled formats (GBGR422 = YUYV 0x8d, BGRG422 = UYVY 0x8c), opaque alpha, non-RT
+    {
+        a750::A7xxFormat hf{};
+        a750::ColorSwap sw{};
+        CHECK(a750::map_pixel_format(gmem::PixelFormat::GBGR422, &hf, &sw));
+        CHECK(hf == a750::A7xxFormat::FmtR8G8R8B8_422Unorm);
+        CHECK(sw == a750::ColorSwap::Wzyx);
+        CHECK(!a750::map_render_target_format(gmem::PixelFormat::GBGR422, &hf, &sw));
+
+        CHECK(a750::map_pixel_format(gmem::PixelFormat::BGRG422, &hf, &sw));
+        CHECK(hf == a750::A7xxFormat::FmtG8R8B8R8_422Unorm);
+        CHECK(sw == a750::ColorSwap::Wzyx);
+        CHECK(!a750::map_render_target_format(gmem::PixelFormat::BGRG422, &hf, &sw));
+
+        a750::Texture2DDesc td{};
+        td.gpu_va = 0x104200000ull;
+        td.width = 64u;
+        td.height = 32u;
+        td.pitch_bytes = 128u;
+        td.format = gmem::PixelFormat::BGRG422;
+        uint32_t d[16]{};
+        a750::encode_tex_descriptor_2d(td, d);
+        CHECK(((d[0] >> 22u) & 0xffu) == static_cast<uint32_t>(a750::A7xxFormat::FmtG8R8B8R8_422Unorm));
+        CHECK(((d[0] >> 13u) & 0x7u) == 5u); // SWIZ_W = ONE (opaque alpha)
+    }
+    std::puts("M3 V52G A1BGR5Unorm Xyzw, Tex3D MIN_LAYERSZ, and native 4:2:2 descriptors verified.");
+}
+
+void test_v57_tile3_uav_descriptor_and_gmem_resolve_window() {
+    using namespace snapmetal;
+
+    // 1. Fix 1A: encode_tex_descriptor_2d sets PITCHALIGN > 0 and SRGB = 0 for TileMode::Tile3
+    //    with is_storage_uav = true, while keeping PITCHALIGN = 0 and SRGB = 0 for Linear UAVs.
+    {
+        auto check_uav = [](gmem::PixelFormat fmt, a750::TileMode tm, uint32_t pitch,
+                            bool srgb_in, uint32_t exp_pitchalign) {
+            a750::Texture2DDesc td{};
+            td.gpu_va = 0x200000000ull;
+            td.width = 256u;
+            td.height = 256u;
+            td.pitch_bytes = pitch;
+            td.mip_levels = 4u;
+            td.samples = 4u;
+            td.format = fmt;
+            td.srgb = srgb_in;
+            td.tile_mode = tm;
+            td.is_storage_uav = true;
+            uint32_t dw[16]{};
+            a750::encode_tex_descriptor_2d(td, dw);
+            CHECK((dw[0] & 0x3u) == static_cast<uint32_t>(tm));
+            CHECK(((dw[0] >> 2u) & 0x1u) == 0u);  // SRGB MUST be 0 on storage UAV
+            CHECK(((dw[0] >> 16u) & 0xfu) == 0u); // MIPLVLS = 0
+            CHECK(((dw[0] >> 20u) & 0x3u) == 0u); // SAMPLES = 0
+            CHECK((dw[2] & 0xfu) == exp_pitchalign);
+        };
+        // TILE6_3 storage UAVs keep hardware TILE6_3 PITCHALIGN (1..4) and clear SRGB=0.
+        check_uav(gmem::PixelFormat::R8Unorm, a750::TileMode::Tile3, 256u, false, 1u);
+        check_uav(gmem::PixelFormat::RG8Unorm, a750::TileMode::Tile3, 512u, false, 1u);
+        check_uav(gmem::PixelFormat::BGRA8Unorm, a750::TileMode::Tile3, 1024u, true, 2u);
+        check_uav(gmem::PixelFormat::RGBA8Unorm, a750::TileMode::Tile3, 1024u, true, 2u);
+        check_uav(gmem::PixelFormat::RGBA16Float, a750::TileMode::Tile3, 2048u, false, 3u);
+        check_uav(gmem::PixelFormat::RGBA32Float, a750::TileMode::Tile3, 4096u, false, 4u);
+        // Linear storage UAVs keep PITCHALIGN = 0 and clear SRGB = 0.
+        check_uav(gmem::PixelFormat::BGRA8Unorm, a750::TileMode::Linear, 1024u, true, 0u);
+        check_uav(gmem::PixelFormat::RGBA16Float, a750::TileMode::Linear, 2048u, false, 0u);
+        check_uav(gmem::PixelFormat::RGBA32Float, a750::TileMode::Linear, 4096u, false, 0u);
+    }
+
+    // 2. Fix 1E: emit_gmem_tile_pass_resolve keeps RB_RESOLVE_CNTL_1 == RB_RESOLVE_WINDOW_OFFSET
+    //    even when edge_shadow_va or bottom_shadow_va are active.
+    {
+        gmem::RenderPassConfig cfg{};
+        cfg.target_width = 1202u;
+        cfg.target_height = 2670u;
+        cfg.colors[0].active = true;
+        cfg.colors[0].format = gmem::PixelFormat::BGRA8Unorm;
+        cfg.colors[0].load = gmem::LoadAction::Clear;
+        cfg.colors[0].store = gmem::StoreAction::Store;
+        const gmem::GmemPlan plan = gmem::GmemPlanner::plan(cfg);
+        CHECK(plan.valid && plan.uses_gmem && plan.num_bins_x >= 1u && plan.num_bins_y >= 2u);
+
+        a750::RenderPassTargetDesc pass{};
+        pass.width = cfg.target_width;
+        pass.height = cfg.target_height;
+        pass.colors[0].active = true;
+        pass.colors[0].gpu_va = 0x10000000ull;
+        pass.colors[0].pitch_bytes = 4800u;
+        pass.colors[0].format = gmem::PixelFormat::BGRA8Unorm;
+        pass.colors[0].load = gmem::LoadAction::Clear;
+        pass.colors[0].store = gmem::StoreAction::Store;
+        pass.colors[0].resolve_x_limit = 1200u;
+        pass.colors[0].edge_shadow_va = 0x20000000ull;
+        pass.colors[0].edge_shadow_pitch_bytes = 4864u;
+        pass.colors[0].resolve_y_limit = 2656u;
+        pass.colors[0].bottom_shadow_va = 0x30000000ull;
+        pass.colors[0].bottom_shadow_pitch_bytes = 4864u;
+        pass.colors[0].bottom_shadow_y_offset = (plan.num_bins_y - 1u) * plan.bin_h;
+
+        std::vector<uint32_t> buf(2048u, 0u);
+        Pm4Stream s(buf.data(), buf.size());
+        CHECK(a750::A750GraphicsEncoder::emit_gmem_tile_pass_resolve(
+            s, pass, plan, plan.num_bins_x - 1u, plan.num_bins_y - 1u));
+
+        uint32_t cur_cntl1 = 0u, cur_win = 0u, resolves = 0u;
+        for (size_t i = 0u; i < s.size_dwords();) {
+            const uint32_t hdr = buf[i];
+            if ((hdr >> 28u) == 4u) {
+                const uint16_t reg = static_cast<uint16_t>((hdr >> 8u) & 0x3ffffu);
+                const uint32_t cnt = hdr & 0x7fu;
+                for (uint32_t k = 0u; k < cnt && i + 1u + k < s.size_dwords(); ++k) {
+                    const uint16_t r = static_cast<uint16_t>(reg + k);
+                    if (r == a750::regs::kRbResolveCntl1) cur_cntl1 = buf[i + 1u + k];
+                    if (r == a750::regs::kRbResolveWindowOffset) cur_win = buf[i + 1u + k];
+                }
+                i += 1u + cnt;
+            } else if ((hdr >> 28u) == 7u) {
+                const uint8_t opc = static_cast<uint8_t>((hdr >> 16u) & 0x7fu);
+                const uint32_t cnt = hdr & 0x7fffu;
+                if (opc == static_cast<uint8_t>(a750::Pm4Opcode::CP_EVENT_WRITE7) && cnt >= 1u &&
+                    (buf[i + 1u] & 0xffu) == static_cast<uint32_t>(a750::A7xxEvent::CcuResolve)) {
+                    CHECK(cur_cntl1 == cur_win);
+                    ++resolves;
+                }
+                i += 1u + cnt;
+            } else {
+                ++i;
+            }
+        }
+        CHECK(resolves >= 2u);
+    }
+    std::puts("M3 V57 TILE6_3 UAV PITCHALIGN/SRGB=0 and GMEM resolve CNTL_1==WINDOW_OFFSET verified.");
+}
+
+void test_v66_opengl_zclip_and_a7xx_lrz_registers() {
+    using namespace snapmetal;
+    // 1. OpenGL [-w, +w] Z-clip: ZERO_GB_SCALE_Z cleared & ZCLAMP_MIN = 2*znear - zfar (0.0 for [0.5, 1.0])
+    {
+        std::vector<uint32_t> buf(512u, 0u);
+        Pm4Stream s(buf.data(), buf.size());
+        a750::ViewportDesc vp{0.0f, 0.0f, 640.0f, 480.0f, 0.5f, 1.0f};
+        a750::ScissorRect sc{0u, 0u, 640u, 480u};
+        CHECK(a750::A750GraphicsEncoder::emit_rasterizer_state(
+            s, a750::CullMode::None, a750::FrontFace::CounterClockwise,
+            false /* clip_depth_clamp */, false /* poly_offset */, false /* multiview */,
+            true /* vp_xform */, true /* opengl_mode */));
+        CHECK(a750::A750GraphicsEncoder::emit_set_viewport_scissor(s, vp, sc, true /* opengl_mode */));
+        bool saw_cl_cntl_gl = false, saw_zclamp_zero = false;
+        for (size_t i = 0u; i < s.size_dwords();) {
+            const uint32_t hdr = buf[i];
+            if ((hdr >> 28u) == 4u) {
+                const uint16_t reg = static_cast<uint16_t>((hdr >> 8u) & 0x3ffffu);
+                const uint32_t cnt = hdr & 0x7fu;
+                for (uint32_t k = 0u; k < cnt && i + 1u + k < s.size_dwords(); ++k) {
+                    const uint16_t r = static_cast<uint16_t>(reg + k);
+                    const uint32_t v = buf[i + 1u + k];
+                    if (r == a750::regs::kGrasClCntl) {
+                        CHECK((v & (1u << 6u)) == 0u); // ZERO_GB_SCALE_Z cleared!
+                        saw_cl_cntl_gl = true;
+                    }
+                    if (r == a750::regs::kGrasClViewportZClampBase) {
+                        CHECK(v == 0u); // 2*0.5 - 1.0 == 0.0f!
+                        saw_zclamp_zero = true;
+                    }
+                }
+                i += 1u + cnt;
+            } else if ((hdr >> 28u) == 7u) {
+                i += 1u + (hdr & 0x7fffu);
+            } else {
+                ++i;
+            }
+        }
+        CHECK(saw_cl_cntl_gl && saw_zclamp_zero);
+    }
+    // 2. A7XX LRZ registers: kGrasLrzDepthBufferInfo (0x8113=4 for D32F), Z_FUNC[13:11], no A6XX bit 9,
+    //    plus LrzCacheInvalidate (0x28) & LrzCacheFlush (0x26) events!
+    {
+        gmem::RenderPassConfig cfg{};
+        cfg.target_width = 512u; cfg.target_height = 512u;
+        cfg.colors[0].active = true; cfg.colors[0].format = gmem::PixelFormat::BGRA8Unorm;
+        cfg.colors[0].load = gmem::LoadAction::Clear; cfg.colors[0].store = gmem::StoreAction::Store;
+        cfg.depth.active = true; cfg.depth.format = gmem::PixelFormat::Depth32Float;
+        cfg.depth.load = gmem::LoadAction::Clear; cfg.depth.store = gmem::StoreAction::DontCare;
+        const gmem::GmemPlan plan = gmem::GmemPlanner::plan(cfg);
+        const a750::LrzBufferLayout llay = a750::compute_lrz_layout(512u, 512u, 1u);
+        a750::RenderPassTargetDesc pass{};
+        pass.width = 512u; pass.height = 512u;
+        pass.colors[0].active = true; pass.colors[0].gpu_va = 0x101000000ull;
+        pass.colors[0].pitch_bytes = 2048u; pass.colors[0].format = gmem::PixelFormat::BGRA8Unorm;
+        pass.colors[0].load = gmem::LoadAction::Clear; pass.colors[0].store = gmem::StoreAction::Store;
+        pass.depth.active = true; pass.depth.gpu_va = 0x102000000ull;
+        pass.depth.pitch_bytes = 2048u; pass.depth.format = gmem::PixelFormat::Depth32Float;
+        pass.depth.load = gmem::LoadAction::Clear; pass.depth.store = gmem::StoreAction::DontCare;
+        pass.lrz.enabled = true;
+        pass.lrz.direction_greater = false;
+        pass.lrz.enable_write_in_binning = true;
+        pass.lrz.buffer_gpu_va = 0x103000000ull;
+        pass.lrz.pitch_bytes = llay.pitch_bytes;
+        pass.lrz.height_blocks = llay.height_blocks;
+        pass.lrz.fast_clear_gpu_va = 0x103010000ull;
+        a750::VscBinningBuffers vsc{};
+        vsc.draw_stream_iova = 0x104000000ull; vsc.draw_stream_stride = 65536u;
+        vsc.prim_stream_iova = 0x104100000ull; vsc.prim_stream_stride = 65536u;
+        vsc.size_iova = 0x104200000ull; vsc.unk_strm_iova = 0x104210000ull;
+        vsc.pipe_w = 1u; vsc.pipe_h = 1u; vsc.num_pipes = plan.num_bins_x * plan.num_bins_y;
+
+        std::vector<uint32_t> buf(4096u, 0u);
+        Pm4Stream s(buf.data(), buf.size());
+        CHECK(a750::A750GraphicsEncoder::emit_a2d_clear_lrz(s, pass.lrz, 1.0f, false));
+        CHECK(a750::A750GraphicsEncoder::emit_begin_vsc_binning(s, pass, plan, vsc));
+        CHECK(a750::A750GraphicsEncoder::emit_end_vsc_binning(s, 0ull, true));
+        CHECK(a750::A750GraphicsEncoder::emit_begin_render_pass_gmem(s, pass, plan, true, false));
+        CHECK(a750::A750GraphicsEncoder::emit_end_render_pass_gmem(s, true, true, true));
+
+        bool saw_db_info = false, saw_cb_cntl = false, saw_zfunc_less = false;
+        bool saw_lrz_inv = false, saw_lrz_flush = false;
+        for (size_t i = 0u; i < s.size_dwords();) {
+            const uint32_t hdr = buf[i];
+            if ((hdr >> 28u) == 4u) {
+                const uint16_t reg = static_cast<uint16_t>((hdr >> 8u) & 0x3ffffu);
+                const uint32_t cnt = hdr & 0x7fu;
+                for (uint32_t k = 0u; k < cnt && i + 1u + k < s.size_dwords(); ++k) {
+                    const uint16_t r = static_cast<uint16_t>(reg + k);
+                    const uint32_t v = buf[i + 1u + k];
+                    if (r == a750::regs::kGrasLrzDepthBufferInfo && v == 4u) saw_db_info = true;
+                    if (r == a750::regs::kGrasLrzCbCntl && v == 0u) saw_cb_cntl = true;
+                    if (r == a750::regs::kGrasLrzCntl && (v & 1u) != 0u) {
+                        CHECK((v & (1u << 9u)) == 0u); // Never emit A6XX bit 9!
+                        if (((v >> 11u) & 0x7u) == 3u) saw_zfunc_less = true; // FUNC_LEQUAL=3
+                    }
+                }
+                i += 1u + cnt;
+            } else if ((hdr >> 28u) == 7u) {
+                const uint8_t opc = static_cast<uint8_t>((hdr >> 16u) & 0x7fu);
+                const uint32_t cnt = hdr & 0x7fffu;
+                if (opc == static_cast<uint8_t>(a750::Pm4Opcode::CP_EVENT_WRITE7) && cnt >= 1u) {
+                    const uint32_t ev = buf[i + 1u] & 0xffu;
+                    if (ev == static_cast<uint32_t>(a750::A7xxEvent::LrzCacheInvalidate)) saw_lrz_inv = true;
+                    if (ev == static_cast<uint32_t>(a750::A7xxEvent::LrzCacheFlush)) saw_lrz_flush = true;
+                }
+                i += 1u + cnt;
+            } else {
+                ++i;
+            }
+        }
+        CHECK(saw_db_info && saw_cb_cntl && saw_zfunc_less && saw_lrz_inv && saw_lrz_flush);
+    }
+    std::puts("M3 V66 OpenGL Z-clip, RB_CCU_CNTL=0x4, UBWC >>7/>>4, and A7XX LRZ registers/events verified.");
+}
+
+void test_v68_trifan_gmem_fast_clear_disable_and_clear_last() {
+    using namespace snapmetal;
+    // 1. TriangleFan (DI_PT_TRIFAN = 5) direct & indexed draws (Bilibili 4-vertex GL_TRIANGLE_FAN video quad)
+    {
+        std::vector<uint32_t> buf(256u, 0u);
+        Pm4Stream s(buf.data(), buf.size());
+        CHECK(a750::A750GraphicsEncoder::emit_draw(s, a750::PrimitiveTopology::TriangleFan, 4u, 1u, 0u, 0u));
+        CHECK(a750::A750GraphicsEncoder::emit_draw_indexed(
+            s, a750::PrimitiveTopology::TriangleFan, a750::IndexType::Uint16, 0x105000000ull, 4u, 1u, 0, 0u));
+        uint32_t direct_hdr = 0u, indexed_hdr = 0u;
+        bool saw_pc_restart = false, saw_vpc_restart = false, saw_restart_idx = false;
+        for (size_t i = 0u; i < s.size_dwords();) {
+            const uint32_t hdr = buf[i];
+            if ((hdr >> 28u) == 7u) {
+                const uint8_t opc = static_cast<uint8_t>((hdr >> 16u) & 0x7fu);
+                const uint32_t cnt = hdr & 0x7fffu;
+                if (opc == static_cast<uint8_t>(a750::Pm4Opcode::CP_DRAW_INDX_OFFSET) && cnt >= 1u) {
+                    const uint32_t d0 = buf[i + 1u];
+                    if (direct_hdr == 0u) direct_hdr = d0;
+                    else indexed_hdr = d0;
+                }
+                i += 1u + cnt;
+            } else if ((hdr >> 28u) == 4u) {
+                const uint16_t reg = static_cast<uint16_t>((hdr >> 8u) & 0x3ffffu);
+                const uint32_t cnt = hdr & 0x7fu;
+                for (uint32_t k = 0u; k < cnt && i + 1u + k < s.size_dwords(); ++k) {
+                    const uint16_t r = static_cast<uint16_t>(reg + k);
+                    const uint32_t v = buf[i + 1u + k];
+                    if (r == a750::regs::kPcCntl && v == 1u) saw_pc_restart = true;
+                    if (r == a750::regs::kVpcPcCntl && v == 1u) saw_vpc_restart = true;
+                    if (r == a750::regs::kPcRestartIndex && v == 0xffffu) saw_restart_idx = true;
+                }
+                i += 1u + cnt;
+            } else {
+                ++i;
+            }
+        }
+        CHECK((direct_hdr & 0x3fu) == 5u);  // DI_PT_TRIFAN = 5
+        CHECK((indexed_hdr & 0x3fu) == 5u); // DI_PT_TRIFAN = 5
+        CHECK(saw_pc_restart && saw_vpc_restart && saw_restart_idx);
+    }
+    // 2. disable_gmem_fast_clear sets RB_CCU_CNTL bit 0 (and resets to 0 on end), and
+    //    BLIT_EVENT_CLEAR sets RB_RESOLVE_OPERATION.LAST (1<<8) + emits CcuResolveClean (0x14).
+    {
+        gmem::RenderPassConfig cfg{};
+        cfg.target_width = 192u; cfg.target_height = 192u;
+        cfg.colors[0].active = true; cfg.colors[0].format = gmem::PixelFormat::RGBA16Float;
+        cfg.colors[0].load = gmem::LoadAction::Clear; cfg.colors[0].store = gmem::StoreAction::Store;
+        const gmem::GmemPlan plan = gmem::GmemPlanner::plan(cfg);
+        a750::RenderPassTargetDesc pass{};
+        pass.width = 192u; pass.height = 192u;
+        pass.disable_gmem_fast_clear = true;
+        pass.concurrent_resolve = true;
+        pass.colors[0].active = true; pass.colors[0].gpu_va = 0x106000000ull;
+        pass.colors[0].pitch_bytes = 192u * 8u; pass.colors[0].format = gmem::PixelFormat::RGBA16Float;
+        pass.colors[0].load = gmem::LoadAction::Clear; pass.colors[0].store = gmem::StoreAction::Store;
+
+        std::vector<uint32_t> buf(2048u, 0u);
+        Pm4Stream s(buf.data(), buf.size());
+        CHECK(a750::A750GraphicsEncoder::emit_begin_render_pass_gmem(s, pass, plan, false, false));
+        CHECK(a750::A750GraphicsEncoder::emit_gmem_tile_pass_begin(s, pass, plan, 0u, 0u));
+        CHECK(a750::A750GraphicsEncoder::emit_end_render_pass_gmem(s, false, true, false, true));
+
+        bool saw_ccu_disable = false, saw_ccu_reset = false;
+        bool saw_clear_last = false, saw_resolve_clean = false, saw_end_resolve_grp = false;
+        for (size_t i = 0u; i < s.size_dwords();) {
+            const uint32_t hdr = buf[i];
+            if ((hdr >> 28u) == 4u) {
+                const uint16_t reg = static_cast<uint16_t>((hdr >> 8u) & 0x3ffffu);
+                const uint32_t cnt = hdr & 0x7fu;
+                for (uint32_t k = 0u; k < cnt && i + 1u + k < s.size_dwords(); ++k) {
+                    const uint16_t r = static_cast<uint16_t>(reg + k);
+                    const uint32_t v = buf[i + 1u + k];
+                    if (r == a750::regs::kRbCcuCntl) {
+                        if (v == 0x5u) saw_ccu_disable = true;
+                        if (saw_ccu_disable && v == 0u) saw_ccu_reset = true;
+                    }
+                    if (r == a750::regs::kRbResolveOperation && (v & (1u << 8u)) != 0u) {
+                        saw_clear_last = true;
+                    }
+                }
+                i += 1u + cnt;
+            } else if ((hdr >> 28u) == 7u) {
+                const uint8_t opc = static_cast<uint8_t>((hdr >> 16u) & 0x7fu);
+                const uint32_t cnt = hdr & 0x7fffu;
+                if (opc == static_cast<uint8_t>(a750::Pm4Opcode::CP_EVENT_WRITE7) && cnt >= 1u) {
+                    const uint32_t ev = buf[i + 1u] & 0xffu;
+                    if (ev == static_cast<uint32_t>(a750::A7xxEvent::CcuResolveClean)) saw_resolve_clean = true;
+                    if (ev == static_cast<uint32_t>(a750::A7xxEvent::CcuEndResolveGroup)) saw_end_resolve_grp = true;
+                }
+                i += 1u + cnt;
+            } else {
+                ++i;
+            }
+        }
+        CHECK(saw_ccu_disable && saw_ccu_reset && saw_clear_last && saw_resolve_clean && !saw_end_resolve_grp);
+    }
+    std::puts("M3 V68 TriangleFan (DI_PT_TRIFAN=5), RB_CCU_CNTL fast-clear disable, and BLIT_EVENT_CLEAR LAST/CcuResolveClean verified.");
+}
+
+void test_v83_a7xx_lrz_silicon_clear_cb_and_cntl2() {
+    using namespace snapmetal;
+    // 1. Hardware A7XX LRZ_CLEAR (0x25) sequence programs exact a6xx.xml bitfields:
+    //    GRAS_LRZ_BUFFER_BASE (0x8103/0x8104), GRAS_LRZ_BUFFER_PITCH (0x8105: PITCH[7:0] shr=6,
+    //    ARRAY_PITCH[28:10] shr=8), GRAS_LRZ_FAST_CLEAR_BUFFER_BASE (0x8106/0x8107),
+    //    GRAS_LRZ_VIEW_INFO (0x810a = 1u << 16u), GRAS_LRZ_DEPTH_BUFFER_INFO (0x8113 = 4),
+    //    GRAS_LRZ_CB_CNTL (0x8007: DOUBLE_BUFFER_PITCH[31:8] shr=8), GRAS_LRZ_DEPTH_CLEAR (0x8111),
+    //    followed by LrzClear (0x25) + LrzCacheFlush (0x26) + WFI + LrzCacheInvalidate (0x28) + WFI.
+    {
+        a750::LrzBufferDesc lrz{};
+        lrz.enabled = true;
+        lrz.direction_greater = true;
+        lrz.enable_write_in_binning = true;
+        lrz.fc_enable = true;
+        lrz.buffer_gpu_va = 0x104000000ull;
+        lrz.fast_clear_gpu_va = 0x104100000ull;
+        lrz.pitch_bytes = 512u;
+        lrz.height_blocks = 128u;
+        lrz.array_pitch_bytes = 65536u;
+        lrz.double_buffer_pitch_bytes = 65536u;
+        lrz.depth_format = 4u; // DEPTH6_32
+
+        std::vector<uint32_t> buf(256u, 0u);
+        Pm4Stream s(buf.data(), buf.size());
+        CHECK(a750::A750GraphicsEncoder::emit_a2d_clear_lrz(s, lrz, 0.0f, false));
+
+        uint32_t got_pitch = 0u, got_view = 0u, got_cb = 0u, got_depth_clear = 0xffffffffu;
+        uint32_t got_depth_info = 0u;
+        uint64_t got_fc_va = 0ull;
+        bool saw_lrz_clear = false, saw_lrz_flush = false, saw_lrz_inval = false;
+        bool saw_cp_blit = false;
+        for (size_t i = 0u; i < s.size_dwords();) {
+            const uint32_t hdr = buf[i];
+            if ((hdr >> 28u) == 4u) {
+                const uint16_t reg = static_cast<uint16_t>((hdr >> 8u) & 0x3ffffu);
+                const uint32_t cnt = hdr & 0x7fu;
+                for (uint32_t k = 0u; k < cnt && i + 1u + k < s.size_dwords(); ++k) {
+                    const uint16_t r = static_cast<uint16_t>(reg + k);
+                    const uint32_t v = buf[i + 1u + k];
+                    if (r == a750::regs::kGrasLrzBufferPitch) got_pitch = v;
+                    if (r == a750::regs::kGrasLrzDepthView) got_view = v;
+                    if (r == a750::regs::kGrasLrzCbCntl) got_cb = v;
+                    if (r == a750::regs::kGrasLrzDepthClear) got_depth_clear = v;
+                    if (r == a750::regs::kGrasLrzDepthBufferInfo) got_depth_info = v;
+                    if (r == a750::regs::kGrasLrzFastClearBufferBaseLo) {
+                        got_fc_va = (got_fc_va & 0xffffffff00000000ull) | v;
+                    }
+                    if (r == static_cast<uint16_t>(a750::regs::kGrasLrzFastClearBufferBaseLo + 1u)) {
+                        got_fc_va = (got_fc_va & 0xffffffffull) | (static_cast<uint64_t>(v) << 32u);
+                    }
+                }
+                i += 1u + cnt;
+            } else if ((hdr >> 28u) == 7u) {
+                const uint8_t opc = static_cast<uint8_t>((hdr >> 16u) & 0x7fu);
+                const uint32_t cnt = hdr & 0x7fffu;
+                if (opc == static_cast<uint8_t>(a750::Pm4Opcode::CP_EVENT_WRITE7) && cnt >= 1u) {
+                    const uint32_t ev = buf[i + 1u] & 0xffu;
+                    if (ev == static_cast<uint32_t>(a750::A7xxEvent::LrzClear)) saw_lrz_clear = true;
+                    if (ev == static_cast<uint32_t>(a750::A7xxEvent::LrzCacheFlush)) saw_lrz_flush = true;
+                    if (ev == static_cast<uint32_t>(a750::A7xxEvent::LrzCacheInvalidate)) saw_lrz_inval = true;
+                }
+                if (opc == static_cast<uint8_t>(a750::Pm4Opcode::CP_BLIT)) saw_cp_blit = true;
+                i += 1u + cnt;
+            } else {
+                ++i;
+            }
+        }
+        CHECK(got_pitch == ((512u >> 6u) | ((65536u >> 8u) << 10u)));
+        CHECK(got_view == (1u << 16u));
+        CHECK(got_cb == ((65536u >> 8u) << 8u));
+        CHECK(got_depth_clear == 0u);
+        CHECK(got_depth_info == 4u);
+        CHECK(got_fc_va == 0x104100000ull);
+        CHECK(saw_lrz_clear && saw_lrz_flush && saw_lrz_inval);
+        CHECK(!saw_cp_blit); // Hardware LRZ_CLEAR handles FC clear without slow A2D fill!
+    }
+
+    // 1b. v84 A7XX LRZ invariants:
+    //     - compute_lrz_layout().fast_clear_bytes == 0x1800u
+    //     - GRAS_LRZ_CNTL == 1u and GRAS_LRZ_CNTL2 == (1u | (fc<<1)) immediately before LrzClear (0x25)
+    //     - GRAS_LRZ_DEPTH_CLEAR emitted on BOTH BV (emit_begin_vsc_binning) and BR (emit_begin_render_pass_gmem)
+    //     - LrzCacheFlush emitted BEFORE zeroing GRAS_LRZ_CNTL* in emit_end_render_pass_gmem
+    //     - !fc_enable dirties fc1 (1024 B) via A2D fill after clearing lrz_bo
+    {
+        const a750::LrzBufferLayout llay = a750::compute_lrz_layout(1200u, 2670u, 1u);
+        CHECK(llay.valid && llay.fast_clear_bytes == 0x1800u);
+
+        auto check_lrz_clear_cntl = [](const uint32_t* d, size_t n, uint32_t want_cntl2) {
+            uint32_t last_cntl = 0xffffffffu, last_cntl2 = 0xffffffffu;
+            bool saw_clear = false;
+            bool saw_dc = false;
+            for (size_t i = 0u; i < n;) {
+                const uint32_t hdr = d[i];
+                if ((hdr >> 28u) == 4u) {
+                    const uint16_t reg = static_cast<uint16_t>((hdr >> 8u) & 0x3ffffu);
+                    const uint32_t cnt = hdr & 0x7fu;
+                    for (uint32_t k = 0u; k < cnt && i + 1u + k < n; ++k) {
+                        const uint16_t r = static_cast<uint16_t>(reg + k);
+                        const uint32_t v = d[i + 1u + k];
+                        if (r == a750::regs::kGrasLrzCntl) last_cntl = v;
+                        if (r == a750::regs::kGrasLrzCntl2) last_cntl2 = v;
+                        if (r == a750::regs::kGrasLrzDepthClear) saw_dc = true;
+                    }
+                    i += 1u + cnt;
+                } else if ((hdr >> 28u) == 7u) {
+                    const uint8_t opc = static_cast<uint8_t>((hdr >> 16u) & 0x7fu);
+                    const uint32_t cnt = hdr & 0x7fffu;
+                    if (opc == static_cast<uint8_t>(a750::Pm4Opcode::CP_EVENT_WRITE7) && cnt >= 1u &&
+                        (d[i + 1u] & 0xffu) == static_cast<uint32_t>(a750::A7xxEvent::LrzClear)) {
+                        CHECK(last_cntl == 1u);
+                        CHECK(last_cntl2 == want_cntl2);
+                        saw_clear = true;
+                    }
+                    i += 1u + cnt;
+                } else {
+                    ++i;
+                }
+            }
+            CHECK(saw_clear && saw_dc);
+        };
+
+        a750::LrzBufferDesc lrz_fc{};
+        lrz_fc.enabled = true;
+        lrz_fc.fc_enable = true;
+        lrz_fc.buffer_gpu_va = 0x104000000ull;
+        lrz_fc.fast_clear_gpu_va = 0x104100000ull;
+        lrz_fc.pitch_bytes = 512u;
+        lrz_fc.height_blocks = 128u;
+        std::vector<uint32_t> fc_buf(256u, 0u);
+        Pm4Stream fc_s(fc_buf.data(), fc_buf.size());
+        CHECK(a750::A750GraphicsEncoder::emit_a2d_clear_lrz(fc_s, lrz_fc, 0.0f, false));
+        check_lrz_clear_cntl(fc_buf.data(), fc_s.size_dwords(), 0x3u);
+
+        a750::LrzBufferDesc lrz_nofc = lrz_fc;
+        lrz_nofc.fc_enable = false;
+        std::vector<uint32_t> nofc_buf(512u, 0u);
+        Pm4Stream nofc_s(nofc_buf.data(), nofc_buf.size());
+        CHECK(a750::A750GraphicsEncoder::emit_a2d_clear_lrz(nofc_s, lrz_nofc, 1.0f, false));
+        check_lrz_clear_cntl(nofc_buf.data(), nofc_s.size_dwords(), 0x1u);
+        uint32_t a2d_blits = 0u;
+        bool saw_fc_dst = false;
+        for (size_t i = 0u; i < nofc_s.size_dwords();) {
+            const uint32_t hdr = nofc_buf[i];
+            if ((hdr >> 28u) == 4u) {
+                const uint16_t reg = static_cast<uint16_t>((hdr >> 8u) & 0x3ffffu);
+                const uint32_t cnt = hdr & 0x7fu;
+                for (uint32_t k = 0u; k < cnt && i + 1u + k < nofc_s.size_dwords(); ++k) {
+                    if (static_cast<uint16_t>(reg + k) == a750::regs::kRbA2dDestBufferBaseLo &&
+                        nofc_buf[i + 1u + k] == 0x04100000u) {
+                        saw_fc_dst = true;
+                    }
+                }
+                i += 1u + cnt;
+            } else if ((hdr >> 28u) == 7u) {
+                const uint8_t opc = static_cast<uint8_t>((hdr >> 16u) & 0x7fu);
+                if (opc == static_cast<uint8_t>(a750::Pm4Opcode::CP_BLIT)) ++a2d_blits;
+                i += 1u + (hdr & 0x7fffu);
+            } else {
+                ++i;
+            }
+        }
+        CHECK(a2d_blits == 2u && saw_fc_dst);
+
+        gmem::RenderPassConfig cfg{};
+        cfg.target_width = 512u; cfg.target_height = 512u;
+        cfg.colors[0].active = true; cfg.colors[0].format = gmem::PixelFormat::BGRA8Unorm;
+        cfg.colors[0].load = gmem::LoadAction::Clear; cfg.colors[0].store = gmem::StoreAction::Store;
+        cfg.depth.active = true; cfg.depth.format = gmem::PixelFormat::Depth32Float;
+        cfg.depth.load = gmem::LoadAction::Clear; cfg.depth.store = gmem::StoreAction::Store;
+        const gmem::GmemPlan plan = gmem::GmemPlanner::plan(cfg);
+        a750::RenderPassTargetDesc p2{};
+        p2.width = 512u; p2.height = 512u;
+        p2.colors[0].active = true; p2.colors[0].gpu_va = 0x101000000ull;
+        p2.colors[0].pitch_bytes = 2048u; p2.colors[0].format = gmem::PixelFormat::BGRA8Unorm;
+        p2.colors[0].load = gmem::LoadAction::Clear; p2.colors[0].store = gmem::StoreAction::Store;
+        p2.depth.active = true; p2.depth.gpu_va = 0x102000000ull;
+        p2.depth.pitch_bytes = 2048u; p2.depth.format = gmem::PixelFormat::Depth32Float;
+        p2.depth.load = gmem::LoadAction::Clear; p2.depth.store = gmem::StoreAction::Store;
+        p2.lrz = lrz_fc;
+        p2.lrz.enable_write_in_binning = false; // Read-only LRZ must set FORCE_LRZ_WRITE_DIS!
+        p2.lrz.reused_from_prev = false;
+        p2.lrz.clear_depth = 0.0f;
+        a750::VscBinningBuffers vsc2{};
+        vsc2.draw_stream_iova = 0x105000000ull; vsc2.prim_stream_iova = 0x105100000ull;
+        vsc2.size_iova = 0x105200000ull; vsc2.pipe_w = 1u; vsc2.pipe_h = 1u; vsc2.num_pipes = 1u;
+
+        std::vector<uint32_t> bv2(512u, 0u);
+        Pm4Stream bv2_s(bv2.data(), bv2.size());
+        CHECK(a750::A750GraphicsEncoder::emit_begin_vsc_binning(bv2_s, p2, plan, vsc2));
+        check_lrz_clear_cntl(bv2.data(), bv2_s.size_dwords(), 0x3u);
+
+        std::vector<uint32_t> br2(512u, 0u);
+        Pm4Stream br2_s(br2.data(), br2.size());
+        CHECK(a750::A750GraphicsEncoder::emit_begin_render_pass_gmem(br2_s, p2, plan, true, false));
+        bool saw_br_dc = false, saw_br_wdis = false;
+        for (size_t i = 0u; i < br2_s.size_dwords();) {
+            const uint32_t hdr = br2[i];
+            if ((hdr >> 28u) == 4u) {
+                const uint16_t reg = static_cast<uint16_t>((hdr >> 8u) & 0x3ffffu);
+                const uint32_t cnt = hdr & 0x7fu;
+                for (uint32_t k = 0u; k < cnt && i + 1u + k < br2_s.size_dwords(); ++k) {
+                    const uint16_t r = static_cast<uint16_t>(reg + k);
+                    const uint32_t v = br2[i + 1u + k];
+                    if (r == a750::regs::kGrasLrzDepthClear && v == 0u) saw_br_dc = true;
+                    if (r == a750::regs::kRbCntl && (v & (1u << 21u)) != 0u &&
+                        ((v >> 24u) & 0x7u) == 0u) {
+                        saw_br_wdis = true;
+                    }
+                }
+                i += 1u + cnt;
+            } else if ((hdr >> 28u) == 7u) {
+                i += 1u + (hdr & 0x7fffu);
+            } else {
+                ++i;
+            }
+        }
+        CHECK(saw_br_dc && saw_br_wdis);
+
+        std::vector<uint32_t> end2(512u, 0u);
+        Pm4Stream end2_s(end2.data(), end2.size());
+        CHECK(a750::A750GraphicsEncoder::emit_end_render_pass_gmem(
+            end2_s, true, true, false, false, false, false, true, true));
+        size_t flush_pos = SIZE_MAX, zero_cntl_pos = SIZE_MAX;
+        uint32_t cntl_before_flush = 0xffffffffu, cntl2_before_flush = 0xffffffffu;
+        for (size_t i = 0u; i < end2_s.size_dwords();) {
+            const uint32_t hdr = end2[i];
+            if ((hdr >> 28u) == 4u) {
+                const uint16_t reg = static_cast<uint16_t>((hdr >> 8u) & 0x3ffffu);
+                const uint32_t cnt = hdr & 0x7fu;
+                for (uint32_t k = 0u; k < cnt && i + 1u + k < end2_s.size_dwords(); ++k) {
+                    const uint16_t r = static_cast<uint16_t>(reg + k);
+                    const uint32_t v = end2[i + 1u + k];
+                    if (r == a750::regs::kGrasLrzCntl) {
+                        if (flush_pos == SIZE_MAX) cntl_before_flush = v;
+                        if (v == 0u && zero_cntl_pos == SIZE_MAX) zero_cntl_pos = i;
+                    }
+                    if (r == a750::regs::kGrasLrzCntl2 && flush_pos == SIZE_MAX) {
+                        cntl2_before_flush = v;
+                    }
+                }
+                i += 1u + cnt;
+            } else if ((hdr >> 28u) == 7u) {
+                const uint8_t opc = static_cast<uint8_t>((hdr >> 16u) & 0x7fu);
+                const uint32_t cnt = hdr & 0x7fffu;
+                if (opc == static_cast<uint8_t>(a750::Pm4Opcode::CP_EVENT_WRITE7) && cnt >= 1u &&
+                    (end2[i + 1u] & 0xffu) == static_cast<uint32_t>(a750::A7xxEvent::LrzCacheFlush)) {
+                    flush_pos = i;
+                }
+                i += 1u + cnt;
+            } else {
+                ++i;
+            }
+        }
+        CHECK(flush_pos != SIZE_MAX && zero_cntl_pos != SIZE_MAX && flush_pos < zero_cntl_pos);
+        CHECK(cntl_before_flush == 1u && cntl2_before_flush == 0x3u);
+    }
+
+    // 2. BV vs BR register consistency:
+    //    - BV sets GRAS_LRZ_CNTL with LRZ_WRITE (bit 1) + DIR_WRITE (bit 8) and GRAS_LRZ_CNTL2 = 0x3.
+    //    - BR sets GRAS_LRZ_CNTL with LRZ_WRITE=0, DIR_WRITE=0, and identical GRAS_LRZ_CNTL2 = 0x3,
+    //      GRAS_LRZ_CB_CNTL, and GRAS_LRZ_BUFFER_PITCH (including ARRAY_PITCH).
+    //    - filter_vsc_binning_ib2 preserves GRAS_LRZ_CNTL2, and build_vsc_tile_replay_ib2 strips
+    //      BOTH LRZ_WRITE (bit 1) and DIR_WRITE (bit 8) from per-draw GRAS_LRZ_CNTL!
+    {
+        gmem::RenderPassConfig cfg{};
+        cfg.target_width = 512u; cfg.target_height = 512u;
+        cfg.colors[0].active = true; cfg.colors[0].format = gmem::PixelFormat::RGBA16Float;
+        cfg.colors[0].load = gmem::LoadAction::Clear; cfg.colors[0].store = gmem::StoreAction::Store;
+        cfg.depth.active = true; cfg.depth.format = gmem::PixelFormat::Depth32Float;
+        cfg.depth.load = gmem::LoadAction::Clear; cfg.depth.store = gmem::StoreAction::Store;
+        const gmem::GmemPlan plan = gmem::GmemPlanner::plan(cfg);
+        CHECK(plan.valid && plan.uses_gmem);
+
+        a750::RenderPassTargetDesc pass{};
+        pass.width = 512u; pass.height = 512u;
+        pass.concurrent_binning = true;
+        pass.colors[0].active = true; pass.colors[0].gpu_va = 0x101000000ull;
+        pass.colors[0].pitch_bytes = 4096u; pass.colors[0].format = gmem::PixelFormat::RGBA16Float;
+        pass.colors[0].load = gmem::LoadAction::Clear; pass.colors[0].store = gmem::StoreAction::Store;
+        pass.depth.active = true; pass.depth.gpu_va = 0x102000000ull;
+        pass.depth.pitch_bytes = 2048u; pass.depth.format = gmem::PixelFormat::Depth32Float;
+        pass.depth.load = gmem::LoadAction::Clear; pass.depth.store = gmem::StoreAction::Store;
+        pass.lrz.enabled = true;
+        pass.lrz.direction_greater = true;
+        pass.lrz.enable_write_in_binning = true;
+        pass.lrz.fc_enable = true;
+        pass.lrz.buffer_gpu_va = 0x104000000ull;
+        pass.lrz.fast_clear_gpu_va = 0x104100000ull;
+        pass.lrz.pitch_bytes = 256u;
+        pass.lrz.height_blocks = 64u;
+        pass.lrz.array_pitch_bytes = 16384u;
+        pass.lrz.double_buffer_pitch_bytes = 16384u;
+        pass.lrz.depth_format = 4u;
+
+        a750::VscBinningBuffers vsc{};
+        vsc.draw_stream_iova = 0x105000000ull;
+        vsc.prim_stream_iova = 0x105100000ull;
+        vsc.size_iova = 0x105200000ull;
+        vsc.draw_stream_stride = 65536u;
+        vsc.prim_stream_stride = 65536u;
+        vsc.pipe_w = 1u; vsc.pipe_h = 1u; vsc.num_pipes = 1u;
+
+        auto scan_lrz_regs = [](const uint32_t* d, size_t n, uint32_t* out_cntl,
+                                uint32_t* out_cntl2, uint32_t* out_pitch, uint32_t* out_cb) {
+            for (size_t i = 0u; i < n;) {
+                const uint32_t hdr = d[i];
+                if ((hdr >> 28u) == 4u) {
+                    const uint16_t reg = static_cast<uint16_t>((hdr >> 8u) & 0x3ffffu);
+                    const uint32_t cnt = hdr & 0x7fu;
+                    for (uint32_t k = 0u; k < cnt && i + 1u + k < n; ++k) {
+                        const uint16_t r = static_cast<uint16_t>(reg + k);
+                        const uint32_t v = d[i + 1u + k];
+                        if (r == a750::regs::kGrasLrzCntl) *out_cntl = v;
+                        if (r == a750::regs::kGrasLrzCntl2) *out_cntl2 = v;
+                        if (r == a750::regs::kGrasLrzBufferPitch) *out_pitch = v;
+                        if (r == a750::regs::kGrasLrzCbCntl) *out_cb = v;
+                    }
+                    i += 1u + cnt;
+                } else if ((hdr >> 28u) == 7u) {
+                    i += 1u + (hdr & 0x7fffu);
+                } else {
+                    ++i;
+                }
+            }
+        };
+
+        std::vector<uint32_t> bv_buf(512u, 0u);
+        Pm4Stream bv_s(bv_buf.data(), bv_buf.size());
+        CHECK(a750::A750GraphicsEncoder::emit_begin_vsc_binning(bv_s, pass, plan, vsc));
+        uint32_t bv_cntl = 0u, bv_cntl2 = 0u, bv_pitch = 0u, bv_cb = 0u;
+        scan_lrz_regs(bv_buf.data(), bv_s.size_dwords(), &bv_cntl, &bv_cntl2, &bv_pitch, &bv_cb);
+        CHECK((bv_cntl & (1u << 0u)) != 0u);  // ENABLE
+        CHECK((bv_cntl & (1u << 1u)) != 0u);  // LRZ_WRITE
+        CHECK((bv_cntl & (1u << 2u)) != 0u);  // GREATER
+        CHECK((bv_cntl & (1u << 8u)) != 0u);  // DIR_WRITE
+        CHECK((bv_cntl & ((1u << 3u) | (1u << 9u))) == 0u); // No A6XX bits on A7XX!
+        CHECK(bv_cntl2 == 0x3u);              // DISABLE_ON_WRONG_DIR | FC_ENABLE
+        CHECK(bv_pitch == ((256u >> 6u) | ((16384u >> 8u) << 10u)));
+        CHECK(bv_cb == ((16384u >> 8u) << 8u));
+
+        std::vector<uint32_t> br_buf(512u, 0u);
+        Pm4Stream br_s(br_buf.data(), br_buf.size());
+        CHECK(a750::A750GraphicsEncoder::emit_begin_render_pass_gmem(br_s, pass, plan, true, false));
+        uint32_t br_cntl = 0u, br_cntl2 = 0u, br_pitch = 0u, br_cb = 0u;
+        scan_lrz_regs(br_buf.data(), br_s.size_dwords(), &br_cntl, &br_cntl2, &br_pitch, &br_cb);
+        CHECK((br_cntl & (1u << 0u)) != 0u);  // ENABLE
+        CHECK((br_cntl & (1u << 1u)) == 0u);  // LRZ_WRITE=0 in BR
+        CHECK((br_cntl & (1u << 8u)) == 0u);  // DIR_WRITE=0 in BR
+        CHECK(br_cntl2 == 0x3u);
+        CHECK(br_pitch == bv_pitch);
+        CHECK(br_cb == bv_cb);
+
+        // Verify per-draw IB2 filtering (BV keeps GRAS_LRZ_CNTL2 + DIR_WRITE; BR strips LRZ_WRITE & DIR_WRITE)
+        std::vector<uint32_t> src_ib(64u, 0u);
+        Pm4Stream src_s(src_ib.data(), src_ib.size());
+        a750::DepthStencilDrawState ds{};
+        ds.depth_test_enable = true;
+        ds.depth_write_enable = true;
+        ds.depth_compare = a750::CompareFunc::GreaterEqual;
+        ds.emit_per_draw_lrz = true;
+        ds.gras_lrz_cntl = bv_cntl;
+        ds.gras_lrz_cntl2 = 0x3u;
+        ds.rb_lrz_enable = true;
+        CHECK(a750::A750GraphicsEncoder::emit_depth_stencil_state_fast(src_s, ds));
+        CHECK(src_s.emit_draw_indx_offset(4u /* DI_PT_TRILIST */, 2u /* AUTO_INDEX */, 1u, 3u));
+
+        std::vector<uint32_t> filt_bv(128u, 0u);
+        Pm4Stream filt_bv_s(filt_bv.data(), filt_bv.size());
+        CHECK(a750::A750GraphicsEncoder::filter_vsc_binning_ib2(
+            src_ib.data(), src_s.size_dwords(), filt_bv_s));
+        uint32_t f_bv_cntl = 0u, f_bv_cntl2 = 0u, f_d1 = 0u, f_d2 = 0u;
+        scan_lrz_regs(filt_bv.data(), filt_bv_s.size_dwords(), &f_bv_cntl, &f_bv_cntl2, &f_d1, &f_d2);
+        CHECK(f_bv_cntl == bv_cntl);
+        CHECK(f_bv_cntl2 == 0x3u);
+
+        std::vector<uint32_t> filt_br(128u, 0u);
+        Pm4Stream filt_br_s(filt_br.data(), filt_br.size());
+        auto dummy_stage = [](void*, const uint32_t*, size_t) noexcept -> uint64_t {
+            return 0x106000000ull;
+        };
+        CHECK(a750::A750GraphicsEncoder::build_vsc_tile_replay_ib2(
+            src_ib.data(), src_s.size_dwords(), filt_br_s, dummy_stage, nullptr));
+        uint32_t f_br_cntl = 0u, f_br_cntl2 = 0u;
+        scan_lrz_regs(filt_br.data(), filt_br_s.size_dwords(), &f_br_cntl, &f_br_cntl2, &f_d1, &f_d2);
+        CHECK((f_br_cntl & ((1u << 1u) | (1u << 8u))) == 0u);
+        CHECK((f_br_cntl & (1u << 0u)) != 0u);
+        CHECK(f_br_cntl2 == 0x3u);
+    }
+    std::puts("M3 V83 A7XX hardware LRZ_CLEAR (0x25), GRAS_LRZ_CB_CNTL, ARRAY_PITCH, DIR_WRITE, and GRAS_LRZ_CNTL2 verified.");
 }
 
 } // namespace
@@ -2190,6 +3073,11 @@ int main() {
     test_v25_color_swap_gmem_clear_and_formats();
     test_v30_ubwc_r16f_rg8_layout_and_flag_shifts();
     test_v51_gmem_parallelism_lrz_ubwc_a2d_and_planner();
+    test_v52g_a1bgr5_tex3d_min_layersz_and_422();
+    test_v57_tile3_uav_descriptor_and_gmem_resolve_window();
+    test_v66_opengl_zclip_and_a7xx_lrz_registers();
+    test_v68_trifan_gmem_fast_clear_disable_and_clear_last();
+    test_v83_a7xx_lrz_silicon_clear_cb_and_cntl2();
     std::puts("ALL SNAPMETAL M3 3D TESTS PASSED.");
     return 0;
 }

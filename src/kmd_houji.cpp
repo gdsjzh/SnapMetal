@@ -5,6 +5,7 @@
 
 #include <algorithm>
 #include <array>
+#include <chrono>
 #include <cmath>
 #include <cstdlib>
 #include <cstring>
@@ -13,6 +14,8 @@
 #ifdef SNAPMETAL_WITH_IOKIT
 #include <dlfcn.h>
 #include <mach/mach.h>
+#include <mach/mach_time.h>
+#include <unistd.h>
 #endif
 
 namespace snapmetal::kmd {
@@ -179,7 +182,7 @@ bool MockKmdTransport::bo_import(const AbiBoImport& req, AbiBoAllocReply* out) {
 
 bool MockKmdTransport::bo_map(const AbiBoMap& req, AbiBoMapReply* out) {
     if (!out || req.reserved != 0 || (req.permissions & 1u) == 0 || (req.permissions & ~3u) != 0 ||
-        req.writeback > 1u || (req.shareability != 2u && req.shareability != 3u) ||
+        req.writeback > 2u || (req.shareability != 2u && req.shareability != 3u) ||
         (req.iova & 4095u) != 0) {
         return false;
     }
@@ -197,7 +200,7 @@ bool MockKmdTransport::bo_cpu_map(uint64_t handle,
                                   void** out_ptr,
                                   uint64_t* out_bytes,
                                   uint32_t* out_token) {
-    if (!out_ptr || !out_bytes || !out_token) {
+    if (!out_ptr || !out_bytes || !out_token || mock_cpu_map_fail_.load(std::memory_order_relaxed)) {
         return false;
     }
     std::lock_guard<std::mutex> lock(mock_mu_);
@@ -380,18 +383,25 @@ void MockKmdTransport::simulate_compute_dispatch(
             const uint8_t st = static_cast<uint8_t>((w >> 50) & 0x7u);
             const uint8_t dt = static_cast<uint8_t>((w >> 46) & 0x7u);
             const uint8_t form = static_cast<uint8_t>((w >> 53) & 0x3u);
+            const uint32_t rpt = static_cast<uint32_t>((w >> 40) & 0x3u);
+            const bool src_r = (rpt > 0u) && (((w >> 43) & 1ull) != 0ull);
             const bool src_half = (st == 0 || st == 2 || st == 4 || st == 6);
             const bool dst_half = (dt == 0 || dt == 2 || dt == 4 || dt == 6);
-            uint32_t val = 0u;
-            if (form == 2u) {
-                val = static_cast<uint32_t>(w & 0xffffffffu);
-            } else if (form == 1u) {
-                const uint16_t cid = static_cast<uint16_t>(w & 0x7ffu);
-                val = (cid < const_ram.size()) ? const_ram[cid] : 0u;
-            } else if (form == 0u) {
-                val = read_reg(static_cast<uint8_t>(w & 0xffu), src_half);
+            for (uint32_t lane = 0u; lane <= rpt; ++lane) {
+                uint32_t val = 0u;
+                if (form == 2u) {
+                    val = static_cast<uint32_t>(w & 0xffffffffu);
+                } else if (form == 1u) {
+                    const uint16_t cid =
+                        static_cast<uint16_t>((w & 0x7ffu) + (src_r ? lane : 0u));
+                    val = (cid < const_ram.size()) ? const_ram[cid] : 0u;
+                } else if (form == 0u) {
+                    const uint8_t sreg =
+                        static_cast<uint8_t>((w & 0xffu) + (src_r ? lane : 0u));
+                    val = read_reg(sreg, src_half);
+                }
+                write_reg(static_cast<uint8_t>(dst + lane), dst_half, val);
             }
-            write_reg(dst, dst_half, val);
             continue;
         }
 
@@ -401,11 +411,22 @@ void MockKmdTransport::simulate_compute_dispatch(
             const bool dst_conv = (w & (1ull << 46)) != 0;
             const uint8_t dst = static_cast<uint8_t>((w >> 32) & 0xffu);
             const bool dst_half = (full == dst_conv);
+            const uint32_t rpt = static_cast<uint32_t>((w >> 40) & 0x3u);
+            const bool src1_r = (rpt > 0u) && (((w >> 43) & 1ull) != 0ull);
+            const bool src2_r = (rpt > 0u) && (((w >> 51) & 1ull) != 0ull);
             const bool is_flt_op = (opc == 0x00 || opc == 0x01 || opc == 0x02 || opc == 0x03 ||
                                     opc == 0x05 || opc == 0x06);
-            const uint32_t a = eval_msrc_u32(static_cast<uint16_t>(w & 0xffffu), full, is_flt_op);
-            const uint32_t b = eval_msrc_u32(static_cast<uint16_t>((w >> 16) & 0xffffu), full, is_flt_op);
-
+            auto lane_msrc = [](uint16_t bits, bool inc, uint32_t lane) -> uint16_t {
+                if (!inc || lane == 0u) return bits;
+                const uint8_t tag = static_cast<uint8_t>((bits >> 11) & 0x7u);
+                if (tag == 0u) {
+                    return static_cast<uint16_t>((bits & ~0xffu) | ((bits + lane) & 0xffu));
+                }
+                if (tag == 2u || tag == 3u) {
+                    return static_cast<uint16_t>((bits & ~0x7ffu) | ((bits + lane) & 0x7ffu));
+                }
+                return bits;
+            };
             auto as_f = [](uint32_t u) -> float {
                 float f = 0.0f;
                 std::memcpy(&f, &u, sizeof(f));
@@ -416,52 +437,78 @@ void MockKmdTransport::simulate_compute_dispatch(
                 std::memcpy(&u, &f, sizeof(u));
                 return u;
             };
-
-            uint32_t res = 0u;
-            switch (opc) {
-                case 0x00: res = full ? from_f(as_f(a) + as_f(b)) : (a + b); break; // add.f
-                case 0x03: res = full ? from_f(as_f(a) * as_f(b)) : (a * b); break; // mul.f
-                case 0x10:
-                case 0x11: res = a + b; break;
-                case 0x12:
-                case 0x13: res = a - b; break;
-                case 0x1c: res = a & b; break;
-                case 0x1d: res = a | b; break;
-                case 0x1e: res = ~a; break;
-                case 0x1f: res = a ^ b; break;
-                case 0x30: res = (a & 0xffffffu) * (b & 0xffffffu); break; // mul.u24
-                case 0x31: {
-                    int32_t sa = static_cast<int32_t>(a << 8) >> 8;
-                    int32_t sb = static_cast<int32_t>(b << 8) >> 8;
-                    res = static_cast<uint32_t>(sa * sb);
-                    break;
+            const uint16_t s1_raw = static_cast<uint16_t>(w & 0xffffu);
+            const uint16_t s2_raw = static_cast<uint16_t>((w >> 16) & 0xffffu);
+            for (uint32_t lane = 0u; lane <= rpt; ++lane) {
+                const uint32_t a = eval_msrc_u32(lane_msrc(s1_raw, src1_r, lane), full, is_flt_op);
+                const uint32_t b = eval_msrc_u32(lane_msrc(s2_raw, src2_r, lane), full, is_flt_op);
+                uint32_t res = 0u;
+                switch (opc) {
+                    case 0x00: res = full ? from_f(as_f(a) + as_f(b)) : (a + b); break; // add.f
+                    case 0x03: res = full ? from_f(as_f(a) * as_f(b)) : (a * b); break; // mul.f
+                    case 0x10:
+                    case 0x11: res = a + b; break;
+                    case 0x12:
+                    case 0x13: res = a - b; break;
+                    case 0x1c: res = a & b; break;
+                    case 0x1d: res = a | b; break;
+                    case 0x1e: res = ~a; break;
+                    case 0x1f: res = a ^ b; break;
+                    case 0x30: res = (a & 0xffffffu) * (b & 0xffffffu); break; // mul.u24
+                    case 0x31: {
+                        int32_t sa = static_cast<int32_t>(a << 8) >> 8;
+                        int32_t sb = static_cast<int32_t>(b << 8) >> 8;
+                        res = static_cast<uint32_t>(sa * sb);
+                        break;
+                    }
+                    case 0x36: res = a << (b & 31u); break;
+                    case 0x37: res = a >> (b & 31u); break;
+                    case 0x38: res = static_cast<uint32_t>(static_cast<int32_t>(a) >> (b & 31u)); break;
+                    default: break;
                 }
-                case 0x36: res = a << (b & 31u); break;
-                case 0x37: res = a >> (b & 31u); break;
-                case 0x38: res = static_cast<uint32_t>(static_cast<int32_t>(a) >> (b & 31u)); break;
-                default: break;
+                write_reg(static_cast<uint8_t>(dst + lane), dst_half, res);
             }
-            write_reg(dst, dst_half, res);
             continue;
         }
 
         if (cat == ir3::Category::Cat3) {
             const uint8_t opc = static_cast<uint8_t>((w >> 55) & 0xfu);
             const uint8_t dst = static_cast<uint8_t>((w >> 32) & 0xffu);
-            const uint8_t s1 = static_cast<uint8_t>(w & 0xffu);
-            const uint8_t s2 = static_cast<uint8_t>((w >> 47) & 0xffu);
-            const uint8_t s3 = static_cast<uint8_t>((w >> 16) & 0xffu);
-            if (opc == 0x4u) { // mad.u24
-                const uint32_t r =
-                    (full_regs[s1] & 0xffffffu) * (full_regs[s2] & 0xffffffu) + full_regs[s3];
-                full_regs[dst] = r;
-            } else if (opc == 0x7u) { // mad.f32
-                float f1 = 0.0f, f2 = 0.0f, f3 = 0.0f;
-                std::memcpy(&f1, &full_regs[s1], 4);
-                std::memcpy(&f2, &full_regs[s2], 4);
-                std::memcpy(&f3, &full_regs[s3], 4);
-                float out = f1 * f2 + f3;
-                std::memcpy(&full_regs[dst], &out, 4);
+            const uint32_t rpt = static_cast<uint32_t>((w >> 40) & 0x3u);
+            const bool src1_r = (rpt > 0u) && (((w >> 43) & 1ull) != 0ull);
+            const bool src2_r = (rpt > 0u) && (((w >> 15) & 1ull) != 0ull);
+            const bool src3_r = (rpt > 0u) && (((w >> 29) & 1ull) != 0ull);
+            const bool s1_const = (w & (1ull << 12)) != 0ull;
+            const bool s3_const = ((w >> 16) & (1ull << 12)) != 0ull;
+            for (uint32_t lane = 0u; lane <= rpt; ++lane) {
+                const uint32_t v1 = s1_const
+                                        ? ((((w & 0x7ffu) + (src1_r ? lane : 0u)) < const_ram.size())
+                                               ? const_ram[(w & 0x7ffu) + (src1_r ? lane : 0u)]
+                                               : 0u)
+                                        : full_regs[static_cast<uint8_t>((w & 0xffu) +
+                                                                         (src1_r ? lane : 0u))];
+                const uint32_t v2 = full_regs[static_cast<uint8_t>(((w >> 47) & 0xffu) +
+                                                                   (src2_r ? lane : 0u))];
+                const uint32_t s3_raw = static_cast<uint32_t>((w >> 16) & 0x1fffu);
+                const uint32_t v3 = s3_const
+                                        ? ((((s3_raw & 0x7ffu) + (src3_r ? lane : 0u)) <
+                                            const_ram.size())
+                                               ? const_ram[(s3_raw & 0x7ffu) +
+                                                           (src3_r ? lane : 0u)]
+                                               : 0u)
+                                        : full_regs[static_cast<uint8_t>((s3_raw & 0xffu) +
+                                                                         (src3_r ? lane : 0u))];
+                const uint8_t dl = static_cast<uint8_t>(dst + lane);
+                if (opc == 0x4u) { // mad.u24
+                    full_regs[dl] = (v1 & 0xffffffu) * (v2 & 0xffffffu) + v3;
+                } else if (opc == 0x7u) { // mad.f32
+                    float f1 = 0.0f, f2 = 0.0f, f3 = 0.0f;
+                    std::memcpy(&f1, &v1, 4);
+                    std::memcpy(&f2, &v2, 4);
+                    std::memcpy(&f3, &v3, 4);
+                    float out = f1 * f2 + f3;
+                    std::memcpy(&full_regs[dl], &out, 4);
+                }
             }
             continue;
         }
@@ -615,6 +662,26 @@ bool MockKmdTransport::get_timestamp(AbiTimestamp* out) {
     return true;
 }
 
+bool MockKmdTransport::note(const AbiNote& req) {
+    std::lock_guard<std::mutex> lock(mock_mu_);
+    notes_.push_back(req);
+    return true;
+}
+
+GpuPoolStatus MockKmdTransport::read_pool_status() const noexcept {
+    std::lock_guard<std::mutex> lock(mock_mu_);
+    return mock_pool_status_;
+}
+
+void MockKmdTransport::set_mock_pool_status(uint32_t total_mib,
+                                            uint32_t free_mib,
+                                            bool pressure) noexcept {
+    std::lock_guard<std::mutex> lock(mock_mu_);
+    mock_pool_status_.total_mib = total_mib;
+    mock_pool_status_.free_mib = free_mib;
+    mock_pool_status_.memory_pressure = pressure;
+}
+
 #ifdef SNAPMETAL_WITH_IOKIT
 
 namespace {
@@ -632,6 +699,7 @@ using FnIOConnectUnmapMemory64 = kern_return_t (*)(uint32_t connect, uint32_t me
                                                    task_port_t fromTask, mach_vm_address_t atAddress);
 using FnIOServiceGetMatchingService = uint32_t (*)(uint32_t mainPort, const void* matching);
 using FnIOServiceMatching = const void* (*)(const char* name);
+using FnIOObjectRetain = kern_return_t (*)(uint32_t object);
 using FnIOObjectRelease = kern_return_t (*)(uint32_t object);
 using FnIORegistryEntryGetProperty = kern_return_t (*)(uint32_t entry, const char* propertyName,
                                                        char* buffer, uint32_t* size);
@@ -646,6 +714,7 @@ struct IoKitApi {
     FnIOConnectUnmapMemory64 unmap_mem64 = nullptr;
     FnIOServiceGetMatchingService get_matching = nullptr;
     FnIOServiceMatching matching = nullptr;
+    FnIOObjectRetain retain_obj = nullptr;
     FnIOObjectRelease release_obj = nullptr;
     FnIORegistryEntryGetProperty reg_get_prop = nullptr;
     FnIORegistryEntryFromPath reg_from_path = nullptr;
@@ -674,6 +743,7 @@ const IoKitApi& iokit_api() {
         a.get_matching = reinterpret_cast<FnIOServiceGetMatchingService>(
             dlsym(a.lib, "IOServiceGetMatchingService"));
         a.matching = reinterpret_cast<FnIOServiceMatching>(dlsym(a.lib, "IOServiceMatching"));
+        a.retain_obj = reinterpret_cast<FnIOObjectRetain>(dlsym(a.lib, "IOObjectRetain"));
         a.release_obj = reinterpret_cast<FnIOObjectRelease>(dlsym(a.lib, "IOObjectRelease"));
         a.reg_get_prop = reinterpret_cast<FnIORegistryEntryGetProperty>(
             dlsym(a.lib, "IORegistryEntryGetProperty"));
@@ -705,8 +775,12 @@ bool cpu_view_single_range(mach_vm_address_t address, mach_vm_size_t length) noe
                              reinterpret_cast<vm_region_recurse_info_t>(&info), &count) != KERN_SUCCESS) {
         return false;
     }
-    return !info.is_submap && info.share_mode == SM_EMPTY && region <= address &&
-           address + length <= static_cast<mach_vm_address_t>(region) + size;
+    return !info.is_submap && region <= address &&
+           address + length <= static_cast<mach_vm_address_t>(region) + size &&
+           (info.share_mode == SM_EMPTY ||
+            (info.external_pager == 0 &&
+             (info.share_mode == SM_SHARED || info.share_mode == SM_PRIVATE ||
+              info.share_mode == SM_COW)));
 }
 inline constexpr kern_return_t kSnapIoReturnNotOpen = static_cast<kern_return_t>(0xe00002cdu);
 inline constexpr kern_return_t kSnapIoReturnNotPermitted = static_cast<kern_return_t>(0xe00002e2u);
@@ -746,6 +820,8 @@ public:
     bool wait_fence(const AbiWaitFence& req) override;
     bool get_timestamp(AbiTimestamp* out) override;
     bool set_priority(uint32_t foreground, uint32_t background) override;
+    bool note(const AbiNote& req) override;
+    [[nodiscard]] GpuPoolStatus read_pool_status() const noexcept override;
     [[nodiscard]] int32_t last_status() const noexcept override {
         return last_status_.load(std::memory_order_relaxed);
     }
@@ -759,9 +835,11 @@ private:
                        size_t out_size) const;
 
     uint32_t conn_ = 0;
+    uint32_t service_port_ = 0;
     mutable std::atomic<int32_t> last_status_{0};
     mutable std::atomic<int32_t> tunnel_selector_{-1};
     mutable std::atomic<bool> tunnel_probed_{false};
+    mutable std::atomic<bool> prop_denied_{false};
     mutable std::mutex tunnel_mu_;
     AbiParams params_{};
 };
@@ -793,10 +871,14 @@ bool IOKitKmdTransport::open_service(uint32_t service_port) {
         // under kernel `preempt.mode=2`; wallpaper/background extensions stay on normal ring 1!
         if (std::strcmp(prog, "backboardd") == 0 || std::strcmp(prog, "SpringBoard") == 0) {
             prio.foreground = 0u;
+            prio.background = 0u;
         }
     }
 #endif
     (void)call(kMethodSetPriority, &prio, sizeof(prio), nullptr, 0);
+    if (api.retain_obj && api.release_obj && api.retain_obj(service_port) == KERN_SUCCESS) {
+        service_port_ = service_port;
+    }
     return true;
 }
 
@@ -819,12 +901,18 @@ bool IOKitKmdTransport::open() {
 }
 
 void IOKitKmdTransport::close() {
+    const IoKitApi& api = iokit_api();
     if (conn_) {
-        const IoKitApi& api = iokit_api();
         if (api.service_close) {
             api.service_close(conn_);
         }
         conn_ = 0;
+    }
+    if (service_port_) {
+        if (api.release_obj) {
+            api.release_obj(service_port_);
+        }
+        service_port_ = 0;
     }
     tunnel_selector_.store(-1, std::memory_order_relaxed);
     tunnel_probed_.store(false, std::memory_order_relaxed);
@@ -1008,11 +1096,45 @@ bool IOKitKmdTransport::get_timestamp(AbiTimestamp* out) {
     return out && call(kMethodGetTimestamp, nullptr, 0, out, sizeof(*out)) == KERN_SUCCESS;
 }
 
+GpuPoolStatus IOKitKmdTransport::read_pool_status() const noexcept {
+    GpuPoolStatus st{};
+    const IoKitApi& api = iokit_api();
+    if (!prop_denied_.load(std::memory_order_relaxed) &&
+        api.reg_get_prop && api.reg_from_path) {
+        static uint32_t res_port = api.reg_from_path(0u, "IOService:/IOResources");
+        if (!res_port) {
+            prop_denied_.store(true, std::memory_order_relaxed);
+        } else {
+            uint32_t packed = 0u;
+            uint32_t sz = sizeof(packed);
+            const kern_return_t kr = api.reg_get_prop(
+                res_port, "HoujiGpuPoolState", reinterpret_cast<char*>(&packed), &sz);
+            if (kr == KERN_SUCCESS && sz >= sizeof(packed)) {
+                st.total_mib = packed >> 16u;
+                st.free_mib = packed & 0xffffu;
+            } else {
+                prop_denied_.store(true, std::memory_order_relaxed);
+            }
+        }
+    }
+    if (conn_ && (st.total_mib == 0u || st.free_mib <= 48u)) {
+        AbiParams p{};
+        if (call(kMethodQuery, nullptr, 0, &p, sizeof(p)) == KERN_SUCCESS) {
+            st.memory_pressure = (p.flags & kParamsMemoryPressure) != 0u;
+        }
+    }
+    return st;
+}
+
 bool IOKitKmdTransport::set_priority(uint32_t foreground, uint32_t background) {
     AbiPriority prio{};
     prio.foreground = std::min<uint32_t>(foreground, 3u);
     prio.background = std::min<uint32_t>(background, 3u);
     return call(kMethodSetPriority, &prio, sizeof(prio), nullptr, 0) == KERN_SUCCESS;
+}
+
+bool IOKitKmdTransport::note(const AbiNote& req) {
+    return call(kMethodNote, &req, sizeof(req), nullptr, 0) == KERN_SUCCESS;
 }
 
 std::unique_ptr<KmdTransport> create_iokit_kmd_transport() {
@@ -1089,8 +1211,19 @@ uint32_t read_iokit_probe_mode(uint32_t service_port) noexcept {
     if (!api.reg_get_prop) {
         return 0u;
     }
-    auto try_entry = [&](uint32_t entry, uint32_t* out_mode) -> bool {
-        if (!entry) return false;
+    static std::atomic<bool> denied_svc{false};
+    static std::atomic<bool> denied_res{false};
+    auto is_perm_denied = [](kern_return_t kr) noexcept -> bool {
+        // kIOReturnNotPermitted (0xe00002c1), kIOReturnNotPrivileged (0xe00002c2),
+        // kIOReturnUnsupported (0xe00002c7), or KERN_NO_ACCESS (8).
+        return kr == static_cast<kern_return_t>(0xe00002c1u) ||
+               kr == static_cast<kern_return_t>(0xe00002c2u) ||
+               kr == static_cast<kern_return_t>(0xe00002c7u) ||
+               kr == KERN_NO_ACCESS;
+    };
+    static const bool is_unprivileged = (geteuid() != 0);
+    auto try_entry = [&](uint32_t entry, std::atomic<bool>& denied_flag, uint32_t* out_mode) -> bool {
+        if (!entry || denied_flag.load(std::memory_order_relaxed)) return false;
         uint32_t val = 0u;
         uint32_t sz = sizeof(val);
         const kern_return_t kr =
@@ -1099,15 +1232,23 @@ uint32_t read_iokit_probe_mode(uint32_t service_port) noexcept {
             *out_mode = val;
             return true;
         }
+        // In sandboxed third-party apps (euid != 0), Seatbelt denies HoujiProbeMode and may
+        // surface either NotPermitted/NotPrivileged or NotFound/error — latch off on first miss
+        // to eliminate the 12 Hz Seatbelt denial storm (714+ denials/min in ZZZ/GB7)!
+        if (is_perm_denied(kr) || is_unprivileged) {
+            denied_flag.store(true, std::memory_order_relaxed);
+        }
         return false;
     };
     uint32_t mode = 0u;
-    if (service_port != 0u && try_entry(service_port, &mode)) {
+    if (service_port != 0u && try_entry(service_port, denied_svc, &mode)) {
         return mode;
     }
-    if (api.reg_from_path) {
+    if (api.reg_from_path && !denied_res.load(std::memory_order_relaxed)) {
         static uint32_t res_port = api.reg_from_path(0u, "IOService:/IOResources");
-        if (res_port != 0u && try_entry(res_port, &mode)) {
+        if (res_port == 0u) {
+            denied_res.store(true, std::memory_order_relaxed);
+        } else if (try_entry(res_port, denied_res, &mode)) {
             return mode;
         }
     }
@@ -1128,5 +1269,48 @@ uint32_t read_iokit_probe_mode(uint32_t service_port) noexcept {
 }
 
 #endif
+
+uint64_t mach_now_ticks() noexcept {
+#if defined(SNAPMETAL_WITH_IOKIT)
+    return mach_absolute_time();
+#else
+    return static_cast<uint64_t>(
+        std::chrono::duration_cast<std::chrono::nanoseconds>(
+            std::chrono::steady_clock::now().time_since_epoch())
+            .count());
+#endif
+}
+
+bool send_stutter_event(KmdTransport* kmd,
+                        uint64_t ts_mach,
+                        uint32_t dur_us,
+                        uint32_t a,
+                        uint32_t b,
+                        uint32_t c,
+                        uint32_t d,
+                        uint8_t layer,
+                        uint8_t ev,
+                        uint8_t flags,
+                        const char* tag) noexcept {
+    if (!kmd) return false;
+    AbiNote n{};
+    n.kind = kNoteKindStutter;
+    n.count = kNoteCountStutter;
+    n.words[0] = static_cast<uint32_t>(ts_mach & 0xffffffffull);
+    n.words[1] = static_cast<uint32_t>(ts_mach >> 32u);
+    n.words[2] = dur_us;
+    n.words[3] = a;
+    n.words[4] = b;
+    n.words[5] = c;
+    n.words[6] = d;
+    n.words[7] = static_cast<uint32_t>(layer) |
+                 (static_cast<uint32_t>(ev) << 8u) |
+                 (static_cast<uint32_t>(flags) << 16u);
+    if (tag && tag[0] != '\0') {
+        const size_t tlen = std::min<size_t>(std::strlen(tag), 24u);
+        std::memcpy(&n.words[8], tag, tlen);
+    }
+    return kmd->note(n);
+}
 
 } // namespace snapmetal::kmd

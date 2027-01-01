@@ -45,6 +45,7 @@ const char* topo_tag(uint8_t t) noexcept {
     case a750::PrimitiveTopology::LineList: return "LL";
     case a750::PrimitiveTopology::LineStrip: return "LS";
     case a750::PrimitiveTopology::TriangleList: return "TL";
+    case a750::PrimitiveTopology::TriangleFan: return "TF";
     case a750::PrimitiveTopology::TriangleStrip: return "TS";
     default: return "??";
     }

@@ -604,6 +604,14 @@ bool emit_msaa_state(Pm4Stream& s, uint8_t samples) noexcept {
            s.emit_reg(regs::kTpl1DestMsaaCntl, dest_cntl);
 }
 
+bool emit_msaa_state_bv(Pm4Stream& s, uint8_t samples) noexcept {
+    const uint32_t ms = encode_msaa_samples(samples);
+    const uint32_t dest_cntl = (samples <= 1u) ? (1u << 2u) /* MSAA_DISABLE */ : ms;
+    // PIPE_BV has no TPL1/RB blocks — emit GRAS_SC MSAA state ONLY (never TPL1_* on BV!).
+    return s.emit_reg(regs::kGrasScRasMsaaCntl, ms) &&
+           s.emit_reg(regs::kGrasScDestMsaaCntl, dest_cntl);
+}
+
 bool fs_uses_any_bary(const compiler::CompiledShader& sh) noexcept {
     return sh.uses_bary || sh.uses_bary_linear ||
            sh.uses_bary_centroid || sh.uses_bary_sample ||
@@ -663,12 +671,13 @@ uint32_t encode_sp_xs_cntl0(const compiler::CompiledShader& sh, bool is_vs) noex
 }
 
 uint32_t encode_sp_xs_config(const compiler::CompiledShader& sh) noexcept {
-    // Hardware NTEX [16:9] and NSAMP [21:17] must be programmed symmetrically
-    // (matches Freedreno/Turnip on A6XX/A7XX where NTEX/NSAMP can be hardware-swapped).
-    const uint32_t n = std::max(sh.tex_count, sh.sampler_count);
-    const uint32_t nsamp = std::min(n, 31u);
+    // Program NTEX [16:9] (0..128) and NSAMP [21:17] (0..16, A750 bindful HW limit)
+    // independently so shaders with >16 textures and <=16 samplers never overflow sampler RAM.
+    const bool any_ts = (sh.tex_count > 0u || sh.sampler_count > 0u);
+    const uint32_t ntex = any_ts ? std::min<uint32_t>(std::max<uint32_t>(1u, sh.tex_count), 128u) : 0u;
+    const uint32_t nsamp = any_ts ? std::min<uint32_t>(std::max<uint32_t>(1u, sh.sampler_count), 16u) : 0u;
     const uint32_t nuav = std::min(sh.uav_count, 64u);
-    uint32_t cfg = (1u << 8u) /* ENABLED */ | ((n & 0xffu) << 9u) | ((nsamp & 0x1fu) << 17u) |
+    uint32_t cfg = (1u << 8u) /* ENABLED */ | ((ntex & 0xffu) << 9u) | ((nsamp & 0x1fu) << 17u) |
                    ((nuav & 0x7fu) << 22u);
     if (sh.uses_bindless_tex)  cfg |= (1u << 0u); // BINDLESS_TEX
     if (sh.uses_bindless_samp) cfg |= (1u << 1u); // BINDLESS_SAMP
@@ -760,6 +769,7 @@ bool emit_a2d_clear_depth(Pm4Stream& s,
                           uint32_t height,
                           const DepthAttachmentTarget& depth,
                           bool ccu_is_dirty = true) noexcept {
+    if (depth.ubwc) return false; // UBWC depth flag clear uses proven 3D clear path.
     const bool is_d16 = (depth.format == gmem::PixelFormat::Depth16Unorm);
     const uint32_t cpp = is_d16 ? 2u : 4u;
     if (depth.gpu_va == 0u || (depth.gpu_va & 63u) != 0u ||
@@ -1103,6 +1113,14 @@ bool map_pixel_format(gmem::PixelFormat fmt, A7xxFormat* out_fmt, ColorSwap* out
     case gmem::PixelFormat::ASTC_12x12_HDR:
         *out_fmt = A7xxFormat::FmtAstc12x12;
         return true;
+    case gmem::PixelFormat::GBGR422:
+        *out_fmt = A7xxFormat::FmtR8G8R8B8_422Unorm; // YUYV (Mesa fd6_format_table: WZYX)
+        *out_swap = ColorSwap::Wzyx;
+        return true;
+    case gmem::PixelFormat::BGRG422:
+        *out_fmt = A7xxFormat::FmtG8R8B8R8_422Unorm; // UYVY (Mesa fd6_format_table: WZYX)
+        *out_swap = ColorSwap::Wzyx;
+        return true;
     default:
         return false;
     }
@@ -1111,6 +1129,7 @@ bool map_pixel_format(gmem::PixelFormat fmt, A7xxFormat* out_fmt, ColorSwap* out
 bool map_render_target_format(gmem::PixelFormat fmt,
                               A7xxFormat* out_fmt,
                               ColorSwap* out_swap) noexcept {
+    if (fmt == gmem::PixelFormat::GBGR422 || fmt == gmem::PixelFormat::BGRG422) return false;
     if (!map_pixel_format(fmt, out_fmt, out_swap)) return false;
     // Adreno A6xx/A7xx requires FMT6_10_10_10_2_UNORM_DEST (0x37) for RB/SP/A2D outputs.
     if (*out_fmt == A7xxFormat::Fmt1010102Unorm) {
@@ -1176,15 +1195,19 @@ void encode_tex_descriptor_2d(const Texture2DDesc& desc, uint32_t out_dwords[16]
         }
     } else if (desc.format == gmem::PixelFormat::A1BGR5Unorm && !desc.is_storage_uav &&
                desc.tile_mode == TileMode::Linear) {
-        // Linear TPL1 sampling of A1BGR5Unorm uses read-only FMT6_1_5_5_5_UNORM + Wxyz.
+        // Linear TPL1 sampling of A1BGR5Unorm uses FMT6_1_5_5_5_UNORM + Xyzw (matching Mesa
+        // fd6_format_table.c: _TC(A1B5G5R5_UNORM, 5_5_5_1_UNORM, XYZW) / Apple M1 HW A=bit0).
         hw_fmt = A7xxFormat::Fmt1555Unorm;
-        swap = ColorSwap::Wxyz;
+        swap = ColorSwap::Xyzw;
     } else if (desc.format == gmem::PixelFormat::R8Unorm ||
                desc.format == gmem::PixelFormat::R8Snorm ||
                desc.format == gmem::PixelFormat::R8Uint ||
                desc.format == gmem::PixelFormat::R8Sint ||
                desc.format == gmem::PixelFormat::Stencil8 ||
                desc.format == gmem::PixelFormat::X32_Stencil8 ||
+               desc.format == gmem::PixelFormat::Depth16Unorm ||
+               desc.format == gmem::PixelFormat::Depth32Float ||
+               desc.format == gmem::PixelFormat::Depth32Float_Stencil8 ||
                desc.format == gmem::PixelFormat::R16Unorm ||
                desc.format == gmem::PixelFormat::R16Snorm ||
                desc.format == gmem::PixelFormat::R16Float ||
@@ -1225,6 +1248,8 @@ void encode_tex_descriptor_2d(const Texture2DDesc& desc, uint32_t out_dwords[16]
                desc.format == gmem::PixelFormat::BC6H_RGBUfloat ||
                desc.format == gmem::PixelFormat::ETC2_RGB8 ||
                desc.format == gmem::PixelFormat::ETC2_RGB8_sRGB ||
+               desc.format == gmem::PixelFormat::GBGR422 ||
+               desc.format == gmem::PixelFormat::BGRG422 ||
                desc.force_opaque_alpha) {
         // Formats without an alpha channel always sample alpha as 1.0 (ONE=5).
         base_swiz[3] = 5u;
@@ -1237,7 +1262,15 @@ void encode_tex_descriptor_2d(const Texture2DDesc& desc, uint32_t out_dwords[16]
         swap = ColorSwap::Wzyx;
     }
 
-    uint32_t swiz[4] = {base_swiz[0], base_swiz[1], base_swiz[2], base_swiz[3]};
+    // Mesa fdl6_view.c rule (v81): storage UAV descriptors (`stib`/`ldib`) use identity swizzle
+    // {0, 1, 2, 3} unless an explicit MTLTextureSwizzle was set, avoiding ZERO/ONE constants on
+    // 1/2-channel UAVs such as NV12 CbCr (Fmt88Unorm) and Y (Fmt8Unorm).
+    uint32_t swiz[4] = {
+        desc.is_storage_uav ? 0u : base_swiz[0],
+        desc.is_storage_uav ? 1u : base_swiz[1],
+        desc.is_storage_uav ? 2u : base_swiz[2],
+        desc.is_storage_uav ? 3u : base_swiz[3],
+    };
     if ((desc.swizzle_packed & 0x80000000u) != 0u) {
         // MTLTextureSwizzle: 0=Zero, 1=One, 2=Red, 3=Green, 4=Blue, 5=Alpha.
         for (uint32_t c = 0u; c < 4u; ++c) {
@@ -1257,10 +1290,11 @@ void encode_tex_descriptor_2d(const Texture2DDesc& desc, uint32_t out_dwords[16]
     const uint32_t swiz_y = swiz[1];
     const uint32_t swiz_z = swiz[2];
     const uint32_t swiz_w = swiz[3];
-    // Storage UAV descriptors (`stib`/`ldib`) require MIPLVLS=0, SAMPLES=0, and PITCHALIGN=0 on A6xx/A7xx.
+    // Storage UAV descriptors (`stib`/`ldib`) require MIPLVLS=0, SAMPLES=0, SRGB=0, and PITCHALIGN=0
+    // for Linear (while TILE6_3 macro-tiled UAVs still require hardware TILE6_3 PITCHALIGN=1..4).
     const uint32_t mips = desc.is_storage_uav ? 1u : std::max(1u, std::min(15u, desc.mip_levels));
     const uint32_t msaa_enc = desc.is_storage_uav ? 0u : encode_msaa_samples(desc.samples);
-    const bool eff_srgb = desc.srgb || is_srgb_compressed_fmt(desc.format);
+    const bool eff_srgb = !desc.is_storage_uav && (desc.srgb || is_srgb_compressed_fmt(desc.format));
 
     // Resolve effective texture dimension (preserving backward-compatible `is_3d` flag).
     const TextureDim eff_dim =
@@ -1293,19 +1327,19 @@ void encode_tex_descriptor_2d(const Texture2DDesc& desc, uint32_t out_dwords[16]
     // while sampled Cube / CubeArray uses TYPE=2 (CUBE) with DEPTH=max(1, array_layers/6).
     const uint32_t tex_cpp = std::max(1u, gmem::pixel_format_cpp(desc.format));
     uint32_t pitchalign = 0u;
-    if (!desc.is_storage_uav) {
-        if (desc.tile_mode == TileMode::Tile3) {
-            const bool is_r8g8 = is_r8g8_ubwc_format(desc.format);
-            pitchalign = (tex_cpp == 1u || is_r8g8) ? 1u
-                       : (tex_cpp <= 4u ? 2u : (tex_cpp == 8u ? 3u : 4u));
-        } else if (desc.tile_mode == TileMode::Linear && tex_cpp > 4u) {
-            // Adreno A6XX/A7XX hardware formula: `pitch(level) = align(u_minify(pitch0, level), 64 << PITCHALIGN)`.
-            // Match `compute_linear_mip_layout`'s `max(64, 16 * cpp)` alignment (128B for RGBA16F -> PITCHALIGN=1,
-            // 256B for RGBA32F -> PITCHALIGN=2) unless an imported surface has a non-16*cpp-aligned pitch0.
-            const uint32_t want_align = std::max<uint32_t>(64u, 16u * tex_cpp);
-            if ((desc.pitch_bytes & (want_align - 1u)) == 0u) {
-                pitchalign = (tex_cpp == 8u) ? 1u : 2u;
-            }
+    if (desc.tile_mode == TileMode::Tile3) {
+        // TILE6_3 macro-tile pitch alignment (128B..1024B) is mandatory for both sampled
+        // textures and storage UAVs (`stib.b`/`ldib.b`) on Adreno A6xx/A7xx.
+        const bool is_r8g8 = is_r8g8_ubwc_format(desc.format);
+        pitchalign = (tex_cpp == 1u || is_r8g8) ? 1u
+                   : (tex_cpp <= 4u ? 2u : (tex_cpp == 8u ? 3u : 4u));
+    } else if (!desc.is_storage_uav && desc.tile_mode == TileMode::Linear && tex_cpp > 4u) {
+        // Adreno A6XX/A7XX hardware formula: `pitch(level) = align(u_minify(pitch0, level), 64 << PITCHALIGN)`.
+        // Match `compute_linear_mip_layout`'s `max(64, 16 * cpp)` alignment (128B for RGBA16F -> PITCHALIGN=1,
+        // 256B for RGBA32F -> PITCHALIGN=2) unless an imported surface has a non-16*cpp-aligned pitch0.
+        const uint32_t want_align = std::max<uint32_t>(64u, 16u * tex_cpp);
+        if ((desc.pitch_bytes & (want_align - 1u)) == 0u) {
+            pitchalign = (tex_cpp == 8u) ? 1u : 2u;
         }
     }
     uint32_t tex_type = 1u; // A6XX_TEX_2D
@@ -1336,24 +1370,38 @@ void encode_tex_descriptor_2d(const Texture2DDesc& desc, uint32_t out_dwords[16]
     }
     out_dwords[2] = (pitchalign & 0xfu) | ((desc.pitch_bytes & 0x3fffffu) << 7u) | (tex_type << 29u);
     uint64_t layer_bytes = desc.array_pitch_bytes;
-    if (layer_bytes == 0u) {
+    uint64_t min_layer_bytes = 0u;
+    const bool dim_is_3d = (eff_dim == TextureDim::Tex3D);
+    if (layer_bytes == 0u || dim_is_3d) {
         const uint32_t cpp = std::max(1u, gmem::pixel_format_cpp(desc.format));
-        const bool dim_is_3d = (eff_dim == TextureDim::Tex3D);
-        uint32_t lay_w = std::max(1u, desc.width);
-        uint32_t lay_h = eff_height;
+        LinearMipLayout lay{};
         if (gmem::is_compressed_format(desc.format)) {
             uint32_t bw = 1u, bh = 1u;
             gmem::pixel_format_block_dims(desc.format, &bw, &bh);
-            lay_w = (lay_w + bw - 1u) / bw;
-            lay_h = (lay_h + bh - 1u) / bh;
+            lay = compute_compressed_mip_layout(std::max(1u, desc.width), eff_height,
+                                                std::max(1u, desc.depth), cpp, bw, bh, mips,
+                                                std::max(1u, desc.array_layers), desc.pitch_bytes,
+                                                dim_is_3d);
+        } else {
+            lay = compute_linear_mip_layout(std::max(1u, desc.width), eff_height,
+                                            std::max(1u, desc.depth), cpp, mips,
+                                            std::max(1u, desc.array_layers), desc.pitch_bytes,
+                                            dim_is_3d);
         }
-        const LinearMipLayout lay = compute_linear_mip_layout(
-            lay_w, lay_h, std::max(1u, desc.depth), cpp,
-            mips, std::max(1u, desc.array_layers), desc.pitch_bytes, dim_is_3d);
-        layer_bytes = dim_is_3d ? lay.slice_stride[0] : lay.layer_stride;
+        if (layer_bytes == 0u) {
+            layer_bytes = dim_is_3d ? lay.slice_stride[0] : lay.layer_stride;
+        }
+        if (dim_is_3d) {
+            min_layer_bytes = lay.slice_stride[mips > 0u ? (mips - 1u) : 0u];
+        }
     }
+    const uint32_t min_layersz_enc =
+        (dim_is_3d && min_layer_bytes > 0u)
+            ? std::clamp<uint32_t>(static_cast<uint32_t>(min_layer_bytes >> 12u), 1u, 0xfu)
+            : 0u;
     const bool use_ubwc = (desc.ubwc && desc.tile_mode == TileMode::Tile3 && desc.flag_gpu_va != 0u);
     out_dwords[3] = (static_cast<uint32_t>(layer_bytes >> 12u) & 0x7fffffu) |
+                    (min_layersz_enc << 23u) |
                     (desc.tile_mode != TileMode::Linear ? (1u << 27u) : 0u) |
                     (use_ubwc ? (1u << 28u) : 0u);
     out_dwords[4] = static_cast<uint32_t>(desc.gpu_va & 0xffffffe0ull);
@@ -1362,7 +1410,7 @@ void encode_tex_descriptor_2d(const Texture2DDesc& desc, uint32_t out_dwords[16]
     if (use_ubwc) {
         out_dwords[7] = static_cast<uint32_t>(desc.flag_gpu_va & 0xffffffe0ull);
         out_dwords[8] = static_cast<uint32_t>((desc.flag_gpu_va >> 32u) & 0x1ffffull);
-        out_dwords[9] = static_cast<uint32_t>((desc.flag_array_pitch_bytes >> 6u) & 0x1ffffu);
+        out_dwords[9] = static_cast<uint32_t>((desc.flag_array_pitch_bytes >> 4u) & 0x1ffffu);
         out_dwords[10] = static_cast<uint32_t>((desc.flag_pitch_bytes >> 6u) & 0x7fu) |
                          ((static_cast<uint32_t>(desc.flag_logw) & 0xfu) << 8u) |
                          ((static_cast<uint32_t>(desc.flag_logh) & 0xfu) << 12u);
@@ -1424,6 +1472,62 @@ UbwcLayout compute_ubwc_layout(uint32_t width,
     return out;
 }
 
+LinearMipLayout compute_tile3_mip_layout(uint32_t width0,
+                                         uint32_t height0,
+                                         uint32_t cpp,
+                                         uint32_t mip_levels,
+                                         uint32_t array_layers,
+                                         bool is_r8g8) noexcept {
+    LinearMipLayout out{};
+    if (width0 == 0u || height0 == 0u ||
+        (cpp != 1u && cpp != 2u && cpp != 4u && cpp != 8u && cpp != 16u)) {
+        return out;
+    }
+    auto align_up_u32 = [](uint32_t v, uint32_t a) noexcept -> uint32_t {
+        return (v + (a - 1u)) & ~(a - 1u);
+    };
+    auto align_up_u64 = [](uint64_t v, uint64_t a) noexcept -> uint64_t {
+        return (v + (a - 1u)) & ~(a - 1u);
+    };
+    const bool r8g8_2bpp = (cpp == 2u && is_r8g8);
+    const uint32_t pitch_align =
+        (cpp == 1u || r8g8_2bpp) ? 128u : (cpp <= 4u ? 256u : (cpp == 8u ? 512u : 1024u));
+    const uint32_t height_align = (cpp == 1u || r8g8_2bpp) ? 32u : 16u;
+
+    uint32_t max_mips = 1u;
+    for (uint32_t m = std::max(width0, height0); m > 1u && max_mips < LinearMipLayout::kMaxMips;
+         m >>= 1u) {
+        ++max_mips;
+    }
+    const uint32_t mips = std::clamp(mip_levels, 1u, max_mips);
+    const uint32_t layers = std::max(1u, array_layers);
+    out.mip_levels = mips;
+
+    // Exact Mesa `fd6_layout.c` + `fdl_pitch(l)` under `TILE_ALL = 1`:
+    // pitch0 = align_up(w0 * cpp, pitch_align), pitch(l) = align_up(max(1, pitch0 >> l), pitch_align),
+    // rows(l) = align_up(max(1, h0 >> l), height_align). Because pitch_align * height_align is
+    // 4096 (1/2/4 Bpp), 8192 (8 Bpp), or 16384 (16 Bpp), every level starts on a 4 KiB page!
+    const uint32_t pitch0 = align_up_u32(width0 * cpp, pitch_align);
+    uint64_t cur_off = 0u;
+    for (uint32_t l = 0u; l < mips; ++l) {
+        const uint32_t w = std::max(1u, width0 >> l);
+        const uint32_t h = std::max(1u, height0 >> l);
+        const uint32_t p = align_up_u32(std::max(1u, pitch0 >> l), pitch_align);
+        const uint32_t rows = align_up_u32(h, height_align);
+        const uint64_t lvl_bytes = static_cast<uint64_t>(p) * rows;
+        out.width[l] = w;
+        out.height[l] = h;
+        out.pitch[l] = p;
+        out.offset[l] = cur_off;
+        out.slice_stride[l] = lvl_bytes;
+        out.level_bytes[l] = lvl_bytes;
+        cur_off += lvl_bytes;
+    }
+    out.layer_stride = align_up_u64(cur_off, 4096u);
+    out.total_bytes = out.layer_stride * layers;
+    return out;
+}
+
 LinearMipLayout compute_linear_mip_layout(uint32_t width0,
                                           uint32_t height0,
                                           uint32_t depth0,
@@ -1481,6 +1585,75 @@ LinearMipLayout compute_linear_mip_layout(uint32_t width0,
         const uint64_t sstride =
             is_3d ? align_up_u64(static_cast<uint64_t>(lp) * alloc_h, 4096u)
                   : (static_cast<uint64_t>(lp) * alloc_h);
+        const uint64_t lbytes = sstride * ld;
+        out.width[l] = lw;
+        out.height[l] = lh;
+        out.pitch[l] = lp;
+        out.offset[l] = cur_off;
+        out.slice_stride[l] = sstride;
+        out.level_bytes[l] = lbytes;
+        cur_off += lbytes;
+    }
+    out.layer_stride = align_up_u64(std::max<uint64_t>(cur_off, 64u), 4096u);
+    out.total_bytes = out.layer_stride * layers;
+    return out;
+}
+
+LinearMipLayout compute_compressed_mip_layout(uint32_t width0,
+                                              uint32_t height0,
+                                              uint32_t depth0,
+                                              uint32_t block_bytes,
+                                              uint32_t block_w,
+                                              uint32_t block_h,
+                                              uint32_t mip_levels,
+                                              uint32_t array_layers,
+                                              uint32_t explicit_pitch0,
+                                              bool is_3d) noexcept {
+    LinearMipLayout out{};
+    const uint32_t w0 = std::max(1u, width0);
+    const uint32_t h0 = std::max(1u, height0);
+    const uint32_t d0 = std::max(1u, depth0);
+    const uint32_t bpp = std::max(1u, block_bytes);
+    const uint32_t bw = std::max(1u, block_w);
+    const uint32_t bh = std::max(1u, block_h);
+    const uint32_t layers = std::max(1u, array_layers);
+    auto align_up_u64 = [](uint64_t v, uint64_t a) noexcept -> uint64_t {
+        return (v + (a - 1u)) & ~(a - 1u);
+    };
+
+    uint32_t max_mips = 1u;
+    const uint32_t max_dim = is_3d ? std::max({w0, h0, d0}) : std::max(w0, h0);
+    for (uint32_t m = max_dim; m > 1u && max_mips < LinearMipLayout::kMaxMips; m >>= 1u) {
+        ++max_mips;
+    }
+    const uint32_t mips = std::clamp(mip_levels, 1u, max_mips);
+    out.mip_levels = mips;
+
+    // Same rule as the descriptor: 8- and 16-byte blocks get PITCHALIGN 1 / 2 (128 B / 256 B) when
+    // pitch0 is aligned to it, so every lower level is aligned the same way; with a 64 B pitch the
+    // sampler would place levels 1+ elsewhere than a per-level 64 B layout puts them.
+    const uint32_t ideal_align = std::max<uint32_t>(64u, 16u * bpp);
+    const uint32_t pitch_align =
+        (explicit_pitch0 != 0u && (explicit_pitch0 & (ideal_align - 1u)) != 0u) ? 64u : ideal_align;
+    const uint32_t bx0 = (w0 + bw - 1u) / bw;
+    const uint32_t pitch0 =
+        (explicit_pitch0 != 0u)
+            ? explicit_pitch0
+            : static_cast<uint32_t>(align_up_u64(static_cast<uint64_t>(bx0) * bpp, pitch_align));
+
+    uint64_t cur_off = 0u;
+    for (uint32_t l = 0u; l < mips; ++l) {
+        const uint32_t lw = std::max(1u, w0 >> l);
+        const uint32_t lh = std::max(1u, h0 >> l);
+        const uint32_t ld = std::max(1u, d0 >> l);
+        const uint32_t rows = (lh + bh - 1u) / bh;
+        const uint32_t lp =
+            (l == 0u) ? pitch0
+                      : static_cast<uint32_t>(
+                            align_up_u64(std::max<uint64_t>(1u, pitch0 >> l), pitch_align));
+        const uint64_t sstride =
+            is_3d ? align_up_u64(static_cast<uint64_t>(lp) * rows, 4096u)
+                  : (static_cast<uint64_t>(lp) * rows);
         const uint64_t lbytes = sstride * ld;
         out.width[l] = lw;
         out.height[l] = lh;
@@ -1703,9 +1876,12 @@ bool A750GraphicsEncoder::emit_3d_static_init(Pm4Stream& s) noexcept {
     if (!s.emit_reg(regs::kGrasBinFoveat, 0u)) return false;
     if (!s.emit_reg(regs::kGrasSuConservativeRasCntl, 0u)) return false;
     if (!s.emit_reg(regs::kGrasSuVsSivCntl, 0u)) return false;
-    if (!s.emit_reg(regs::kGrasScCntl, 2u /* CCUSINGLECACHELINESIZE=2 */)) return false;
+    if (!s.emit_reg(regs::kGrasScCntl, 0x202u /* UNK9 | CCUSINGLECACHELINESIZE=2 */)) return false;
     if (!s.emit_reg(regs::kGrasLrzCntl, 0u)) return false;
     if (!s.emit_reg(regs::kGrasLrzCntl2, 0u)) return false;
+    if (!s.emit_reg(regs::kGrasLrzCbCntl, 0u)) return false;
+    if (!s.emit_reg(regs::kGrasLrzDepthClear, 0u)) return false;
+    if (!s.emit_reg(regs::kGrasLrzDepthBufferInfo, 0u)) return false;
     if (!s.emit_reg(regs::kGrasLrzPsInputCntl, 0u)) return false;
     if (!s.emit_reg(regs::kGrasLrzMrtBufferInfo0, 0u)) return false;
     if (!s.emit_reg(regs::kGrasLrzPsSamplefreqCntl, 0u)) return false;
@@ -1741,26 +1917,45 @@ bool A750GraphicsEncoder::emit_begin_render_pass_sysmem(Pm4Stream& s,
 
     // Step 1: Optional fast A2D clears while not in direct render marker yet.
     // Once the first A2D clear runs, it flushes CCU + WFI, so subsequent clears in the same
-    // pass can safely skip the entry CCU clean/WFI drain.
+    // pass can safely skip the entry CCU clean/WFI drain. Loop across all array layers when
+    // render_target_array_length > 1 so slices 1..N-1 are never left uninitialized!
+    const uint32_t clear_layers = std::max(1u, pass.render_target_array_length);
     bool cur_ccu_dirty = a2d_ccu_dirty;
     bool ran_a2d_clear = false;
     for (uint32_t i = 0; i < gmem::kMaxColorAttachments; ++i) {
         const auto& rt = pass.colors[i];
         if (rt.active && rt.load == gmem::LoadAction::Clear) {
-            if (!emit_a2d_clear_color(s, pass.width, pass.height, rt, cur_ccu_dirty)) return false;
+            const uint32_t nl = (clear_layers > 1u && rt.array_pitch_bytes > 0u) ? clear_layers : 1u;
+            for (uint32_t l = 0u; l < nl; ++l) {
+                ColorAttachmentTarget lrt = rt;
+                lrt.gpu_va += static_cast<uint64_t>(l) * rt.array_pitch_bytes;
+                if (!emit_a2d_clear_color(s, pass.width, pass.height, lrt, cur_ccu_dirty)) return false;
+                cur_ccu_dirty = false;
+                ran_a2d_clear = true;
+            }
+        }
+    }
+    if (pass.depth.active && pass.depth.load == gmem::LoadAction::Clear) {
+        const uint32_t nl =
+            (clear_layers > 1u && pass.depth.array_pitch_bytes > 0u) ? clear_layers : 1u;
+        for (uint32_t l = 0u; l < nl; ++l) {
+            DepthAttachmentTarget ld = pass.depth;
+            ld.gpu_va += static_cast<uint64_t>(l) * pass.depth.array_pitch_bytes;
+            if (!emit_a2d_clear_depth(s, pass.width, pass.height, ld, cur_ccu_dirty)) return false;
             cur_ccu_dirty = false;
             ran_a2d_clear = true;
         }
     }
-    if (pass.depth.active && pass.depth.load == gmem::LoadAction::Clear) {
-        if (!emit_a2d_clear_depth(s, pass.width, pass.height, pass.depth, cur_ccu_dirty)) return false;
-        cur_ccu_dirty = false;
-        ran_a2d_clear = true;
-    }
     if (pass.stencil.active && pass.stencil.load == gmem::LoadAction::Clear) {
-        if (!emit_a2d_clear_stencil(s, pass.width, pass.height, pass.stencil, cur_ccu_dirty)) return false;
-        cur_ccu_dirty = false;
-        ran_a2d_clear = true;
+        const uint32_t nl =
+            (clear_layers > 1u && pass.stencil.array_pitch_bytes > 0u) ? clear_layers : 1u;
+        for (uint32_t l = 0u; l < nl; ++l) {
+            StencilAttachmentTarget ls = pass.stencil;
+            ls.gpu_va += static_cast<uint64_t>(l) * pass.stencil.array_pitch_bytes;
+            if (!emit_a2d_clear_stencil(s, pass.width, pass.height, ls, cur_ccu_dirty)) return false;
+            cur_ccu_dirty = false;
+            ran_a2d_clear = true;
+        }
     }
     if (ran_a2d_clear && pass.uses_fb_fetch) {
         // emit_a2d_solid_fill ends with CcuFlushColor [+ CcuFlushDepth] + WFI while keeping UCHE warm
@@ -1782,7 +1977,7 @@ bool A750GraphicsEncoder::emit_begin_render_pass_sysmem(Pm4Stream& s,
     // Initialize SINGLE_PRIM_MODE = 0 (normal RB pipelining) at pass prologue; per-draw/per-pipeline
     // scoping in emit_bind_pipeline_core (SDS Group 0) and draw-state flush enables FLUSH_PER_OVERLAP
     // (3) / FLUSH_PER_OVERLAP_AND_OVERWRITE (1) ONLY on draws that actually use fb_fetch or ROG!
-    if (!s.emit_reg(regs::kGrasScCntl, 2u /* CCUSINGLECACHELINESIZE=2 */)) {
+    if (!s.emit_reg(regs::kGrasScCntl, 0x202u /* UNK9 | CCUSINGLECACHELINESIZE=2 */)) {
         return false;
     }
     if (!emit_msaa_state(s, 1u)) return false;
@@ -1794,6 +1989,8 @@ bool A750GraphicsEncoder::emit_begin_render_pass_sysmem(Pm4Stream& s,
     if (!s.emit_reg(regs::kGrasScBinCntl, kSysmemGrasBinCntl)) return false;
     if (!s.emit_reg(regs::kGrasLrzCntl, 0u)) return false;
     if (!s.emit_reg(regs::kGrasLrzCntl2, 0u)) return false;
+    if (!s.emit_reg(regs::kGrasLrzCbCntl, 0u)) return false;
+    if (!s.emit_reg(regs::kGrasLrzDepthBufferInfo, 0u)) return false;
     if (!s.emit_reg(regs::kRbLrzCntl, 0u)) return false;
 
     uint32_t active_rt_end = 0u;
@@ -1836,7 +2033,7 @@ bool A750GraphicsEncoder::emit_begin_render_pass_sysmem(Pm4Stream& s,
         const uint16_t fb_base = static_cast<uint16_t>(regs::kRbColorFlagBufferBase + i * 3u);
         if (use_ubwc) {
             const uint32_t fpitch = ((rt.flag_pitch_bytes >> 6u) & 0x7ffu) |
-                                    (((rt.flag_array_pitch_bytes >> 9u) & 0x3ffffu) << 11u);
+                                    (((rt.flag_array_pitch_bytes >> 7u) & 0x3ffffu) << 11u);
             if (!s.emit_reg64(fb_base, rt.flag_gpu_va)) return false;
             if (!s.emit_reg(static_cast<uint16_t>(fb_base + 2u), fpitch)) return false;
         } else {
@@ -1860,7 +2057,9 @@ bool A750GraphicsEncoder::emit_begin_render_pass_sysmem(Pm4Stream& s,
         // Adreno A6XX/A7XX hardware requires TILE6_3 (3) for depth buffers (linear D/S is unsupported).
         const uint32_t depth_fmt =
             (pass.depth.format == gmem::PixelFormat::Depth16Unorm) ? 1u /* DEPTH6_16 */ : 4u /* DEPTH6_32 */;
-        const uint32_t depth_tile3 = depth_fmt | (3u << 5u) /* TILE6_3 */;
+        const bool depth_ubwc = pass.depth.ubwc && pass.depth.flag_gpu_va != 0u;
+        const uint32_t depth_tile3 =
+            depth_fmt | (3u << 5u) /* TILE6_3 */ | (depth_ubwc ? (1u << 7u) /* LOSSLESSCOMPEN */ : 0u);
         if (!s.emit_reg(regs::kGrasSuDepthBufferInfo, depth_fmt)) return false;
         if (!s.emit_reg(regs::kRbDepthBufferInfo, depth_tile3)) return false;
         if (!s.emit_reg(regs::kRbDepthBufferPitch, (pass.depth.pitch_bytes >> 6u) & 0x3fffu)) {
@@ -1875,9 +2074,20 @@ bool A750GraphicsEncoder::emit_begin_render_pass_sysmem(Pm4Stream& s,
         }
         if (!s.emit_reg64(regs::kRbDepthBufferBaseLo, pass.depth.gpu_va)) return false;
         if (!s.emit_reg(regs::kRbDepthGmemBase, 0u)) return false;
+        if (depth_ubwc) {
+            const uint32_t fpitch = ((pass.depth.flag_pitch_bytes >> 6u) & 0x7fu) |
+                                    (((pass.depth.flag_array_pitch_bytes >> 7u) & 0x1ffffu) << 11u);
+            if (!s.emit_reg64(regs::kRbDepthFlagBufferBaseLo, pass.depth.flag_gpu_va)) return false;
+            if (!s.emit_reg(regs::kRbDepthFlagBufferPitch, fpitch)) return false;
+        } else {
+            if (!s.emit_reg64(regs::kRbDepthFlagBufferBaseLo, 0ull)) return false;
+            if (!s.emit_reg(regs::kRbDepthFlagBufferPitch, 0u)) return false;
+        }
     } else {
         if (!s.emit_reg(regs::kGrasSuDepthBufferInfo, 0u)) return false;
         if (!s.emit_reg(regs::kRbDepthBufferInfo, 0u)) return false;
+        if (!s.emit_reg64(regs::kRbDepthFlagBufferBaseLo, 0ull)) return false;
+        if (!s.emit_reg(regs::kRbDepthFlagBufferPitch, 0u)) return false;
     }
 
     if (pass.stencil.active && pass.stencil.gpu_va != 0u) {
@@ -1969,7 +2179,9 @@ bool A750GraphicsEncoder::emit_end_render_pass_sysmem(Pm4Stream& s,
 }
 
 bool A750GraphicsEncoder::emit_flush_cb_end(Pm4Stream& s) noexcept {
+    /* A750 silicon rule: separate async CacheClean from CP-immediate CacheInvalidate7 with WFI. */
     if (!s.emit_event_write7(A7xxEvent::CacheClean)) return false;
+    if (!s.emit_wait_for_idle()) return false;
     if (!s.emit_event_write7(A7xxEvent::CacheInvalidate7)) return false;
     if (!s.emit_wait_mem_writes()) return false;
     if (!s.emit_wait_for_idle()) return false;
@@ -1989,7 +2201,7 @@ LrzBufferLayout compute_lrz_layout(uint32_t width,
         return (v + (a - 1u)) & ~(a - 1u);
     };
     const uint32_t bw = align_up_u32(std::max(1u, raw_bw), 32u);
-    const uint32_t bh = align_up_u32(std::max(1u, raw_bh), 8u);
+    const uint32_t bh = align_up_u32(std::max(1u, raw_bh), 32u);
     const uint32_t pitch = align_up_u32(bw * 2u, 64u);
     const uint64_t bytes =
         (static_cast<uint64_t>(pitch) * static_cast<uint64_t>(bh) + 4095ull) & ~4095ull;
@@ -1998,20 +2210,85 @@ LrzBufferLayout compute_lrz_layout(uint32_t width,
     out.height_blocks = bh;
     out.pitch_bytes = pitch;
     out.buffer_bytes = std::max<uint64_t>(4096ull, bytes);
-    out.fast_clear_bytes = 1024u;
+    out.fast_clear_bytes = 0x1800u;
     return out;
 }
+
+namespace {
+
+/// Encodes A7XX `GRAS_LRZ_BUFFER_PITCH` (0x8105, a6xx.xml:2078-2083):
+///   PITCH[7:0]        (shr=6)
+///   ARRAY_PITCH[28:10] (shr=8, 19-bit 256B-aligned slice stride)
+[[nodiscard]] inline uint32_t encode_lrz_buffer_pitch(const LrzBufferDesc& lrz) noexcept {
+    const uint32_t raw_slice =
+        (lrz.array_pitch_bytes >= 256u)
+            ? lrz.array_pitch_bytes
+            : ((lrz.pitch_bytes * std::max(1u, lrz.height_blocks) + 255u) & ~255u);
+    return ((lrz.pitch_bytes >> 6u) & 0xffu) | (((raw_slice >> 8u) & 0x7ffffu) << 10u);
+}
+
+/// Encodes A7XX `GRAS_LRZ_CB_CNTL` (0x8007, a6xx.xml:2044-2052):
+///   DOUBLE_BUFFER_PITCH[31:8] (shr=8, 256B-aligned double-buffer stride for concurrent binning)
+[[nodiscard]] inline uint32_t encode_lrz_cb_cntl(const LrzBufferDesc& lrz,
+                                                 bool concurrent_binning) noexcept {
+    if (!concurrent_binning || lrz.double_buffer_pitch_bytes < 256u) return 0u;
+    return ((lrz.double_buffer_pitch_bytes >> 8u) & 0xffffffu) << 8u;
+}
+
+} // namespace
 
 bool A750GraphicsEncoder::emit_a2d_clear_lrz(Pm4Stream& s,
                                              const LrzBufferDesc& lrz,
                                              float clear_depth,
                                              bool ccu_is_dirty) noexcept {
-    if (!lrz.enabled || lrz.buffer_gpu_va == 0ull || (lrz.buffer_gpu_va & 63ull) != 0ull ||
-        lrz.pitch_bytes < 64u || (lrz.pitch_bytes & 63u) != 0u || lrz.height_blocks == 0u) {
+    // A7XX GRAS_LRZ_BUFFER_BASE requires 256B alignment (a6xx.xml:2075) and
+    // GRAS_LRZ_BUFFER_PITCH.PITCH is an 8-bit shr=6 field (<= 255 -> 16320 B).
+    if (!lrz.enabled || lrz.buffer_gpu_va == 0ull || (lrz.buffer_gpu_va & 255ull) != 0ull ||
+        lrz.pitch_bytes < 64u || (lrz.pitch_bytes & 63u) != 0u ||
+        (lrz.pitch_bytes >> 6u) > 255u || lrz.height_blocks == 0u) {
         return false;
     }
     const float cd = std::clamp(clear_depth, 0.0f, 1.0f);
-    const uint32_t u16_val = static_cast<uint32_t>(cd * 65535.0f + 0.5f) & 0xffffu;
+    const bool has_fc_bo =
+        (lrz.fast_clear_gpu_va != 0ull && (lrz.fast_clear_gpu_va & 63ull) == 0ull);
+    if (has_fc_bo) {
+        // v84 A7XX hardware LRZ_CLEAR sequence (verified against Mesa Turnip tu_lrz.cc:581-596 +
+        // a6xx.xml:2044-2152): ENABLE=1, DISABLE_ON_WRONG_DIR=1, FC_ENABLE=(fc_enable?1:0).
+        // Initializes `lrz_fc_bo` in silicon (`gras_lrz_depth_view == 1u << 16u`, valid dir_track,
+        // clear_depth, and cleared FC bits when fc_enable is true).
+        uint32_t cd_bits = 0u;
+        std::memcpy(&cd_bits, &cd, sizeof(cd_bits));
+        const uint32_t lrz_pitch_reg = encode_lrz_buffer_pitch(lrz);
+        const uint32_t lrz_cb_cntl =
+            encode_lrz_cb_cntl(lrz, lrz.double_buffer_pitch_bytes >= 256u);
+        const uint32_t depth_fmt = (lrz.depth_format == 1u) ? 1u /* DEPTH6_16 */ : 4u /* DEPTH6_32 */;
+        const uint32_t fc_bit = lrz.fc_enable ? (1u << 1u) : 0u;
+        if (!s.emit_reg64(regs::kGrasLrzBufferBaseLo, lrz.buffer_gpu_va)) return false;
+        if (!s.emit_reg(regs::kGrasLrzBufferPitch, lrz_pitch_reg)) return false;
+        if (!s.emit_reg64(regs::kGrasLrzFastClearBufferBaseLo, lrz.fast_clear_gpu_va)) return false;
+        if (!s.emit_reg(regs::kGrasLrzDepthView, 1u << 16u)) return false;
+        if (!s.emit_reg(regs::kGrasLrzDepthBufferInfo, depth_fmt)) return false;
+        if (!s.emit_reg(regs::kGrasLrzCbCntl, lrz_cb_cntl)) return false;
+        if (!s.emit_reg(regs::kGrasLrzDepthClear, cd_bits)) return false;
+        if (!s.emit_reg(regs::kGrasLrzCntl, 1u /* ENABLE */)) return false;
+        if (!s.emit_reg(regs::kGrasLrzCntl2, 1u /* DISABLE_ON_WRONG_DIR */ | fc_bit)) return false;
+        if (!s.emit_event_write7(A7xxEvent::LrzClear)) return false;
+        if (!s.emit_event_write7(A7xxEvent::LrzCacheFlush)) return false;
+        if (!s.emit_wait_for_idle()) return false;
+        if (!s.emit_event_write7(A7xxEvent::LrzCacheInvalidate)) return false;
+        if (!s.emit_wait_for_idle()) return false;
+        if (lrz.fc_enable) {
+            return true;
+        }
+    }
+    // Fallback A2D full clear of LRZ depth buffer when FC_ENABLE is disabled (e.g. >4096 FC blocks)
+    // or when no fast-clear buffer was supplied by a caller.
+    // Conservative 16-bit rounding so cleared LRZ never over-culls edge depth values:
+    // GREATER/GEQUAL rounds down (floor -> smaller min), LESS/LEQUAL rounds up (ceil -> larger max).
+    const float scaled = cd * 65535.0f;
+    const uint32_t u16_val =
+        static_cast<uint32_t>(lrz.direction_greater ? std::floor(scaled) : std::ceil(scaled)) &
+        0xffffu;
     A2dSolidFillDesc fill{};
     fill.dst_iova = lrz.buffer_gpu_va;
     fill.pitch_bytes = lrz.pitch_bytes;
@@ -2027,7 +2304,29 @@ bool A750GraphicsEncoder::emit_a2d_clear_lrz(Pm4Stream& s,
     fill.clear_rgba[1] = 0u;
     fill.clear_rgba[2] = 0u;
     fill.clear_rgba[3] = 0u;
-    return A750Context::emit_a2d_solid_fill(s, fill);
+    if (!A750Context::emit_a2d_solid_fill(s, fill)) return false;
+    if (has_fc_bo) {
+        // Dirty fc1 (first 1024 B of A7XX fd_lrzfc_layout) so stale 0 fast-clear bits never
+        // mislead subsequent passes (Mesa Turnip tu_lrz.cc:616 / tu6_dirty_lrz_fc).
+        A2dSolidFillDesc fc_fill{};
+        fc_fill.dst_iova = lrz.fast_clear_gpu_va;
+        fc_fill.pitch_bytes = 1024u;
+        fc_fill.width = 256u;
+        fc_fill.height = 1u;
+        fc_fill.format = A7xxFormat::Fmt32Uint;
+        fc_fill.ifmt = A2dIfmt::Int32;
+        fc_fill.ifmt_type = A2dOutputIfmtType::Uint;
+        fc_fill.swap = ColorSwap::Wzyx;
+        fc_fill.tile_mode = TileMode::Linear;
+        fc_fill.ccu_is_dirty = true;
+        fc_fill.clear_rgba[0] = 0xffffffffu;
+        fc_fill.clear_rgba[1] = 0u;
+        fc_fill.clear_rgba[2] = 0u;
+        fc_fill.clear_rgba[3] = 0u;
+        if (!A750Context::emit_a2d_solid_fill(s, fc_fill)) return false;
+    }
+    // Invalidate GRAS LRZ cache after A2D DRAM clear so binning reads fresh cleared tiles.
+    return s.emit_event_write7(A7xxEvent::LrzCacheInvalidate) && s.emit_wait_for_idle();
 }
 
 bool A750GraphicsEncoder::emit_begin_vsc_binning(Pm4Stream& s,
@@ -2038,21 +2337,13 @@ bool A750GraphicsEncoder::emit_begin_vsc_binning(Pm4Stream& s,
         vsc.prim_stream_iova == 0u || vsc.size_iova == 0u || vsc.num_pipes == 0u) {
         return false;
     }
-    if (pass.concurrent_binning) {
-        // A750 BV/BR concurrent binning: program shared CP_SET_PSEUDO_REG on BOTH threads first,
-        // then switch to BV thread (concurrent_bin_disable=false) for VSC binning!
-        if (!s.emit_thread_control(CpThread::Both, true, false)) return false;
-        const uint32_t pseudo_ids[5] = {8u, 9u, 10u, 11u, 12u};
-        const uint64_t pseudo_addrs[5] = {
-            vsc.draw_stream_iova,
-            vsc.size_iova,
-            vsc.prim_stream_iova,
-            vsc.unk_strm_iova,
-            vsc.unk_strm_iova,
-        };
-        const uint32_t pseudo_cnt = (vsc.unk_strm_iova != 0ull) ? 5u : 3u;
-        if (!s.emit_set_pseudo_reg(pseudo_ids, pseudo_addrs, pseudo_cnt)) return false;
+    const bool cb = pass.concurrent_binning;
+    if (cb) {
+        // A750 BV/BR concurrent binning (matching Mesa Turnip tu_cmd_buffer.cc):
+        // Switch directly to BV (cb_dis=false) and wait via PIPE_BV_WAIT_FOR_BR so BV never
+        // overwrites an in-flight VSC slot still being read by BR, without stalling on SYNC_THREADS.
         if (!s.emit_thread_control(CpThread::Bv, false, false)) return false;
+        if (!s.emit_bv_br_count_ops(PipeCountOp::BvWaitForBr)) return false;
     } else {
         // A750 VSC sequential mode: synchronize BR/BV and disable concurrent binning before VSC pass.
         if (!s.emit_thread_control(CpThread::Br, true, true)) return false;
@@ -2074,87 +2365,164 @@ bool A750GraphicsEncoder::emit_begin_vsc_binning(Pm4Stream& s,
     if (!s.emit_reg(regs::kVpcAttrBufGmemSize, kGmemVpcAttrSize)) return false;
     if (!s.emit_reg(regs::kVpcAttrBufGmemBase, kGmemVpcAttrBase)) return false;
     if (!s.emit_reg(regs::kPcAttrBufGmemSize, kGmemVpcAttrSize)) return false;
-    if (!emit_msaa_state(s, std::max<uint8_t>(1u, pass.msaa_samples))) return false;
+    if (cb) {
+        if (!emit_msaa_state_bv(s, std::max<uint8_t>(1u, pass.msaa_samples))) return false;
+    } else {
+        if (!emit_msaa_state(s, std::max<uint8_t>(1u, pass.msaa_samples))) return false;
+    }
     if (!s.emit_reg(regs::kVfdRenderMode, 1u /* BINNING_PASS */)) return false;
     const bool lrz_active =
         pass.depth.active && pass.lrz.enabled && pass.lrz.buffer_gpu_va != 0ull &&
-        pass.lrz.pitch_bytes >= 64u && (pass.lrz.pitch_bytes & 63u) == 0u;
+        (pass.lrz.buffer_gpu_va & 255ull) == 0ull &&
+        pass.lrz.pitch_bytes >= 64u && (pass.lrz.pitch_bytes & 63u) == 0u &&
+        (pass.lrz.pitch_bytes >> 6u) <= 255u;
     const uint32_t bin_cntl_vsc =
         ((plan.bin_w >> 5u) & 0x3fu) | (((plan.bin_h >> 4u) & 0x7fu) << 8u) |
         (1u << 18u) /* RENDER_MODE=BINNING_PASS */ |
         (lrz_active ? 0u : (1u << 21u) /* FORCE_LRZ_WRITE_DIS */);
-    if (!s.emit_reg(regs::kRbCntl, bin_cntl_vsc)) return false;
+    if (!cb) {
+        if (!s.emit_reg(regs::kRbCntl, bin_cntl_vsc)) return false;
+    }
     if (!s.emit_reg(regs::kGrasScBinCntl,
                     bin_cntl_vsc | (lrz_active ? 0u : (1u << 27u) /* FORCE_LRZ_DIS */))) {
         return false;
     }
     if (lrz_active) {
-        const uint32_t lrz_pitch_reg = (pass.lrz.pitch_bytes >> 5u) & 0xffu;
+        const uint32_t lrz_pitch_reg = encode_lrz_buffer_pitch(pass.lrz);
+        const uint32_t lrz_cb_cntl = encode_lrz_cb_cntl(pass.lrz, cb);
         const uint32_t lrz_dir = pass.lrz.direction_greater ? 2u /* GE */ : 1u /* LE */;
+        const uint32_t lrz_zfunc = static_cast<uint32_t>(
+            pass.lrz.direction_greater ? CompareFunc::GreaterEqual : CompareFunc::LessEqual);
+        // A7XX GRAS_LRZ_CNTL (0x8100, a6xx.xml:2010-2041):
+        // - ENABLE(0), LRZ_WRITE(1), GREATER(2), Z_WRITE_ENABLE(4), DIR[7:6], DIR_WRITE(8),
+        //   Z_FUNC[13:11] (REQUIRED on A7XX — 0 encodes FUNC_NEVER!).
+        // - Bits 3 (FC_ENABLE) and 9 (DISABLE_ON_WRONG_DIR) are A6XX-only; on A7XX they live in
+        //   GRAS_LRZ_CNTL2 (0x810b): bit 0 = DISABLE_ON_WRONG_DIR, bit 1 = FC_ENABLE.
         const uint32_t lrz_cntl =
             (1u << 0u) /* ENABLE */ |
             (pass.lrz.enable_write_in_binning ? (1u << 1u) : 0u) /* LRZ_WRITE */ |
             (pass.lrz.direction_greater ? (1u << 2u) : 0u) /* GREATER */ |
-            (1u << 4u) /* Z_TEST_ENABLE */ |
-            (lrz_dir << 6u) |
-            (1u << 8u) /* DIR_WRITE */ |
-            (1u << 9u) /* DISABLE_ON_WRONG_DIR */;
+            (1u << 4u) /* Z_WRITE_ENABLE */ |
+            (lrz_dir << 6u) /* DIR */ |
+            (pass.lrz.enable_write_in_binning ? (1u << 8u) : 0u) /* DIR_WRITE */ |
+            ((lrz_zfunc & 0x7u) << 11u) /* Z_FUNC (A7XX-) */;
+        const bool fc_on = pass.lrz.fc_enable && pass.lrz.fast_clear_gpu_va != 0ull &&
+                           (pass.lrz.fast_clear_gpu_va & 63ull) == 0ull;
+        const uint32_t lrz_cntl2 =
+            (1u << 0u) /* DISABLE_ON_WRONG_DIR */ |
+            (fc_on ? (1u << 1u) : 0u) /* FC_ENABLE */;
+        const uint32_t lrz_depth_fmt =
+            (pass.depth.format == gmem::PixelFormat::Depth16Unorm) ? 1u /* DEPTH6_16 */ : 4u /* DEPTH6_32 */;
+        uint32_t rt0_lrz_fmt = 0u;
+        if (pass.colors[0].active) {
+            A7xxFormat rt0_fmt = A7xxFormat::Fmt8888Unorm;
+            ColorSwap dummy_sw = ColorSwap::Wzyx;
+            if (map_render_target_format(pass.colors[0].format, &rt0_fmt, &dummy_sw)) {
+                rt0_lrz_fmt = static_cast<uint32_t>(rt0_fmt) & 0xffu;
+            }
+        }
         if (!s.emit_reg64(regs::kGrasLrzBufferBaseLo, pass.lrz.buffer_gpu_va)) return false;
         if (!s.emit_reg(regs::kGrasLrzBufferPitch, lrz_pitch_reg)) return false;
         if (!s.emit_reg64(regs::kGrasLrzFastClearBufferBaseLo, pass.lrz.fast_clear_gpu_va)) return false;
-        if (!s.emit_reg(regs::kGrasLrzDepthView, 0u)) return false;
+        // A7XX GRAS_LRZ_VIEW_INFO (0x810a, a6xx.xml): BASE_LAYER[10:0]=0, LAYER_COUNT[26:16]=1.
+        // Matches the value initialized into `lrz_fc_bo` by hardware `LRZ_CLEAR` (0x25)!
+        if (!s.emit_reg(regs::kGrasLrzDepthView, 1u << 16u)) return false;
+        if (!s.emit_reg(regs::kGrasLrzDepthBufferInfo, lrz_depth_fmt)) return false;
+        if (!s.emit_reg(regs::kGrasLrzMrtBufferInfo0, rt0_lrz_fmt)) return false;
+        if (!s.emit_reg(regs::kGrasLrzCbCntl, lrz_cb_cntl)) return false;
+        if (!pass.lrz.reused_from_prev) {
+            // v84 (matching Mesa Turnip tu_lrz_tiling_begin tu_lrz.cc:637-677 & 581-596):
+            // Execute A7XX LRZ_CLEAR directly on BV before binning draws so dir_track,
+            // gras_lrz_depth_view, depth_clear_val, and FC RAM (when fc_enable=1) are cleanly
+            // initialized in BV's LRZ cache without needing a BR fast-clear pass.
+            const float cd = std::clamp(pass.lrz.clear_depth, 0.0f, 1.0f);
+            uint32_t cd_bits = 0u;
+            std::memcpy(&cd_bits, &cd, sizeof(cd_bits));
+            if (!s.emit_reg(regs::kGrasLrzDepthClear, cd_bits)) return false;
+            if (!s.emit_reg(regs::kGrasLrzCntl, 1u /* ENABLE */)) return false;
+            if (!s.emit_reg(regs::kGrasLrzCntl2,
+                            1u /* DISABLE_ON_WRONG_DIR */ | (fc_on ? (1u << 1u) : 0u))) {
+                return false;
+            }
+            if (!s.emit_event_write7(A7xxEvent::LrzClear)) return false;
+            if (!s.emit_event_write7(A7xxEvent::LrzCacheFlush)) return false;
+            if (!s.emit_wait_for_idle()) return false;
+            if (!s.emit_event_write7(A7xxEvent::LrzCacheInvalidate)) return false;
+        }
         if (!s.emit_reg(regs::kGrasLrzCntl, lrz_cntl)) return false;
-        if (!s.emit_reg(regs::kGrasLrzCntl2, 0u)) return false;
-        if (!s.emit_reg(regs::kRbLrzCntl, 1u /* ENABLE */)) return false;
+        if (!s.emit_reg(regs::kGrasLrzCntl2, lrz_cntl2)) return false;
+        if (!cb && !s.emit_reg(regs::kRbLrzCntl, 1u /* ENABLE */)) return false;
     } else {
+        if (!s.emit_reg(regs::kGrasLrzDepthBufferInfo, 0u)) return false;
+        if (!s.emit_reg(regs::kGrasLrzCbCntl, 0u)) return false;
         if (!s.emit_reg(regs::kGrasLrzCntl, 0u)) return false;
         if (!s.emit_reg(regs::kGrasLrzCntl2, 0u)) return false;
-        if (!s.emit_reg(regs::kRbLrzCntl, 0u)) return false;
+        if (!cb && !s.emit_reg(regs::kRbLrzCntl, 0u)) return false;
     }
-    // A7XX VSC binning pass runs VS-only geometry binning: disable FS/RB/Depth/Stencil stages
-    // ONCE before VSC_BINNING_START so Group 1 BINNING SDS remains 100% pure VFD/VPC/SP_VS!
-    if (!s.emit_reg(regs::kRbRenderCntl, 1u << 7u /* FS_DISABLE */)) return false;
+    // A7XX VSC binning pass runs VS-only geometry binning:
+    // - On BV (`cb == true`), emit ZERO RB_*, ZERO SP_PS_*, ZERO SP_RENDER_CNTL, ZERO TPL1_*!
+    // - On sequential BR (`cb == false`), disable FS/RB/Depth/Stencil stages once before start.
+    if (!cb && !s.emit_reg(regs::kRbRenderCntl, 1u << 7u /* FS_DISABLE */)) return false;
     if (!s.emit_reg(regs::kGrasSuRenderCntl, 1u << 7u /* FS_DISABLE */)) return false;
-    if (!s.emit_reg(regs::kSpRenderCntl, 1u << 0u /* FS_DISABLE */)) return false;
-    if (!s.emit_reg(regs::kSpPsCntl0, 0u)) return false;
-    if (!s.emit_reg(regs::kSpPsCntl1, (1u << 8u) /* DEFER_WAVE_ALLOC_DIS */ |
-                                          (1u << 9u) /* EVICT_BUF_MODE=1 */)) {
-        return false;
+    if (!cb && !s.emit_reg(regs::kSpRenderCntl, 1u << 0u /* FS_DISABLE */)) return false;
+    if (!cb) {
+        if (!s.emit_reg(regs::kSpPsCntl0, 0u)) return false;
+        if (!s.emit_reg(regs::kSpPsCntl1, (1u << 8u) /* DEFER_WAVE_ALLOC_DIS */ |
+                                              (1u << 9u) /* EVICT_BUF_MODE=1 */)) {
+            return false;
+        }
+        if (!s.emit_reg(regs::kPcPsCntl, 0u)) return false;
+        if (!s.emit_reg(regs::kSpPsWaveCntl, 0u)) return false;
+        if (!s.emit_reg(regs::kSpPsInstrSize, 0u)) return false;
+        if (!s.emit_reg(regs::kSpPsTsize, 0u)) return false;
+        if (!s.emit_reg(regs::kSpPsConfig, 0u)) return false;
+        if (!s.emit_reg(regs::kSpPsConstConfig, 0u)) return false;
+        const uint32_t unused_prog_ids[4] = {0xfcfcfcfcu, 0xfcfcfcfcu, 0xfcfcfcfcu, 0xfcfcu};
+        if (!s.emit_regs(regs::kSpRegProgId0, unused_prog_ids, 4u)) return false;
+        if (!s.emit_reg(regs::kSpPsInitialTexLoadCntl, (1u << 3u) | (0x1ffu << 6u) | (0x1ffu << 16u))) {
+            return false;
+        }
+        if (!s.emit_reg(regs::kSpPsMrtCntl, 0u)) return false;
+        if (!s.emit_reg(regs::kRbPsMrtCntl, 0u)) return false;
+        if (!s.emit_reg(regs::kSpPsOutputMask, 0u)) return false;
+        if (!s.emit_reg(regs::kRbPsOutputMask, 0u)) return false;
+        if (!s.emit_reg(regs::kSpPsOutputCntl, (0xfcu << 8u) | (0xfcu << 16u) | (0xfcu << 24u))) {
+            return false;
+        }
+        if (!s.emit_reg(regs::kRbPsOutputCntl, 0u)) return false;
+        if (!s.emit_reg(regs::kRbPsInputCntl, 0u)) return false;
+        if (!s.emit_reg(regs::kRbInterpCntl, 0u)) return false;
+        if (!s.emit_reg(regs::kRbPsSamplefreqCntl, 0u)) return false;
+        if (!s.emit_reg(regs::kSpBlendCntl, 0u)) return false;
+        if (!s.emit_reg(regs::kRbBlendCntl, 0xffffu << 16u)) return false;
+        if (!s.emit_reg(regs::kSpSrgbCntl, 0u)) return false;
+        if (!s.emit_reg(regs::kRbSrgbCntl, 0u)) return false;
     }
-    if (!s.emit_reg(regs::kPcPsCntl, 0u)) return false;
-    if (!s.emit_reg(regs::kSpPsWaveCntl, 0u)) return false;
-    if (!s.emit_reg(regs::kSpPsInstrSize, 0u)) return false;
-    if (!s.emit_reg(regs::kSpPsTsize, 0u)) return false;
-    if (!s.emit_reg(regs::kSpPsConfig, 0u)) return false;
-    if (!s.emit_reg(regs::kSpPsConstConfig, 0u)) return false;
-    const uint32_t unused_prog_ids[4] = {0xfcfcfcfcu, 0xfcfcfcfcu, 0xfcfcfcfcu, 0xfcfcu};
-    if (!s.emit_regs(regs::kSpRegProgId0, unused_prog_ids, 4u)) return false;
-    if (!s.emit_reg(regs::kSpPsInitialTexLoadCntl, (1u << 3u) | (0x1ffu << 6u) | (0x1ffu << 16u))) {
-        return false;
-    }
-    if (!s.emit_reg(regs::kSpPsMrtCntl, 0u)) return false;
-    if (!s.emit_reg(regs::kRbPsMrtCntl, 0u)) return false;
-    if (!s.emit_reg(regs::kSpPsOutputMask, 0u)) return false;
-    if (!s.emit_reg(regs::kRbPsOutputMask, 0u)) return false;
-    if (!s.emit_reg(regs::kSpPsOutputCntl, (0xfcu << 8u) | (0xfcu << 16u) | (0xfcu << 24u))) {
-        return false;
-    }
-    if (!s.emit_reg(regs::kRbPsOutputCntl, 0u)) return false;
-    if (!s.emit_reg(regs::kRbPsInputCntl, 0u)) return false;
-    if (!s.emit_reg(regs::kRbInterpCntl, 0u)) return false;
     if (!s.emit_reg(regs::kGrasClInterpCntl, 0u)) return false;
-    if (!s.emit_reg(regs::kRbPsSamplefreqCntl, 0u)) return false;
     if (!s.emit_reg(regs::kGrasLrzPsSamplefreqCntl, 0u)) return false;
     if (!s.emit_reg(regs::kGrasLrzPsInputCntl, 0u)) return false;
-    if (!s.emit_reg(regs::kSpBlendCntl, 0u)) return false;
-    if (!s.emit_reg(regs::kRbBlendCntl, 0xffffu << 16u)) return false;
-    if (!s.emit_reg(regs::kSpSrgbCntl, 0u)) return false;
-    if (!s.emit_reg(regs::kRbSrgbCntl, 0u)) return false;
-    if (!s.emit_reg(regs::kRbDepthCntl, 0u)) return false;
-    if (!s.emit_reg(regs::kGrasSuDepthCntl, 0u)) return false;
-    if (!s.emit_reg(regs::kRbStencilCntl, 0u)) return false;
+    if (lrz_active) {
+        const uint32_t depth_fmt =
+            (pass.depth.format == gmem::PixelFormat::Depth16Unorm) ? 1u /* DEPTH6_16 */ : 4u /* DEPTH6_32 */;
+        const uint32_t lrz_cmp =
+            static_cast<uint32_t>(pass.lrz.direction_greater ? CompareFunc::GreaterEqual
+                                                             : CompareFunc::LessEqual);
+        const uint32_t rb_dc = 1u | 2u | ((lrz_cmp & 0x7u) << 2u) | (1u << 5u) | (1u << 6u);
+        if (!s.emit_reg(regs::kGrasSuDepthBufferInfo, depth_fmt)) return false;
+        if (!s.emit_reg(regs::kGrasSuDepthPlaneCntl, 0u /* EARLY_Z */)) return false;
+        if (!cb && !s.emit_reg(regs::kRbDepthPlaneCntl, 0u /* EARLY_Z */)) return false;
+        if (!cb && !s.emit_reg(regs::kRbDepthCntl, rb_dc)) return false;
+        if (!s.emit_reg(regs::kGrasSuDepthCntl, 1u)) return false;
+    } else {
+        if (!cb && !s.emit_reg(regs::kRbDepthCntl, 0u)) return false;
+        if (!s.emit_reg(regs::kGrasSuDepthCntl, 0u)) return false;
+    }
+    if (!cb && !s.emit_reg(regs::kRbStencilCntl, 0u)) return false;
     if (!s.emit_reg(regs::kGrasSuStencilCntl, 0u)) return false;
-    if (!s.emit_reg(regs::kSpUpdateCntl, 0x01fffeffu)) return false;
+    // v85 (P0): On PIPE_BV (`cb == true`), write ONLY VS_STATE (bit 0) so we never clear
+    // FS_STATE/CS_STATE/UAV/CS_BINDLESS in HLSQ while PIPE_BR is actively loading Pass N-1 SDS!
+    // (VS bindless draws emit their own GFX_BINDLESS [24:17] SP_UPDATE_CNTL inside the IB2.)
+    if (!s.emit_reg(regs::kSpUpdateCntl, cb ? 0x00000001u : 0x01fffeffu)) return false;
     if (!s.emit_reg(regs::kVscBinSize,
                     ((plan.bin_w >> 5u) & 0xffu) | (((plan.bin_h >> 4u) & 0x1ffu) << 8u))) {
         return false;
@@ -2181,10 +2549,10 @@ bool A750GraphicsEncoder::emit_begin_vsc_binning(Pm4Stream& s,
         if (!s.emit_reg(static_cast<uint16_t>(regs::kVscPipeConfigBase + p), cfg)) return false;
     }
     // A750 VSC Bug Fix #4: program VSC stream/size bases via CP_SET_PSEUDO_REG (0x56)
-    // IDs 8 (DRAW_BASE), 9 (SIZE_BASE), 10 (PRIM_BASE), plus A7XX IDs 11/12 (UNK_STRM)
-    // when a mapped zero BO is provided so CP_SET_BIN_DATA5_OFFSET never sees uninitialized bases!
-    // (When concurrent_binning is active, this was already emitted under CpThread::Both above.)
-    if (!pass.concurrent_binning) {
+    // IDs 8 (DRAW_BASE), 9 (SIZE_BASE), 10 (PRIM_BASE), plus A7XX IDs 11/12 (UNK_STRM).
+    // In concurrent binning mode (`cb`), this executes on BV's private SQE pseudo-regs so BR's
+    // live Pass N-1 pseudo-regs remain undisturbed; BR programs its own copy in emit_end_vsc_binning!
+    {
         const uint32_t pseudo_ids[5] = {8u, 9u, 10u, 11u, 12u};
         const uint64_t pseudo_addrs[5] = {
             vsc.draw_stream_iova,
@@ -2207,35 +2575,117 @@ bool A750GraphicsEncoder::emit_begin_vsc_binning(Pm4Stream& s,
     if (!s.emit_reg(regs::kVscPipeDataDrawStride, vsc.draw_stream_stride)) return false;
     if (!s.emit_reg(regs::kVscPipeDataDrawLength, draw_limit)) return false;
 
-    // A750 VSC Bug Fix #6: visibility override MUST be 1 during binning so draws are not culled,
-    // and RB/TPL1 window offsets must be reset to (0,0) before executing binning IB2 draws!
+    // A750 VSC Bug Fix #6: visibility override MUST be 1 during binning so draws are not culled;
+    // RB/SP/TPL1 window offsets are BR-only (never write SP_WINDOW_OFFSET or TPL1_WINDOW_OFFSET on BV!).
     if (!s.emit_set_visibility_override(1u)) return false;
     if (!s.emit_skip_ib2_enable_global(0u)) return false;
     if (!s.emit_event_write7(A7xxEvent::VscBinningStart)) return false;
-    if (!s.emit_reg(regs::kRbWindowOffset, xy_pack(0u, 0u))) return false;
-    if (!s.emit_reg(regs::kSpWindowOffset, xy_pack(0u, 0u))) return false;
-    if (!s.emit_reg(regs::kTpl1WindowOffset, xy_pack(0u, 0u))) return false;
+    if (!cb) {
+        if (!s.emit_reg(regs::kRbWindowOffset, xy_pack(0u, 0u))) return false;
+        if (!s.emit_reg(regs::kSpWindowOffset, xy_pack(0u, 0u))) return false;
+        if (!s.emit_reg(regs::kTpl1WindowOffset, xy_pack(0u, 0u))) return false;
+    }
     return true;
 }
 
 bool A750GraphicsEncoder::emit_end_vsc_binning(Pm4Stream& s,
                                                uint64_t vis_scratch_iova,
-                                               bool concurrent_binning) noexcept {
+                                               bool concurrent_binning,
+                                               bool had_shader_store,
+                                               const VscBinningBuffers* vsc_for_br) noexcept {
     // Disarm SDS draw-state groups from binning pass before ending visibility capture.
     if (!s.emit_set_draw_state(0u, 0u, 0ull, 0u)) return false;
+    if (concurrent_binning) {
+        // A750 BV/BR Concurrent Binning end-of-BV -> start-of-BR handoff (Mesa Turnip exact):
+        // 1. On BV: VSC_BINNING_END + LRZ_CACHE_FLUSH + UNCONDITIONAL CACHE_CLEAN + WFI
+        //    (VSC_BINNING_END writes hardware VSC visibility streams into UCHE — skipping CacheClean
+        //    re-triggers the v55/v85 Bin-0 CP deadlock rbbm_st=0x800005 cp_st=0x8001060e!),
+        //    then CP_REG_TO_MEM(VSC_CHANNEL_VISIBILITY) ON BV + WAIT_MEM_WRITES + WAIT_FOR_ME,
+        //    BV-only state restores (zero SP_RENDER_CNTL/RB/TPL1 writes on BV!), INC_BV_COUNT, and
+        //    RM7_BIN_VISIBILITY_END (15).
+        (void)had_shader_store;
+        if (!s.emit_event_write7(A7xxEvent::VscBinningEnd)) return false;
+        if (!s.emit_event_write7(A7xxEvent::LrzCacheFlush)) return false;
+        if (!s.emit_event_write7(A7xxEvent::CacheClean)) return false;
+        if (!s.emit_wait_for_idle()) return false;
+        if (vis_scratch_iova != 0ull) {
+            if (!s.emit_reg_to_mem(regs::kVscChannelVisibilityBase, vis_scratch_iova, 32u)) {
+                return false;
+            }
+        }
+        if (!s.emit_wait_mem_writes()) return false;
+        if (!s.emit_wait_for_me()) return false;
+        if (!s.emit_set_visibility_override(0u)) return false;
+        if (!s.emit_set_mode(0u)) return false;
+        if (!s.emit_reg(regs::kVfdRenderMode, 0u /* RENDERING_PASS */)) return false;
+        if (!s.emit_reg(regs::kGrasScBinCntl,
+                        (1u << 21u) | (1u << 27u) /* RENDER_MODE=0 | FORCE_LRZ_DIS */)) {
+            return false;
+        }
+        if (!s.emit_reg(regs::kGrasSuRenderCntl, 0u)) return false;
+        if (!s.emit_reg(regs::kGrasLrzCntl, 0u)) return false;
+        if (!s.emit_reg(regs::kGrasLrzCntl2, 0u)) return false;
+        if (!s.emit_reg(regs::kGrasLrzDepthBufferInfo, 0u)) return false;
+        if (!s.emit_event_write7_flags(A7xxEvent::DummyEvent, kEventIncBvCount)) return false;
+        if (!s.emit_set_marker(RenderMode::RM7_BIN_VISIBILITY_END)) return false;
+
+        // 2. Switch to BR (sync=false, cb_dis=false): wait via PIPE_BR_WAIT_FOR_BV, program BR's
+        //    own CP_SET_PSEUDO_REG (IDs 8..12) for this pass's VSC slot, invalidate BR UCHE,
+        //    load VSC_CHANNEL_VISIBILITY into BR's OC scratch RAM, and restore BR-only regs.
+        if (!s.emit_thread_control(CpThread::Br, false, false)) return false;
+        if (!s.emit_bv_br_count_ops(PipeCountOp::BrWaitForBv)) return false;
+        if (vsc_for_br && vsc_for_br->draw_stream_iova != 0ull &&
+            vsc_for_br->size_iova != 0ull && vsc_for_br->prim_stream_iova != 0ull) {
+            const uint32_t pseudo_ids[5] = {8u, 9u, 10u, 11u, 12u};
+            const uint64_t pseudo_addrs[5] = {
+                vsc_for_br->draw_stream_iova,
+                vsc_for_br->size_iova,
+                vsc_for_br->prim_stream_iova,
+                vsc_for_br->unk_strm_iova,
+                vsc_for_br->unk_strm_iova,
+            };
+            const uint32_t pseudo_cnt = (vsc_for_br->unk_strm_iova != 0ull) ? 5u : 3u;
+            if (!s.emit_set_pseudo_reg(pseudo_ids, pseudo_addrs, pseudo_cnt)) return false;
+        }
+        if (!s.emit_event_write7(A7xxEvent::CacheInvalidate7)) return false;
+        if (!s.emit_wait_for_idle()) return false;
+        if (!s.emit_wait_for_me()) return false;
+        if (vis_scratch_iova != 0ull) {
+            if (!s.emit_mem_to_scratch_mem(32u, 0u, vis_scratch_iova)) return false;
+            if (!s.emit_wait_for_me()) return false;
+        }
+        if (!s.emit_set_visibility_override(0u)) return false;
+        if (!s.emit_set_mode(0u)) return false;
+        if (!s.emit_reg(regs::kVfdRenderMode, 0u /* RENDERING_PASS */)) return false;
+        if (!s.emit_reg(regs::kRbCntl, 1u << 21u /* RENDER_MODE=0 | FORCE_LRZ_WRITE_DIS */)) {
+            return false;
+        }
+        if (!s.emit_reg(regs::kGrasScBinCntl,
+                        (1u << 21u) | (1u << 27u) /* RENDER_MODE=0 | FORCE_LRZ_DIS */)) {
+            return false;
+        }
+        if (!s.emit_reg(regs::kRbRenderCntl, 0u)) return false;
+        if (!s.emit_reg(regs::kGrasSuRenderCntl, 0u)) return false;
+        if (!s.emit_reg(regs::kSpRenderCntl, 0u)) return false;
+        if (!s.emit_reg(regs::kGrasLrzCntl, 0u)) return false;
+        if (!s.emit_reg(regs::kGrasLrzCntl2, 0u)) return false;
+        if (!s.emit_reg(regs::kGrasLrzDepthBufferInfo, 0u)) return false;
+        if (!s.emit_reg(regs::kRbLrzCntl, 0u)) return false;
+        return true;
+    }
+
+    // Sequential BR-only VSC path:
     // A750 VSC Bug Fix #7: VSC_BINNING_END (0x2d) + CacheClean (0x31) + WFI + WAIT_MEM_WRITES
     // + CacheInvalidate7 (0x33) + CP_WAIT_FOR_ME, optional VSC_CHANNEL_VISIBILITY[0..31] -> scratch
     // mem capture, then restore render state.
     if (!s.emit_event_write7(A7xxEvent::VscBinningEnd)) return false;
+    if (!s.emit_event_write7(A7xxEvent::LrzCacheFlush)) return false;
     if (!s.emit_event_write7(A7xxEvent::CacheClean)) return false;
     if (!s.emit_wait_for_idle()) return false;
     if (!s.emit_wait_mem_writes()) return false;
     if (!s.emit_event_write7(A7xxEvent::CacheInvalidate7)) return false;
+    if (!s.emit_wait_for_idle()) return false;
     if (!s.emit_wait_for_me()) return false;
-    if (concurrent_binning) {
-        // Synchronize BV -> BR cleanly before BR reads VSC_CHANNEL_VISIBILITY or starts tile render.
-        if (!s.emit_thread_control(CpThread::Br, true, false)) return false;
-    }
     if (vis_scratch_iova != 0ull) {
         if (!s.emit_reg_to_mem(regs::kVscChannelVisibilityBase, vis_scratch_iova, 32u)) {
             return false;
@@ -2259,6 +2709,10 @@ bool A750GraphicsEncoder::emit_end_vsc_binning(Pm4Stream& s,
     if (!s.emit_reg(regs::kRbRenderCntl, 0u)) return false;
     if (!s.emit_reg(regs::kGrasSuRenderCntl, 0u)) return false;
     if (!s.emit_reg(regs::kSpRenderCntl, 0u)) return false;
+    if (!s.emit_reg(regs::kGrasLrzCntl, 0u)) return false;
+    if (!s.emit_reg(regs::kGrasLrzCntl2, 0u)) return false;
+    if (!s.emit_reg(regs::kGrasLrzDepthBufferInfo, 0u)) return false;
+    if (!s.emit_reg(regs::kRbLrzCntl, 0u)) return false;
     return true;
 }
 
@@ -2317,40 +2771,80 @@ bool A750GraphicsEncoder::emit_begin_render_pass_gmem(Pm4Stream& s,
     // Initialize SINGLE_PRIM_MODE = 0 (normal RB pipelining) at GMEM pass prologue so 3D unresolve
     // blits and non-fb_fetch draws never stall on FLUSH_PER_OVERLAP; ROG (1) and fb_fetch (3) are
     // scoped strictly per-pipeline/per-draw via emit_bind_pipeline_core (SDS Group 0) & draw flush!
-    if (!s.emit_reg(regs::kGrasScCntl, 2u /* CCUSINGLECACHELINESIZE=2 */)) {
+    if (!s.emit_reg(regs::kGrasScCntl, 0x202u /* UNK9 | CCUSINGLECACHELINESIZE=2 */)) {
         return false;
     }
     if (!emit_msaa_state(s, std::max<uint8_t>(1u, pass.msaa_samples))) return false;
 
     const bool lrz_active =
-        pass.depth.active && pass.lrz.enabled && pass.lrz.buffer_gpu_va != 0ull &&
-        pass.lrz.pitch_bytes >= 64u && (pass.lrz.pitch_bytes & 63u) == 0u;
+        use_vsc_visibility && pass.depth.active && pass.lrz.enabled &&
+        pass.lrz.buffer_gpu_va != 0ull && (pass.lrz.buffer_gpu_va & 255ull) == 0ull &&
+        pass.lrz.pitch_bytes >= 64u && (pass.lrz.pitch_bytes & 63u) == 0u &&
+        (pass.lrz.pitch_bytes >> 6u) <= 255u;
+    // A7XX a6xx_bin_cntl (a6xx.xml:1787-1808): only allow EARLY_Z LRZ feedback (0x1 << 24)
+    // when LRZ writes are permitted for this pass; otherwise set FORCE_LRZ_WRITE_DIS (bit 21) so
+    // read-only LRZ passes and late-Z/blend/kill draws never corrupt LRZ feedback on BR.
+    const uint32_t lrz_bin_bits =
+        !lrz_active ? (1u << 21u) /* FORCE_LRZ_WRITE_DIS */
+                    : (pass.lrz.enable_write_in_binning
+                           ? (0x1u << 24u) /* LRZ_FEEDBACK_EARLY_Z */
+                           : (1u << 21u) /* FORCE_LRZ_WRITE_DIS */);
     const uint32_t bin_cntl =
-        ((plan.bin_w >> 5u) & 0x3fu) | (((plan.bin_h >> 4u) & 0x7fu) << 8u) |
-        ((lrz_active && !use_vsc_visibility) ? 0u : (1u << 21u) /* FORCE_LRZ_WRITE_DIS */);
+        ((plan.bin_w >> 5u) & 0x3fu) | (((plan.bin_h >> 4u) & 0x7fu) << 8u) | lrz_bin_bits;
     if (!s.emit_reg(regs::kRbCntl, bin_cntl)) return false;
     if (!s.emit_reg(regs::kGrasScBinCntl,
                     bin_cntl | (lrz_active ? 0u : (1u << 27u) /* FORCE_LRZ_DIS */))) {
         return false;
     }
     if (lrz_active) {
-        const uint32_t lrz_pitch_reg = (pass.lrz.pitch_bytes >> 5u) & 0xffu;
+        // Invalidate GRAS LRZ cache before tile render reads VSC-populated LRZ tiles.
+        if (!s.emit_event_write7(A7xxEvent::LrzCacheInvalidate)) return false;
+        const uint32_t lrz_pitch_reg = encode_lrz_buffer_pitch(pass.lrz);
+        const uint32_t lrz_cb_cntl = encode_lrz_cb_cntl(pass.lrz, pass.concurrent_binning);
         const uint32_t lrz_dir = pass.lrz.direction_greater ? 2u /* GE */ : 1u /* LE */;
+        const uint32_t lrz_zfunc = static_cast<uint32_t>(
+            pass.lrz.direction_greater ? CompareFunc::GreaterEqual : CompareFunc::LessEqual);
+        // A7XX GRAS_LRZ_CNTL: read-only LRZ test during VSC GMEM tile render (LRZ_WRITE=0, DIR_WRITE=0);
+        // RB_CNTL.LRZ_FEEDBACK_ZMODE_MASK=EARLY_Z refines LRZ only when enable_write_in_binning is true.
         const uint32_t lrz_cntl =
             (1u << 0u) /* ENABLE */ |
-            (!use_vsc_visibility ? (1u << 1u) : 0u) /* LRZ_WRITE when not populated in VSC */ |
             (pass.lrz.direction_greater ? (1u << 2u) : 0u) /* GREATER */ |
-            (1u << 4u) /* Z_TEST_ENABLE */ |
-            (lrz_dir << 6u) |
-            (1u << 9u) /* DISABLE_ON_WRONG_DIR */;
+            (1u << 4u) /* Z_WRITE_ENABLE */ |
+            (lrz_dir << 6u) /* DIR */ |
+            ((lrz_zfunc & 0x7u) << 11u) /* Z_FUNC (A7XX-) */;
+        const bool fc_on = pass.lrz.fc_enable && pass.lrz.fast_clear_gpu_va != 0ull &&
+                           (pass.lrz.fast_clear_gpu_va & 63ull) == 0ull;
+        const uint32_t lrz_cntl2 =
+            (1u << 0u) /* DISABLE_ON_WRONG_DIR */ |
+            (fc_on ? (1u << 1u) : 0u) /* FC_ENABLE */;
+        const uint32_t lrz_depth_fmt =
+            (pass.depth.format == gmem::PixelFormat::Depth16Unorm) ? 1u /* DEPTH6_16 */ : 4u /* DEPTH6_32 */;
+        uint32_t rt0_lrz_fmt = 0u;
+        if (pass.colors[0].active) {
+            A7xxFormat rt0_fmt = A7xxFormat::Fmt8888Unorm;
+            ColorSwap dummy_sw = ColorSwap::Wzyx;
+            if (map_render_target_format(pass.colors[0].format, &rt0_fmt, &dummy_sw)) {
+                rt0_lrz_fmt = static_cast<uint32_t>(rt0_fmt) & 0xffu;
+            }
+        }
+        const float cd = std::clamp(pass.lrz.clear_depth, 0.0f, 1.0f);
+        uint32_t cd_bits = 0u;
+        std::memcpy(&cd_bits, &cd, sizeof(cd_bits));
         if (!s.emit_reg64(regs::kGrasLrzBufferBaseLo, pass.lrz.buffer_gpu_va)) return false;
         if (!s.emit_reg(regs::kGrasLrzBufferPitch, lrz_pitch_reg)) return false;
         if (!s.emit_reg64(regs::kGrasLrzFastClearBufferBaseLo, pass.lrz.fast_clear_gpu_va)) return false;
-        if (!s.emit_reg(regs::kGrasLrzDepthView, 0u)) return false;
+        if (!s.emit_reg(regs::kGrasLrzDepthView, 1u << 16u)) return false;
+        // Work around A7XX HW errata (tu_lrz.cc:831-843): BR must also carry GRAS_LRZ_DEPTH_CLEAR.
+        if (!s.emit_reg(regs::kGrasLrzDepthClear, cd_bits)) return false;
+        if (!s.emit_reg(regs::kGrasLrzDepthBufferInfo, lrz_depth_fmt)) return false;
+        if (!s.emit_reg(regs::kGrasLrzMrtBufferInfo0, rt0_lrz_fmt)) return false;
+        if (!s.emit_reg(regs::kGrasLrzCbCntl, lrz_cb_cntl)) return false;
         if (!s.emit_reg(regs::kGrasLrzCntl, lrz_cntl)) return false;
-        if (!s.emit_reg(regs::kGrasLrzCntl2, 0u)) return false;
+        if (!s.emit_reg(regs::kGrasLrzCntl2, lrz_cntl2)) return false;
         if (!s.emit_reg(regs::kRbLrzCntl, 1u /* ENABLE */)) return false;
     } else {
+        if (!s.emit_reg(regs::kGrasLrzDepthBufferInfo, 0u)) return false;
+        if (!s.emit_reg(regs::kGrasLrzCbCntl, 0u)) return false;
         if (!s.emit_reg(regs::kGrasLrzCntl, 0u)) return false;
         if (!s.emit_reg(regs::kGrasLrzCntl2, 0u)) return false;
         if (!s.emit_reg(regs::kRbLrzCntl, 0u)) return false;
@@ -2368,12 +2862,16 @@ bool A750GraphicsEncoder::emit_begin_render_pass_gmem(Pm4Stream& s,
     if (!s.emit_reg(regs::kGrasSuRenderCntl, 0u)) return false;
     if (!s.emit_reg(regs::kSpRenderCntl, 0u)) return false;
     // Program non-context PC_DRAWCALL_CNTL_OVERRIDE (0x9e1c) and RB_CCU_CNTL (0x8e07) ONCE for
-    // the entire GMEM render pass after GPU is idle (NEVER toggle mid-pass while draws are in flight!).
-    if (skip_entry_ccu_drain) {
-        if (!s.emit_wait_for_idle()) return false;
-    }
-    if (pass.concurrent_resolve) {
-        if (!s.emit_reg(regs::kRbCcuCntl, 1u /* CONCURRENT_RESOLVE */)) return false;
+    // the entire GMEM render pass after GPU is idle (when skip_entry_ccu_drain==true, the prior
+    // emit_end_render_pass_gmem already drained GPU idle with WFI).
+    const uint32_t ccu_cntl_val =
+        (pass.disable_gmem_fast_clear ? 1u /* GMEM_FAST_CLEAR_DISABLE */ : 0u) |
+        (pass.concurrent_resolve ? (1u << 2u) /* CONCURRENT_RESOLVE_MODE_1 */ : 0u);
+    if (ccu_cntl_val != 0u) {
+        // A7XX RB_CCU_CNTL (0x8e07, a6xx.xml:2856-2861):
+        // bit 0 = GMEM_FAST_CLEAR_DISABLE (must be 1 when TPL1/UCHE reads GMEM via fb_fetch/tile),
+        // bits [3:2] = CONCURRENT_RESOLVE_MODE (1 = CONCURRENT_RESOLVE_MODE_1).
+        if (!s.emit_reg(regs::kRbCcuCntl, ccu_cntl_val)) return false;
     }
     if (!s.emit_set_visibility_override(use_vsc_visibility ? 0u : 1u)) return false;
     if (!s.emit_skip_ib2_enable_global(0u)) return false;
@@ -2522,6 +3020,8 @@ bool A750GraphicsEncoder::emit_gmem_tile_pass_begin(Pm4Stream& s,
             if (!s.emit_reg(regs::kRbDepthGmemBase, (plan.depth.gmem_offset >> 12u) << 12u)) {
                 return false;
             }
+            if (!s.emit_reg64(regs::kRbDepthFlagBufferBaseLo, 0ull)) return false;
+            if (!s.emit_reg(regs::kRbDepthFlagBufferPitch, 0u)) return false;
         }
         if (pass.depth.load == gmem::LoadAction::Clear) {
             ++total_load_clear_ops;
@@ -2550,7 +3050,11 @@ bool A750GraphicsEncoder::emit_gmem_tile_pass_begin(Pm4Stream& s,
                 return false;
             }
         }
-        if (pass.stencil.load == gmem::LoadAction::Clear) {
+        const bool stencil_needs_gmem_clear =
+            (pass.stencil.load == gmem::LoadAction::Clear) ||
+            (pass.stencil.load == gmem::LoadAction::Load &&
+             pass.stencil.samples <= 1u && pass.stencil.gpu_va != 0u);
+        if (stencil_needs_gmem_clear) {
             ++total_load_clear_ops;
         }
     } else if (emit_att_state) {
@@ -2566,12 +3070,20 @@ bool A750GraphicsEncoder::emit_gmem_tile_pass_begin(Pm4Stream& s,
         auto align_up_u32 = [](uint32_t v, uint32_t a) noexcept -> uint32_t {
             return (v + (a - 1u)) & ~(a - 1u);
         };
-        // Adreno A750 GMEM BLIT_EVENT_CLEAR must cover the exact same 16x4-aligned resolve window
-        // that emit_gmem_tile_pass_resolve() stores back to RAM (clamped to the current bin), so
-        // right/bottom padding pixels on non-16x4 targets (e.g. 488x130 Liquid Glass tags, 770x770
-        // Compass dial) never retain stale GMEM SRAM garbage that corrupts UBWC edge blocks!
+        // Adreno A750 GMEM BLIT_EVENT_CLEAR must cover the exact same 16x4-aligned (16x8 for RG8
+        // UBWC 2bpp) resolve window that emit_gmem_tile_pass_resolve() stores back to RAM (clamped
+        // to the current bin), so right/bottom padding pixels never corrupt UBWC edge blocks!
+        uint32_t clr_y_align = 4u;
+        for (uint32_t i = 0u; i < gmem::kMaxColorAttachments; ++i) {
+            const auto& rt = pass.colors[i];
+            if (rt.active && plan.colors[i].active && rt.load == gmem::LoadAction::Clear &&
+                rt.ubwc && is_r8g8_ubwc_format(rt.format)) {
+                clr_y_align = 8u;
+                break;
+            }
+        }
         const uint32_t clr_x1 = std::min(x0 + plan.bin_w, align_up_u32(x1 + 1u, 16u)) - 1u;
-        const uint32_t clr_y1 = std::min(y0 + plan.bin_h, align_up_u32(y1 + 1u, 4u)) - 1u;
+        const uint32_t clr_y1 = std::min(y0 + plan.bin_h, align_up_u32(y1 + 1u, clr_y_align)) - 1u;
         const uint32_t resolve_bin_size =
             ((plan.bin_w >> 5u) & 0x3fu) | (((plan.bin_h >> 4u) & 0x7fu) << 8u);
         if (!s.emit_reg(regs::kRbResolveCntl0, 0u) ||
@@ -2582,6 +3094,7 @@ bool A750GraphicsEncoder::emit_gmem_tile_pass_begin(Pm4Stream& s,
             return false;
         }
 
+        uint32_t clear_op_idx = 0u;
         for (uint32_t i = 0; i < gmem::kMaxColorAttachments; ++i) {
             const auto& rt = pass.colors[i];
             const auto& pa = plan.colors[i];
@@ -2598,6 +3111,9 @@ bool A750GraphicsEncoder::emit_gmem_tile_pass_begin(Pm4Stream& s,
             const uint32_t sys_info =
                 ((rt_msaa & 0x3u) << 3u) |
                 ((static_cast<uint32_t>(hw_fmt) & 0xffu) << 7u);
+            const uint32_t last_bit =
+                ((clear_op_idx + 1u == total_load_clear_ops) ? (1u << 8u) : 0u);
+            ++clear_op_idx;
             if (!s.emit_reg(regs::kRbResolveGmemBufferInfo, (rt_msaa & 0x3u) << 3u)) return false;
             if (!s.emit_reg(regs::kRbResolveGmemBufferBase, (pa.gmem_offset >> 12u) << 12u)) {
                 return false;
@@ -2606,7 +3122,8 @@ bool A750GraphicsEncoder::emit_gmem_tile_pass_begin(Pm4Stream& s,
             if (!s.emit_regs(regs::kRbResolveClearColorDw0, clear_dw, 4u)) return false;
             if (!s.emit_reg(regs::kRbClearTarget, 1u /* CLEAR_MODE_GMEM */)) return false;
             if (!s.emit_reg(regs::kRbResolveOperation,
-                            2u /* BLIT_EVENT_CLEAR */ | (0xfu << 4u) | ((i & 0xfu) << 12u))) {
+                            2u /* BLIT_EVENT_CLEAR */ | (0xfu << 4u) | last_bit |
+                                ((i & 0xfu) << 12u))) {
                 return false;
             }
             if (!s.emit_event_write7(A7xxEvent::CcuResolve)) return false;
@@ -2626,6 +3143,9 @@ bool A750GraphicsEncoder::emit_gmem_tile_pass_begin(Pm4Stream& s,
             }
             const uint32_t sys_info = ((d_msaa & 0x3u) << 3u) |
                                       ((static_cast<uint32_t>(d_hw_fmt) & 0xffu) << 7u);
+            const uint32_t last_bit =
+                ((clear_op_idx + 1u == total_load_clear_ops) ? (1u << 8u) : 0u);
+            ++clear_op_idx;
             if (!s.emit_reg(regs::kRbResolveGmemBufferInfo, (d_msaa & 0x3u) << 3u)) return false;
             if (!s.emit_reg(regs::kRbResolveGmemBufferBase, (plan.depth.gmem_offset >> 12u) << 12u)) {
                 return false;
@@ -2635,17 +3155,27 @@ bool A750GraphicsEncoder::emit_gmem_tile_pass_begin(Pm4Stream& s,
             if (!s.emit_reg(regs::kRbClearTarget, 1u /* CLEAR_MODE_GMEM */)) return false;
             if (!s.emit_reg(regs::kRbResolveOperation,
                             2u /* BLIT_EVENT_CLEAR */ | (1u << 3u) /* DEPTH */ |
-                                (1u << 4u) /* CLEAR_MASK=depth */ | (0x8u << 12u))) {
+                                (1u << 4u) /* CLEAR_MASK=depth */ | last_bit | (0x8u << 12u))) {
                 return false;
             }
             if (!s.emit_event_write7(A7xxEvent::CcuResolve)) return false;
         }
 
-        if (pass.stencil.active && plan.stencil.active && pass.stencil.load == gmem::LoadAction::Clear) {
+        const bool do_stencil_clear_op =
+            pass.stencil.active && plan.stencil.active &&
+            (pass.stencil.load == gmem::LoadAction::Clear ||
+             (pass.stencil.load == gmem::LoadAction::Load &&
+              pass.stencil.samples <= 1u && pass.stencil.gpu_va != 0u));
+        if (do_stencil_clear_op) {
             const uint32_t s_msaa = encode_msaa_samples(std::max(pass.stencil.samples, pass.msaa_samples));
-            const uint32_t clear_dw[4] = {pass.stencil.clear_stencil, 0u, 0u, 0u};
+            const uint32_t clear_val =
+                (pass.stencil.load == gmem::LoadAction::Clear) ? pass.stencil.clear_stencil : 0u;
+            const uint32_t clear_dw[4] = {clear_val, 0u, 0u, 0u};
             const uint32_t sys_info = ((s_msaa & 0x3u) << 3u) |
                                       ((static_cast<uint32_t>(A7xxFormat::Fmt8Uint) & 0xffu) << 7u);
+            const uint32_t last_bit =
+                ((clear_op_idx + 1u == total_load_clear_ops) ? (1u << 8u) : 0u);
+            ++clear_op_idx;
             if (!s.emit_reg(regs::kRbResolveGmemBufferInfo, (s_msaa & 0x3u) << 3u)) return false;
             if (!s.emit_reg(regs::kRbResolveGmemBufferBase, (plan.stencil.gmem_offset >> 12u) << 12u)) {
                 return false;
@@ -2654,16 +3184,14 @@ bool A750GraphicsEncoder::emit_gmem_tile_pass_begin(Pm4Stream& s,
             if (!s.emit_regs(regs::kRbResolveClearColorDw0, clear_dw, 4u)) return false;
             if (!s.emit_reg(regs::kRbClearTarget, 1u /* CLEAR_MODE_GMEM */)) return false;
             if (!s.emit_reg(regs::kRbResolveOperation,
-                            2u /* BLIT_EVENT_CLEAR */ | (0x1u << 4u) | (0x9u << 12u))) {
+                            2u /* BLIT_EVENT_CLEAR */ | (0x1u << 4u) | last_bit | (0x9u << 12u))) {
                 return false;
             }
             if (!s.emit_event_write7(A7xxEvent::CcuResolve)) return false;
         }
-        if (pass.concurrent_resolve) {
-            if (!s.emit_event_write7(A7xxEvent::CcuEndResolveGroup)) return false;
-        } else {
-            if (!s.emit_event_write7(A7xxEvent::CcuResolveClean)) return false;
-        }
+        // Always drain bin-start BLIT_EVENT_CLEAR cleanly via CcuResolveClean before Draw 0
+        // (CcuEndResolveGroup is strictly for bin-end concurrent resolve-to-DRAM stores!).
+        if (!s.emit_event_write7(A7xxEvent::CcuResolveClean)) return false;
     }
 
     // Reset pending CP_LOAD_STATE6 loads once at bin start (BEFORE optional 3D unresolve draws
@@ -2770,15 +3298,25 @@ bool A750GraphicsEncoder::emit_gmem_tile_pass_resolve(Pm4Stream& s,
         const auto& rt = pass.colors[i];
         const auto& pa = plan.colors[i];
         if (!rt.active || !pa.active || !pa.needs_gmem_store) continue;
-        // A store clipped at resolve_x_limit <= bin x0 is skipped (nothing left of the clip).
-        const bool clip_skips = rt.resolve_x_limit != 0u && rt.resolve_x_limit <= x0;
-        if (color_wants_store_msaa(rt) && !(clip_skips && !rt.edge_on_resolve)) ++total_store_ops;
-        if (color_wants_resolve(rt) && !(clip_skips && rt.edge_on_resolve)) ++total_store_ops;
-        // Right-edge shadow store (see ColorAttachmentTarget::edge_shadow_va) is one extra op.
-        if (rt.edge_shadow_va != 0u &&
-            (rt.edge_on_resolve ? color_wants_resolve(rt) : color_wants_store_msaa(rt))) {
-            ++total_store_ops;
-        }
+        const bool do_store = color_wants_store_msaa(rt);
+        const bool do_resolve = color_wants_resolve(rt);
+        auto count_for = [&](bool is_res) noexcept {
+            const bool edged = (rt.edge_on_resolve == is_res);
+            const bool bottomed = (rt.bottom_on_resolve == is_res);
+            const uint32_t xl = edged ? rt.resolve_x_limit : 0u;
+            const uint32_t yl = bottomed ? rt.resolve_y_limit : 0u;
+            const bool has_direct = (xl == 0u || xl > x0) && (yl == 0u || yl > y0);
+            if (has_direct) ++total_store_ops;
+            if (edged && rt.edge_shadow_va != 0u && (yl == 0u || yl > y0) &&
+                (xl == 0u || xl <= x1)) {
+                ++total_store_ops;
+            }
+            if (bottomed && rt.bottom_shadow_va != 0u && yl != 0u && yl <= y1) {
+                ++total_store_ops;
+            }
+        };
+        if (do_store) count_for(false);
+        if (do_resolve) count_for(true);
     }
     if (depth_wants_store_msaa()) ++total_store_ops;
     if (depth_wants_resolve()) ++total_store_ops;
@@ -2791,68 +3329,90 @@ bool A750GraphicsEncoder::emit_gmem_tile_pass_resolve(Pm4Stream& s,
 
     if (!s.emit_set_marker(RenderMode::RM6_BIN_RESOLVE)) return false;
     if (!s.emit_reg(regs::kRbResolveCntl0, 0u)) return false;
-    uint32_t cur_y_shift = 0u;
-    for (uint32_t i = 0; i < gmem::kMaxColorAttachments; ++i) {
-        const auto& rt = pass.colors[i];
-        const auto& pa = plan.colors[i];
-        if (!rt.active || !pa.active || !pa.needs_gmem_store) continue;
-        if (color_wants_store_msaa(rt)) {
-            const bool y_applies = !color_wants_resolve(rt);
-            cur_y_shift = (y_applies && rt.resolve_y_offset <= y0) ? rt.resolve_y_offset : 0u;
-            break;
+    uint32_t cur_rx0 = UINT32_MAX;
+    uint32_t cur_rx1 = UINT32_MAX;
+    uint32_t cur_ry0 = UINT32_MAX;
+    uint32_t cur_ry1 = UINT32_MAX;
+    uint32_t cur_y_shift = UINT32_MAX;
+    uint32_t cur_y_align = UINT32_MAX;
+    auto emit_resolve_window = [&](uint32_t rx0, uint32_t rx1_incl,
+                                   uint32_t ry0, uint32_t ry1_incl,
+                                   uint32_t y_shift,
+                                   uint32_t y_align = 4u) noexcept -> bool {
+        if (rx0 == cur_rx0 && rx1_incl == cur_rx1 &&
+            ry0 == cur_ry0 && ry1_incl == cur_ry1 && y_shift == cur_y_shift &&
+            y_align == cur_y_align) {
+            return true;
         }
-        if (color_wants_resolve(rt)) {
-            cur_y_shift = (rt.resolve_y_offset <= y0) ? rt.resolve_y_offset : 0u;
-            break;
+        const uint32_t sy0 = ry0 - y_shift;
+        const uint32_t sy1 = ry1_incl - y_shift;
+        const uint32_t wy0 = y0 - y_shift;
+        // Adreno A750 GMEM BLIT_EVENT_STORE requires RB_RESOLVE_CNTL_2 aligned up to 16x4
+        // (16x8 for RG8 2bpp UBWC tile blocks)!
+        // RB_RESOLVE_WINDOW_OFFSET always stays at the bin origin (x0, y0 - y_shift) so
+        // gmem_x = sys_x - x0 and gmem_y = sys_y - (y0 - y_shift) map 1:1 even when CNTL_1 is
+        // clipped inward to `edge_x0` (right-edge strip) or `bottom_y0` (bottom <32-row strip)!
+        const uint32_t x1_aligned = align_up_u32(rx1_incl + 1u, 16u) - 1u;
+        const uint32_t sy1_aligned = align_up_u32(sy1 + 1u, y_align) - 1u;
+        if (!s.emit_reg(regs::kRbResolveCntl1, xy_pack(rx0, sy0)) ||
+            !s.emit_reg(regs::kRbResolveCntl2, xy_pack(x1_aligned, sy1_aligned)) ||
+            !s.emit_reg(regs::kRbResolveWindowOffset, xy_pack(x0, wy0))) {
+            return false;
         }
-    }
-    uint32_t cur_x_limit = 0u;
-    auto emit_resolve_window = [&](uint32_t y_shift, uint32_t x_limit) noexcept -> bool {
-        const uint32_t sy0 = y0 - y_shift;
-        const uint32_t sy1 = y1 - y_shift;
-        // Optional right-edge clip: x_limit is a multiple of 16 px (and 64 B), so the aligned block
-        // store below ends exactly at x_limit - 1 and never touches the unpadded right edge.
-        const uint32_t cx1 = (x_limit != 0u && x_limit > x0 && x_limit - 1u < x1) ? (x_limit - 1u) : x1;
-        // Adreno A750 GMEM BLIT_EVENT_STORE requires RB_RESOLVE_CNTL_2 aligned up to 16x4!
-        const uint32_t x1_aligned = align_up_u32(cx1 + 1u, 16u) - 1u;
-        const uint32_t sy1_aligned = align_up_u32(sy1 + 1u, 4u) - 1u;
-        return s.emit_reg(regs::kRbResolveCntl1, xy_pack(x0, sy0)) &&
-               s.emit_reg(regs::kRbResolveCntl2, xy_pack(x1_aligned, sy1_aligned)) &&
-               s.emit_reg(regs::kRbResolveWindowOffset, xy_pack(x0, sy0));
+        cur_rx0 = rx0;
+        cur_rx1 = rx1_incl;
+        cur_ry0 = ry0;
+        cur_ry1 = ry1_incl;
+        cur_y_shift = y_shift;
+        cur_y_align = y_align;
+        return true;
     };
     if (!s.emit_reg(regs::kRbResolveCntl3,
                     ((plan.bin_w >> 5u) & 0x3fu) | (((plan.bin_h >> 4u) & 0x7fu) << 8u))) {
         return false;
     }
-    if (!emit_resolve_window(cur_y_shift, 0u)) return false;
 
     uint32_t op_idx = 0u;
-    // `to_edge_shadow`: unclipped store of this bin into rt.edge_shadow_va (linear, padded pitch).
+    // `shadow_kind`: 0 = direct/normal target, 1 = right-edge shadow strip [edge_x0..x1],
+    //                2 = bottom <32-row shadow strip [bottom_y0..y1].
     auto emit_one_color_store = [&](uint32_t i, const ColorAttachmentTarget& rt,
                                     const gmem::PlannedAttachment& pa, bool msaa_resolve,
-                                    uint32_t want_y_shift, uint32_t want_x_limit,
-                                    bool to_edge_shadow) noexcept -> bool {
-        const uint64_t dst_va = to_edge_shadow ? rt.edge_shadow_va
-                                               : (msaa_resolve ? rt.resolve_gpu_va : rt.gpu_va);
+                                    uint32_t rx0, uint32_t rx1_incl,
+                                    uint32_t ry0, uint32_t ry1_incl,
+                                    uint32_t want_y_shift,
+                                    uint32_t shadow_kind) noexcept -> bool {
+        const bool to_shadow = (shadow_kind != 0u);
+        const uint64_t dst_va = (shadow_kind == 1u)
+                                    ? rt.edge_shadow_va
+                                    : ((shadow_kind == 2u)
+                                           ? rt.bottom_shadow_va
+                                           : (msaa_resolve ? rt.resolve_gpu_va : rt.gpu_va));
         if (dst_va == 0u) return true;
-        if (want_y_shift != cur_y_shift || want_x_limit != cur_x_limit) {
-            if (!emit_resolve_window(want_y_shift, want_x_limit)) return false;
-            cur_y_shift = want_y_shift;
-            cur_x_limit = want_x_limit;
-        }
+        const uint32_t dst_y_align =
+            (!to_shadow && (msaa_resolve ? rt.resolve_ubwc : rt.ubwc) &&
+             is_r8g8_ubwc_format(rt.format))
+                ? 8u
+                : 4u;
+        if (!emit_resolve_window(rx0, rx1_incl, ry0, ry1_incl, want_y_shift, dst_y_align)) return false;
         const uint32_t last_bit = (op_idx + 1u == total_store_ops) ? (1u << 8u) : 0u;
         const uint32_t dst_pitch =
-            to_edge_shadow ? rt.edge_shadow_pitch_bytes
-                           : (msaa_resolve ? rt.resolve_pitch_bytes : rt.pitch_bytes);
+            (shadow_kind == 1u)
+                ? rt.edge_shadow_pitch_bytes
+                : ((shadow_kind == 2u)
+                       ? rt.bottom_shadow_pitch_bytes
+                       : (msaa_resolve ? rt.resolve_pitch_bytes : rt.pitch_bytes));
         const uint32_t dst_apitch =
-            to_edge_shadow
+            (shadow_kind == 1u)
                 ? (rt.edge_shadow_array_pitch_bytes != 0 ? rt.edge_shadow_array_pitch_bytes
                                                          : (dst_pitch * pass.height))
+            : (shadow_kind == 2u)
+                ? (rt.bottom_shadow_array_pitch_bytes != 0 ? rt.bottom_shadow_array_pitch_bytes
+                                                           : (dst_pitch * pass.height))
             : msaa_resolve
                 ? (rt.resolve_array_pitch_bytes != 0 ? rt.resolve_array_pitch_bytes : (dst_pitch * pass.height))
                 : (rt.array_pitch_bytes != 0 ? rt.array_pitch_bytes : (dst_pitch * pass.height));
         const TileMode dst_tile =
-            to_edge_shadow ? TileMode::Linear : (msaa_resolve ? rt.resolve_tile_mode : rt.tile_mode);
+            to_shadow ? TileMode::Linear : (msaa_resolve ? rt.resolve_tile_mode : rt.tile_mode);
         const uint32_t gmem_msaa = encode_msaa_samples(rt.samples);
         const uint32_t sys_msaa = msaa_resolve ? 0u /* 1x resolved output */ : gmem_msaa;
         const uint64_t dst_flag_va = msaa_resolve ? rt.resolve_flag_gpu_va : rt.flag_gpu_va;
@@ -2860,7 +3420,7 @@ bool A750GraphicsEncoder::emit_gmem_tile_pass_resolve(Pm4Stream& s,
             msaa_resolve ? rt.resolve_flag_pitch_bytes : rt.flag_pitch_bytes;
         const uint32_t dst_flag_apitch =
             msaa_resolve ? rt.resolve_flag_array_pitch_bytes : rt.flag_array_pitch_bytes;
-        const bool use_ubwc = !to_edge_shadow && ((msaa_resolve ? rt.resolve_ubwc : rt.ubwc) &&
+        const bool use_ubwc = !to_shadow && ((msaa_resolve ? rt.resolve_ubwc : rt.ubwc) &&
                                dst_tile == TileMode::Tile3 && dst_flag_va != 0u);
 
         A7xxFormat hw_fmt = A7xxFormat::Fmt8888Unorm;
@@ -2889,7 +3449,7 @@ bool A750GraphicsEncoder::emit_gmem_tile_pass_resolve(Pm4Stream& s,
         }
         if (use_ubwc) {
             const uint32_t fpitch = ((dst_flag_pitch >> 6u) & 0x7ffu) |
-                                    (((dst_flag_apitch >> 9u) & 0x3ffffu) << 11u);
+                                    (((dst_flag_apitch >> 7u) & 0x3ffffu) << 11u);
             if (!s.emit_reg64(regs::kRbResolveSystemFlagBufferBaseLo, dst_flag_va)) return false;
             if (!s.emit_reg(regs::kRbResolveSystemFlagBufferPitch, fpitch)) return false;
         } else {
@@ -2914,30 +3474,49 @@ bool A750GraphicsEncoder::emit_gmem_tile_pass_resolve(Pm4Stream& s,
         if (!rt.active || !pa.active || !pa.needs_gmem_store) continue;
         const bool do_store = color_wants_store_msaa(rt);
         const bool do_resolve = color_wants_resolve(rt);
+        auto emit_for = [&](bool is_res, uint32_t y_sh) noexcept -> bool {
+            const bool edged = (rt.edge_on_resolve == is_res);
+            const bool bottomed = (rt.bottom_on_resolve == is_res);
+            const uint32_t xl = edged ? rt.resolve_x_limit : 0u;
+            const uint32_t yl = bottomed ? rt.resolve_y_limit : 0u;
+            const uint32_t direct_x1 = (xl != 0u && xl > x0 && xl - 1u < x1) ? (xl - 1u) : x1;
+            const uint32_t direct_y1 = (yl != 0u && yl > y0 && yl - 1u < y1) ? (yl - 1u) : y1;
+            // 1. Direct zero-copy store of [x0, direct_x1] x [y0, direct_y1] (skipped if clipped empty).
+            if ((xl == 0u || xl > x0) && (yl == 0u || yl > y0)) {
+                if (!emit_one_color_store(i, rt, pa, is_res, x0, direct_x1, y0, direct_y1,
+                                          y_sh, 0u)) {
+                    return false;
+                }
+            }
+            // 2. Right-edge shadow store: store full bin width [x0, x1] into the padded shadow so
+            //    RB_RESOLVE_CNTL_1 == RB_RESOLVE_WINDOW_OFFSET (silicon-verified A750 invariant);
+            //    the post-pass 3D copy still copies ONLY columns [edge_x0, width) back.
+            if (edged && rt.edge_shadow_va != 0u && (yl == 0u || yl > y0) &&
+                (xl == 0u || xl <= x1)) {
+                if (!emit_one_color_store(i, rt, pa, is_res, x0, x1, y0, direct_y1,
+                                          0u, 1u)) {
+                    return false;
+                }
+            }
+            // 3. Bottom shadow store: store full bin [x0, x1] x [y0, y1] so
+            //    RB_RESOLVE_CNTL_1.y == RB_RESOLVE_WINDOW_OFFSET.y always holds on A750 silicon.
+            if (bottomed && rt.bottom_shadow_va != 0u && yl != 0u && yl <= y1) {
+                const uint32_t bot_y_sh =
+                    (rt.bottom_shadow_y_offset <= y0) ? rt.bottom_shadow_y_offset : 0u;
+                if (!emit_one_color_store(i, rt, pa, is_res, x0, x1, y0, y1,
+                                          bot_y_sh, 2u)) {
+                    return false;
+                }
+            }
+            return true;
+        };
         if (do_store) {
             const uint32_t y_sh = (!do_resolve && rt.resolve_y_offset <= y0) ? rt.resolve_y_offset : 0u;
-            const bool edged = !rt.edge_on_resolve;
-            const uint32_t xl = edged ? rt.resolve_x_limit : 0u;
-            // A bin lying entirely right of the clip has nothing to store directly.
-            if (xl == 0u || xl > x0) {
-                if (!emit_one_color_store(i, rt, pa, false, y_sh, xl, false)) return false;
-            }
-            if (edged && rt.edge_shadow_va != 0u &&
-                !emit_one_color_store(i, rt, pa, false, 0u, 0u, true)) {
-                return false;
-            }
+            if (!emit_for(false, y_sh)) return false;
         }
         if (do_resolve) {
             const uint32_t y_sh = (rt.resolve_y_offset <= y0) ? rt.resolve_y_offset : 0u;
-            const bool edged = rt.edge_on_resolve;
-            const uint32_t xl = edged ? rt.resolve_x_limit : 0u;
-            if (xl == 0u || xl > x0) {
-                if (!emit_one_color_store(i, rt, pa, true, y_sh, xl, false)) return false;
-            }
-            if (edged && rt.edge_shadow_va != 0u &&
-                !emit_one_color_store(i, rt, pa, true, 0u, 0u, true)) {
-                return false;
-            }
+            if (!emit_for(true, y_sh)) return false;
         }
     }
 
@@ -2946,11 +3525,7 @@ bool A750GraphicsEncoder::emit_gmem_tile_pass_resolve(Pm4Stream& s,
     const bool do_stencil_store = stencil_wants_store_msaa();
     const bool do_stencil_resolve = stencil_wants_resolve();
     if (do_depth_store || do_depth_resolve || do_stencil_store || do_stencil_resolve) {
-        if (cur_y_shift != 0u || cur_x_limit != 0u) {
-            if (!emit_resolve_window(0u, 0u)) return false;
-            cur_y_shift = 0u;
-            cur_x_limit = 0u;
-        }
+        if (!emit_resolve_window(x0, x1, y0, y1, 0u)) return false;
     }
 
     auto emit_one_depth_store = [&](bool msaa_resolve) noexcept -> bool {
@@ -2960,10 +3535,20 @@ bool A750GraphicsEncoder::emit_gmem_tile_pass_resolve(Pm4Stream& s,
         const uint32_t d_msaa = encode_msaa_samples(std::max(pass.depth.samples, pass.msaa_samples));
         const uint32_t sys_msaa = msaa_resolve ? 0u : d_msaa;
         const TileMode dst_tile = msaa_resolve ? pass.depth.resolve_tile_mode : TileMode::Tile3;
+        const uint64_t dst_flag_va =
+            msaa_resolve ? pass.depth.resolve_flag_gpu_va : pass.depth.flag_gpu_va;
+        const uint32_t dst_flag_pitch =
+            msaa_resolve ? pass.depth.resolve_flag_pitch_bytes : pass.depth.flag_pitch_bytes;
+        const uint32_t dst_flag_apitch =
+            msaa_resolve ? pass.depth.resolve_flag_array_pitch_bytes
+                         : pass.depth.flag_array_pitch_bytes;
+        const bool use_ubwc = (msaa_resolve ? pass.depth.resolve_ubwc : pass.depth.ubwc) &&
+                              dst_tile == TileMode::Tile3 && dst_flag_va != 0u;
         const A7xxFormat d_hw_fmt = (pass.depth.format == gmem::PixelFormat::Depth16Unorm)
                                         ? A7xxFormat::Fmt16Unorm
                                         : A7xxFormat::Fmt32Float;
         const uint32_t sys_info = (static_cast<uint32_t>(dst_tile) & 0x3u) |
+                                  (use_ubwc ? (1u << 2u) : 0u) |
                                   ((sys_msaa & 0x3u) << 3u) |
                                   ((static_cast<uint32_t>(d_hw_fmt) & 0xffu) << 7u);
         const uint32_t z_pitch =
@@ -2986,8 +3571,15 @@ bool A750GraphicsEncoder::emit_gmem_tile_pass_resolve(Pm4Stream& s,
         if (!s.emit_reg(regs::kRbResolveSystemBufferArrayPitch, (z_apitch >> 6u) & 0x1fffffffu)) {
             return false;
         }
-        if (!s.emit_reg64(regs::kRbResolveSystemFlagBufferBaseLo, 0ull)) return false;
-        if (!s.emit_reg(regs::kRbResolveSystemFlagBufferPitch, 0u)) return false;
+        if (use_ubwc) {
+            const uint32_t fpitch = ((dst_flag_pitch >> 6u) & 0x7ffu) |
+                                    (((dst_flag_apitch >> 7u) & 0x3ffffu) << 11u);
+            if (!s.emit_reg64(regs::kRbResolveSystemFlagBufferBaseLo, dst_flag_va)) return false;
+            if (!s.emit_reg(regs::kRbResolveSystemFlagBufferPitch, fpitch)) return false;
+        } else {
+            if (!s.emit_reg64(regs::kRbResolveSystemFlagBufferBaseLo, 0ull)) return false;
+            if (!s.emit_reg(regs::kRbResolveSystemFlagBufferPitch, 0u)) return false;
+        }
         const uint32_t sample0_bit = (msaa_resolve && d_msaa > 0u) ? (1u << 2u) : 0u;
         if (!s.emit_reg(regs::kRbResolveOperation,
                         0u /* BLIT_EVENT_STORE */ | sample0_bit | (1u << 3u) /* DEPTH */ |
@@ -3077,35 +3669,66 @@ bool A750GraphicsEncoder::emit_gmem_tile_to_gfx_barrier(Pm4Stream& s) noexcept {
 bool A750GraphicsEncoder::emit_end_render_pass_gmem(Pm4Stream& s,
                                                     bool has_depth_stencil,
                                                     bool concurrent_resolve,
-                                                    bool concurrent_binning) noexcept {
+                                                    bool concurrent_binning,
+                                                    bool had_shader_store,
+                                                    bool reset_ccu_cntl,
+                                                    bool emit_immediate_inval,
+                                                    bool has_lrz,
+                                                    bool lrz_fc_enable) noexcept {
     if (!s.emit_set_marker(RenderMode::RM6_BIN_RENDER_END)) return false;
     if (!s.emit_skip_ib2_enable_local(0u)) return false;
     if (!s.emit_skip_ib2_enable_global(0u)) return false;
     if (!emit_msaa_state(s, 1u)) return false;
-    if (!s.emit_reg(regs::kGrasScCntl, 2u /* CCUSINGLECACHELINESIZE=2 */)) return false;
+    if (!s.emit_reg(regs::kGrasScCntl, 0x202u /* UNK9 | CCUSINGLECACHELINESIZE=2 */)) return false;
+    // v75 Turnip-model GMEM end:
+    // - Concurrent resolve already drained per-bin stores via CcuEndResolveGroup -> CcuResolveClean
+    //   suffices without redundant CcuFlushColor/Depth.
+    // - v84: Keep GRAS_LRZ_CNTL (ENABLE=1) and GRAS_LRZ_CNTL2 (DISABLE_ON_WRONG_DIR | FC_ENABLE)
+    //   active across LrzCacheFlush + WFI (tu_lrz.cc:880-895), then zero all 5 LRZ regs after WFI!
+    if (!s.emit_event_write7(A7xxEvent::CcuResolveClean)) return false;
+    if (!concurrent_resolve) {
+        if (!s.emit_event_write7(A7xxEvent::CcuFlushColor)) return false;
+        if (has_depth_stencil && !s.emit_event_write7(A7xxEvent::CcuFlushDepth)) return false;
+    }
+    if (has_lrz) {
+        const uint32_t fc_bit = lrz_fc_enable ? (1u << 1u) : 0u;
+        if (!s.emit_reg(regs::kGrasLrzCntl, 1u /* ENABLE */)) return false;
+        if (!s.emit_reg(regs::kGrasLrzCntl2, 1u /* DISABLE_ON_WRONG_DIR */ | fc_bit)) return false;
+        if (!s.emit_event_write7(A7xxEvent::LrzCacheFlush)) return false;
+    }
+    if (had_shader_store && !s.emit_event_write7(A7xxEvent::CacheClean)) return false;
+    if (!s.emit_wait_for_idle()) return false;
     if (!s.emit_reg(regs::kGrasLrzCntl, 0u)) return false;
     if (!s.emit_reg(regs::kGrasLrzCntl2, 0u)) return false;
+    if (!s.emit_reg(regs::kGrasLrzDepthBufferInfo, 0u)) return false;
+    if (!s.emit_reg(regs::kGrasLrzCbCntl, 0u)) return false;
     if (!s.emit_reg(regs::kRbLrzCntl, 0u)) return false;
-    if (!s.emit_event_write7(A7xxEvent::CcuResolveClean)) return false;
-    if (!s.emit_event_write7(A7xxEvent::CcuFlushColor)) return false;
-    if (has_depth_stencil && !s.emit_event_write7(A7xxEvent::CcuFlushDepth)) return false;
-    if (!s.emit_event_write7(A7xxEvent::CacheClean)) return false;
-    if (!s.emit_wait_for_idle()) return false;
-    if (concurrent_resolve) {
+    if (concurrent_resolve || reset_ccu_cntl) {
         if (!s.emit_reg(regs::kRbCcuCntl, 0u)) return false;
     }
     if (concurrent_binning) {
-        if (!s.emit_thread_control(CpThread::Br, true, true)) return false;
+        // Signal BV that BR finished consuming this pass's visibility stream (keeps CB active
+        // across consecutive VSC passes without SYNC_THREADS or CONCURRENT_BIN_DISABLE churn!).
+        if (!s.emit_event_write7_flags(A7xxEvent::DummyEvent, kEventIncBrCount)) return false;
     }
     // Restore non-context PC_DRAWCALL_CNTL_OVERRIDE (0x9e1c) strictly AFTER WFI so final bin
     // draws are 100% drained before disabling VSC culling.
     if (!s.emit_set_visibility_override(1u)) return false;
-    if (!s.emit_event_write7(A7xxEvent::CacheInvalidate7)) return false;
-    if (!s.emit_event_write7(A7xxEvent::CcuInvalidateColor)) return false;
-    if (has_depth_stencil && !s.emit_event_write7(A7xxEvent::CcuInvalidateDepth)) return false;
-    // A750 CP_EVENT_WRITE7(CacheInvalidate7) is async at CP; drain with trailing WFI before
-    // subsequent Compute backdrop_capture/variable_blur, shadow-bounce 3D copy, or Sysmem sampling!
-    if (!s.emit_wait_for_idle()) return false;
+    if (emit_immediate_inval || had_shader_store) {
+        if (!s.emit_event_write7(A7xxEvent::CacheInvalidate7)) return false;
+        if (!s.emit_event_write7(A7xxEvent::CcuInvalidateColor)) return false;
+        if (has_depth_stencil && !s.emit_event_write7(A7xxEvent::CcuInvalidateDepth)) return false;
+        if (has_lrz && !s.emit_event_write7(A7xxEvent::LrzCacheInvalidate)) return false;
+        if (!s.emit_wait_for_idle()) return false;
+    } else {
+        // Lightweight CCU invalidate without UCHE L2 wipe, drained with WFI before mutating
+        // non-context RB_CCU_CACHE_CNTL / VPC_ATTR_BUF_GMEM_* back to Sysmem defaults (GPU is
+        // already idle from the pre-invalidate WFI above, so draining the 2-cycle CCU invalidate
+        // costs <1 us and prevents RBBM_GPC_ERROR on concurrent CCU geometry changes).
+        if (!s.emit_event_write7(A7xxEvent::CcuInvalidateColor)) return false;
+        if (has_depth_stencil && !s.emit_event_write7(A7xxEvent::CcuInvalidateDepth)) return false;
+        if (!s.emit_wait_for_idle()) return false;
+    }
     // Restore FD750 Sysmem CCU / VPC_ATTR_BUF / RB defaults so subsequent Sysmem or A2D passes
     // never execute with GMEM CCU offsets, GMEM RB_CNTL, or CLEAR_MODE_GMEM left active.
     constexpr uint32_t kSysmemRbCntl = (1u << 21u) | (3u << 22u);
@@ -3162,6 +3785,7 @@ bool A750GraphicsEncoder::emit_bind_pipeline_core(Pm4Stream& s,
                                (attr_desc->instanced ? (1u << 17u) : 0u) |
                                ((static_cast<uint32_t>(vfmt) & 0xffu) << 20u) |
                                ((static_cast<uint32_t>(vswap) & 0x3u) << 28u) |
+                               (1u << 30u) | // A6XX_VFD_DECODE_INSTR_UNK30 (required by A6xx/A7xx VFD)
                                (is_float ? (1u << 31u) : 0u);
         const uint32_t dest = (vin.compmask & 0xfu) | ((static_cast<uint32_t>(vin.reg_id) & 0xffu) << 4u);
         vfd_fetch[vfd_count * 2u] = instr;
@@ -3485,7 +4109,9 @@ bool A750GraphicsEncoder::emit_bind_pipeline_core(Pm4Stream& s,
     if (!s.emit_reg(regs::kSpVsPvtMemParam, 0u)) return false;
     if (!s.emit_reg64(regs::kSpVsPvtMemBaseLo, pipe.pvt_mem_gpu_va)) return false;
     if (!s.emit_reg(regs::kSpVsPvtMemSize, 0u)) return false;
-    if (!s.emit_reg(regs::kSpVsTsize, std::max(vs.tex_count, vs.sampler_count))) return false;
+    if (!s.emit_reg(regs::kSpVsTsize, (vs.tex_count > 0u || vs.sampler_count > 0u)
+                                          ? std::max<uint32_t>(1u, vs.tex_count)
+                                          : 0u)) return false;
     if (!s.emit_reg(regs::kSpVsInstrSize, vs.instrlen)) return false;
     if (!s.emit_reg(regs::kSpVsConfig, encode_sp_xs_config(vs))) return false;
     if (!s.emit_reg(regs::kSpVsConstConfig, encode_xs_const_config(vs, false))) return false;
@@ -3587,7 +4213,9 @@ bool A750GraphicsEncoder::emit_bind_pipeline_core(Pm4Stream& s,
     if (!s.emit_reg64(regs::kSpPsPvtMemBaseLo, pipe.pvt_mem_gpu_va)) return false;
     if (!s.emit_reg(regs::kSpPsPvtMemSize, 0u)) return false;
     if (!s.emit_reg(regs::kSpPsInstrSize, fs.instrlen)) return false;
-    if (!s.emit_reg(regs::kSpPsTsize, std::max(fs.tex_count, fs.sampler_count))) return false;
+    if (!s.emit_reg(regs::kSpPsTsize, (fs.tex_count > 0u || fs.sampler_count > 0u)
+                                          ? std::max<uint32_t>(1u, fs.tex_count)
+                                          : 0u)) return false;
     if (!s.emit_reg(regs::kSpPsConfig, encode_sp_xs_config(fs))) return false;
     if (!s.emit_reg(regs::kSpPsConstConfig, encode_xs_const_config(fs, true))) return false;
     // A7XX requires CONSTSLOTID=0x1ff and CONSTSLOTID4COORD=0x1ff when initial tex prefetch is
@@ -3595,18 +4223,9 @@ bool A750GraphicsEncoder::emit_bind_pipeline_core(Pm4Stream& s,
     const uint32_t init_tex_cntl =
         (!any_bary ? (1u << 3u) : 0u) | (0x1ffu << 6u) | (0x1ffu << 16u);
     if (!s.emit_reg(regs::kSpPsInitialTexLoadCntl, init_tex_cntl)) return false;
-    // Scope GRAS_SC_CNTL.SINGLE_PRIM_MODE per pipeline (inside SDS Group 0 when SDS is active!)
-    // so only ROG (1) / fb_fetch (3) pipelines enable primitive overlap flushing while normal
-    // RB-blended draws & unresolve blits stay at SINGLE_PRIM_MODE=0 (full RB pipelining), and
-    // VSC culling / CP_SKIP_IB2 never lose GRAS_SC_CNTL state!
-    const uint32_t single_prim =
-        (fs.uses_rog_attachment || fs.uses_rog_buffer ||
-         (pipe.sysmem_pass && fs.fb_fetch_mask != 0u))
-            ? (1u << 3u) /* FLUSH_PER_OVERLAP_AND_OVERWRITE */
-            : ((fs.fb_fetch_mask != 0u) ? (3u << 3u) /* FLUSH_PER_OVERLAP */ : 0u);
-    if (!s.emit_reg(regs::kGrasScCntl, 2u /* CCUSINGLECACHELINESIZE=2 */ | single_prim)) {
-        return false;
-    }
+    // v71 (C2): Do NOT bake GRAS_SC_CNTL inside emit_bind_pipeline_core() / Group 0 SDS!
+    // runtime.cpp emits kGrasScCntl inline in exact draw order so VSC tile replay (where Group 0
+    // SDS has LOAD_IMMED stripped) never clobbers promoted SINGLE_PRIM_MODE=3 back to 0!
     if (pipe.uses_hw_rt) {
         // Adreno 750 requires MODE = 0 (0x200 = kCpMarkerShaderUsesRt) so active GMEM/VSC
         // render mode is never clobbered mid-bin.
@@ -3645,6 +4264,7 @@ bool A750GraphicsEncoder::emit_bind_pipeline_core_binning(
                                (attr_desc->instanced ? (1u << 17u) : 0u) |
                                ((static_cast<uint32_t>(vfmt) & 0xffu) << 20u) |
                                ((static_cast<uint32_t>(vswap) & 0x3u) << 28u) |
+                               (1u << 30u) | // A6XX_VFD_DECODE_INSTR_UNK30 (required by A6xx/A7xx VFD)
                                (is_float ? (1u << 31u) : 0u);
         const uint32_t dest =
             (vin.compmask & 0xfu) | ((static_cast<uint32_t>(vin.reg_id) & 0xffu) << 4u);
@@ -3819,7 +4439,9 @@ bool A750GraphicsEncoder::emit_bind_pipeline_core_binning(
     if (!s.emit_reg(regs::kSpVsPvtMemParam, 0u)) return false;
     if (!s.emit_reg64(regs::kSpVsPvtMemBaseLo, pipe.pvt_mem_gpu_va)) return false;
     if (!s.emit_reg(regs::kSpVsPvtMemSize, 0u)) return false;
-    if (!s.emit_reg(regs::kSpVsTsize, std::max(vs.tex_count, vs.sampler_count))) return false;
+    if (!s.emit_reg(regs::kSpVsTsize, (vs.tex_count > 0u || vs.sampler_count > 0u)
+                                          ? std::max<uint32_t>(1u, vs.tex_count)
+                                          : 0u)) return false;
     if (!s.emit_reg(regs::kSpVsInstrSize, vs.instrlen)) return false;
     if (!s.emit_reg(regs::kSpVsConfig, encode_sp_xs_config(vs))) return false;
     if (!s.emit_reg(regs::kSpVsConstConfig, encode_xs_const_config(vs, false))) return false;
@@ -3861,6 +4483,10 @@ bool A750GraphicsEncoder::filter_vsc_binning_ib2(const uint32_t* src_dwords,
             (reg >= regs::kGrasScScreenScissorCntl && reg <= 0x80efu)) {
             return true;
         }
+        // LRZ Phase-2: keep per-draw GRAS_LRZ_CNTL (0x8100) + GRAS_LRZ_CNTL2 (0x810b) in VSC
+        // binning so opaque/stencil-tag draws write LRZ + FC_ENABLE while alpha-tested/blended/disabled
+        // draws switch LRZ_WRITE / DIR_WRITE / ENABLE per draw!
+        if (reg == regs::kGrasLrzCntl || reg == regs::kGrasLrzCntl2) return true;
         // VPC raster/stream/stereo/clip/siv
         if (reg == regs::kVpcVsClipCullCntl || reg == regs::kVpcVsSivCntl ||
             reg == regs::kVpcRastStreamCntl || reg == regs::kVpcRastCntl ||
@@ -3942,9 +4568,9 @@ bool A750GraphicsEncoder::filter_vsc_binning_ib2(const uint32_t* src_dwords,
 
     auto flush_bin_sds_groups = [&]() noexcept -> bool {
         if (!stage_fn) return true;
-        uint32_t buf[256]{};
         // Group 2: VS UBO / constants (cumulative across same-pipeline draws)
         if (st.vs_consts.dirty && st.vs_consts.has_any()) {
+            uint32_t buf[256];
             Pm4Stream gs(buf, 256u);
             for (const auto& u : st.vs_consts.ubos) {
                 if (u.valid && !gs.emit_raw_block(u.data, u.dwords)) return false;
@@ -3966,6 +4592,7 @@ bool A750GraphicsEncoder::filter_vsc_binning_ib2(const uint32_t* src_dwords,
         }
         // Group 3: VS tex / samplers (cumulative across same-pipeline draws)
         if (st.vs_tex.dirty && st.vs_tex.has_any()) {
+            uint32_t buf[256];
             Pm4Stream gs(buf, 256u);
             if (st.vs_tex.has_samp_lo && !gs.emit_reg(regs::kSpVsSamplerBaseLo, st.vs_tex.samp_lo)) {
                 return false;
@@ -4192,9 +4819,9 @@ bool A750GraphicsEncoder::build_vsc_tile_replay_ib2(const uint32_t* src_dwords,
     };
 
     auto flush_tile_sds_groups = [&]() noexcept -> bool {
-        uint32_t buf[256]{};
         auto emit_consts_grp = [&](uint32_t gid, VscSdsRewriteState::StageConsts& sc) noexcept -> bool {
             if (sc.dirty && sc.has_any()) {
+                uint32_t buf[256];
                 Pm4Stream gs(buf, 256u);
                 for (const auto& u : sc.ubos) {
                     if (u.valid && !gs.emit_raw_block(u.data, u.dwords)) return false;
@@ -4220,6 +4847,7 @@ bool A750GraphicsEncoder::build_vsc_tile_replay_ib2(const uint32_t* src_dwords,
                                 uint16_t samp_lo_reg, uint16_t tex_lo_reg,
                                 uint16_t tsize_reg) noexcept -> bool {
             if (tx.dirty && tx.has_any()) {
+                uint32_t buf[256];
                 Pm4Stream gs(buf, 256u);
                 if (tx.has_samp_lo && !gs.emit_reg(samp_lo_reg, tx.samp_lo)) return false;
                 if (tx.has_samp_hi &&
@@ -4296,6 +4924,8 @@ bool A750GraphicsEncoder::build_vsc_tile_replay_ib2(const uint32_t* src_dwords,
             for (uint32_t k = 0u; k < cnt; ++k) {
                 const uint16_t r = static_cast<uint16_t>(base_reg + k);
                 if (is_vs_tex_reg(r) || is_fs_tex_reg(r) || is_uav_reg(r) ||
+                    (r == regs::kGrasLrzCntl &&
+                     ((src_dwords[idx + 1u + k] & ((1u << 1u) | (1u << 8u))) != 0u)) ||
                     (!st.uav_stream.empty() &&
                      (r == regs::kSpGfxBindlessInvalidate ||
                       (r == regs::kSpUpdateCntl && ((src_dwords[idx + 1u + k] & ~0x01fe0000u) == 0u)) ||
@@ -4324,6 +4954,10 @@ bool A750GraphicsEncoder::build_vsc_tile_replay_ib2(const uint32_t* src_dwords,
                                  (r >= static_cast<uint16_t>(regs::kSpGfxBindlessBase + 2u) &&
                                   r <= static_cast<uint16_t>(regs::kSpGfxBindlessBase + 3u))))) {
                         append_uav_reg(r, val);
+                    } else if (r == regs::kGrasLrzCntl) {
+                        // Tile render reads VSC-populated LRZ strictly read-only (clear bit 1 LRZ_WRITE
+                        // and bit 8 DIR_WRITE).
+                        if (!dst.emit_reg(r, val & ~((1u << 1u) | (1u << 8u)))) return false;
                     } else {
                         if (!dst.emit_reg(r, val)) return false;
                     }
@@ -4396,17 +5030,18 @@ bool A750GraphicsEncoder::build_vsc_tile_replay_ib2(const uint32_t* src_dwords,
     return true;
 }
 
-bool A750GraphicsEncoder::emit_bind_pipeline_mrt_and_state(Pm4Stream& s,
-                                                           const GraphicsPipelineDesc& pipe) noexcept {
-    if (!pipe.fragment_shader) return false;
-    const auto& fs = *pipe.fragment_shader;
+bool A750GraphicsEncoder::emit_bind_pipeline_mrt_and_state_dyn(Pm4Stream& s,
+                                                               const GraphicsPipelineDesc& base,
+                                                               const PipelineMrtDynState& dyn) noexcept {
+    if (!base.fragment_shader) return false;
+    const auto& fs = *base.fragment_shader;
 
     // 4. Fragment Color MRT Outputs + Blend State + SRGB.
     // Hardware invariant (A6XX/A7XX SP<->RB crossbar):
     // - SP_PS_OUTPUT_MASK & RB_PS_OUTPUT_MASK reflect every MRT slot exported by the fragment
     //   shader (out_reg != 0xfc) so SP<->RB output packing always matches SP_PS_OUTPUT[i].
     // - SP_PS_MRT_CNTL & RB_PS_MRT_CNTL match the render pass attachment count (rt_count) and
-    //   SP_PS_MRT[i] matches pipe.color_formats[i] / RB_MRT[i].BUF_INFO.
+    //   SP_PS_MRT[i] matches dyn.color_formats[i] / RB_MRT[i].BUF_INFO.
     // - Color write_mask == 0 (or unexported slot) is enforced strictly via RB_MRT[i].CONTROL=0
     //   with blend & sRGB cleared for inactive slots.
     uint32_t ps_out_mask = 0u;
@@ -4414,25 +5049,42 @@ bool A750GraphicsEncoder::emit_bind_pipeline_mrt_and_state(Pm4Stream& s,
     uint32_t srgb_mask = 0u;
     bool rt0_active = false;
     uint32_t rt0_sp_mrt_val = 0u;
-    const uint32_t rt_count = std::min<uint32_t>(gmem::kMaxColorAttachments, pipe.color_target_count);
+    const uint32_t rt_count = std::min<uint32_t>(gmem::kMaxColorAttachments, dyn.color_target_count);
     uint32_t sp_out_mrt[16]{}; // Contiguous 0xa98e..0xa99d: SP_PS_OUTPUT[0..7] + SP_PS_MRT[0..7]
     for (uint32_t i = 0; i < gmem::kMaxColorAttachments; ++i) {
         sp_out_mrt[i] = kUnusedRegId;
         sp_out_mrt[8u + i] = 0u;
     }
-    for (uint32_t i = 0; i < rt_count; ++i) {
-        uint8_t out_reg = kUnusedRegId;
-        bool half_out = false;
+    uint8_t bcast_out_reg = kUnusedRegId;
+    bool bcast_half_out = false;
+    if (base.broadcast_rt0_to_all_active_mrts) {
         for (const auto& cout : fs.color_outputs) {
-            if (cout.slot == i) {
-                out_reg = cout.reg_id;
-                half_out = cout.is_half;
+            if (cout.slot == 0u) {
+                bcast_out_reg = cout.reg_id;
+                bcast_half_out = cout.is_half;
                 break;
             }
         }
-        const auto& cb = pipe.color_blends[i];
+    }
+    for (uint32_t i = 0; i < rt_count; ++i) {
+        uint8_t out_reg = kUnusedRegId;
+        bool half_out = false;
+        if (base.broadcast_rt0_to_all_active_mrts && bcast_out_reg != kUnusedRegId) {
+            out_reg = bcast_out_reg;
+            half_out = bcast_half_out;
+        } else {
+            for (const auto& cout : fs.color_outputs) {
+                if (cout.slot == i) {
+                    out_reg = cout.reg_id;
+                    half_out = cout.is_half;
+                    break;
+                }
+            }
+        }
+        const bool att_present = (dyn.active_rt_mask & (1u << i)) != 0u;
+        const auto& cb = base.color_blends[i];
         const bool exported = (out_reg != kUnusedRegId);
-        const uint32_t eff_wmask = exported ? (cb.write_mask & 0xfu) : 0u;
+        const uint32_t eff_wmask = (exported && att_present) ? (cb.write_mask & 0xfu) : 0u;
         const bool slot_active = (eff_wmask != 0u);
         if (exported) {
             ps_out_mask |= (0xfu << (i * 4u));
@@ -4443,11 +5095,12 @@ bool A750GraphicsEncoder::emit_bind_pipeline_mrt_and_state(Pm4Stream& s,
 
         sp_out_mrt[i] = (static_cast<uint32_t>(out_reg) & 0xffu) | (half_out ? (1u << 8u) : 0u);
 
+        const gmem::PixelFormat cfmt = dyn.color_formats[i];
         A7xxFormat mrt_fmt = A7xxFormat::Fmt8888Unorm;
         ColorSwap dummy_swap = ColorSwap::Wzyx;
-        map_render_target_format(pipe.color_formats[i], &mrt_fmt, &dummy_swap);
+        map_render_target_format(cfmt, &mrt_fmt, &dummy_swap);
         uint32_t sp_mrt_val = static_cast<uint32_t>(mrt_fmt) & 0xffu;
-        switch (pipe.color_formats[i]) {
+        switch (cfmt) {
         case gmem::PixelFormat::R8Sint:
         case gmem::PixelFormat::RG8Sint:
         case gmem::PixelFormat::RGBA8Sint:
@@ -4477,17 +5130,44 @@ bool A750GraphicsEncoder::emit_bind_pipeline_mrt_and_state(Pm4Stream& s,
         if (i == 0u) rt0_sp_mrt_val = sp_mrt_val;
         sp_out_mrt[8u + i] = sp_mrt_val;
 
-        const bool eff_blend = slot_active && cb.blend_enable;
+        const bool eff_blend = slot_active && att_present && cb.blend_enable;
         if (eff_blend) enable_blend_mask |= (1u << i);
-        if (slot_active && pipe.color_srgb[i]) srgb_mask |= (1u << i);
+        if (slot_active && dyn.color_srgb[i]) srgb_mask |= (1u << i);
+        const bool no_alpha_rt =
+            cfmt == gmem::PixelFormat::R8Unorm ||
+            cfmt == gmem::PixelFormat::R8Snorm ||
+            cfmt == gmem::PixelFormat::R16Unorm ||
+            cfmt == gmem::PixelFormat::R16Snorm ||
+            cfmt == gmem::PixelFormat::R16Float ||
+            cfmt == gmem::PixelFormat::R32Float ||
+            cfmt == gmem::PixelFormat::RG8Unorm ||
+            cfmt == gmem::PixelFormat::RG8Snorm ||
+            cfmt == gmem::PixelFormat::RG16Unorm ||
+            cfmt == gmem::PixelFormat::RG16Snorm ||
+            cfmt == gmem::PixelFormat::RG16Float ||
+            cfmt == gmem::PixelFormat::RG32Float ||
+            cfmt == gmem::PixelFormat::B5G6R5Unorm ||
+            cfmt == gmem::PixelFormat::RG11B10Float ||
+            cfmt == gmem::PixelFormat::RGB9E5Float ||
+            cfmt == gmem::PixelFormat::BGR10XR;
+        auto fix_no_alpha_factor = [no_alpha_rt](BlendFactor f) noexcept -> BlendFactor {
+            if (!no_alpha_rt) return f;
+            if (f == BlendFactor::DstAlpha) return BlendFactor::One;
+            if (f == BlendFactor::OneMinusDstAlpha) return BlendFactor::Zero;
+            return f;
+        };
+        const BlendFactor src_rgb = fix_no_alpha_factor(cb.src_rgb);
+        const BlendFactor dst_rgb = fix_no_alpha_factor(cb.dst_rgb);
+        const BlendFactor src_alpha = fix_no_alpha_factor(cb.src_alpha);
+        const BlendFactor dst_alpha = fix_no_alpha_factor(cb.dst_alpha);
         const uint32_t rb_mrt_ctrl = (eff_blend ? 0x3u : 0x0u) | (eff_wmask << 7u);
         const uint32_t rb_blend_ctrl =
-            (static_cast<uint32_t>(cb.src_rgb) & 0x1fu) |
+            (static_cast<uint32_t>(src_rgb) & 0x1fu) |
             ((static_cast<uint32_t>(cb.op_rgb) & 0x7u) << 5u) |
-            ((static_cast<uint32_t>(cb.dst_rgb) & 0x1fu) << 8u) |
-            ((static_cast<uint32_t>(cb.src_alpha) & 0x1fu) << 16u) |
+            ((static_cast<uint32_t>(dst_rgb) & 0x1fu) << 8u) |
+            ((static_cast<uint32_t>(src_alpha) & 0x1fu) << 16u) |
             ((static_cast<uint32_t>(cb.op_alpha) & 0x7u) << 21u) |
-            ((static_cast<uint32_t>(cb.dst_alpha) & 0x1fu) << 24u);
+            ((static_cast<uint32_t>(dst_alpha) & 0x1fu) << 24u);
         const uint16_t mrt_base = static_cast<uint16_t>(regs::kRbMrtBase + i * 8u);
         const uint32_t rb_mrt_pair[2] = {rb_mrt_ctrl, rb_blend_ctrl};
         if (!s.emit_regs(mrt_base, rb_mrt_pair, 2u)) return false;
@@ -4498,11 +5178,12 @@ bool A750GraphicsEncoder::emit_bind_pipeline_mrt_and_state(Pm4Stream& s,
                f == BlendFactor::Src1Alpha || f == BlendFactor::OneMinusSrc1Alpha;
     };
     const bool dual_src_blend =
-        rt_count >= 1u && rt0_active && pipe.color_blends[0].blend_enable &&
-        (is_src1_factor(pipe.color_blends[0].src_rgb) ||
-         is_src1_factor(pipe.color_blends[0].dst_rgb) ||
-         is_src1_factor(pipe.color_blends[0].src_alpha) ||
-         is_src1_factor(pipe.color_blends[0].dst_alpha));
+        rt_count >= 1u && rt0_active && ((dyn.active_rt_mask & 1u) != 0u) &&
+        base.color_blends[0].blend_enable &&
+        (is_src1_factor(base.color_blends[0].src_rgb) ||
+         is_src1_factor(base.color_blends[0].dst_rgb) ||
+         is_src1_factor(base.color_blends[0].src_alpha) ||
+         is_src1_factor(base.color_blends[0].dst_alpha));
     if (dual_src_blend && rt_count == 1u) {
         uint8_t src1_reg = kUnusedRegId;
         bool src1_half = false;
@@ -4529,8 +5210,6 @@ bool A750GraphicsEncoder::emit_bind_pipeline_mrt_and_state(Pm4Stream& s,
     const uint32_t depth_reg = fs.writes_depth ? fs.depth_out_reg_id : kUnusedRegId;
     const uint32_t smask_reg = fs.writes_sample_mask ? fs.sample_mask_out_reg_id : kUnusedRegId;
     if (!s.emit_reg(regs::kSpPsOutputMask, ps_out_mask)) return false;
-    // SP_PS_OUTPUT_CONST_CNTL (0xaa02) and SP_PS_OUTPUT_CONST_MASK (0xaa03) are usage="cmd"
-    // registers already initialized to 0 in kFd750RawMagicRegs and emit_3d_static_init().
     if (!s.emit_reg(regs::kRbPsOutputMask, ps_out_mask)) return false;
     if (!s.emit_reg(regs::kSpPsOutputCntl,
                     (dual_src_blend ? 1u : 0u) | ((depth_reg & 0xffu) << 8u) |
@@ -4543,15 +5222,14 @@ bool A750GraphicsEncoder::emit_bind_pipeline_mrt_and_state(Pm4Stream& s,
                         (fs.writes_sample_mask ? (1u << 2u) /* FRAG_WRITES_SAMPMASK */ : 0u))) {
         return false;
     }
-    // Fix S10_FS_ZERO_OUTPUTS: when the fragment shader exports ZERO color outputs (ps_out_mask==0,
-    // e.g. RenderBox resolve_color_fragment / uber_resolve_fragment / depth-only FS), SP_PS_MRT_CNTL
-    // and RB_PS_MRT_CNTL MUST be 0 so the A750 SP<->RB crossbar never hangs waiting for color packets!
+    // Fix S10_FS_ZERO_OUTPUTS: when the fragment shader exports ZERO color outputs (ps_out_mask==0),
+    // SP_PS_MRT_CNTL and RB_PS_MRT_CNTL MUST be 0 so the A750 SP<->RB crossbar never hangs!
     const uint32_t eff_mrt_count = (ps_out_mask == 0u) ? 0u : rt_count;
     if (!s.emit_reg(regs::kSpPsMrtCntl, eff_mrt_count)) return false;
     if (!s.emit_reg(regs::kRbPsMrtCntl, eff_mrt_count)) return false;
     const uint32_t indep_blend = (rt_count > 1u) ? (1u << 8u) : 0u;
-    const uint32_t a2c_bit = pipe.alpha_to_coverage ? (1u << 10u) : 0u;
-    const uint32_t a2o_bit = pipe.alpha_to_one ? (1u << 11u) : 0u;
+    const uint32_t a2c_bit = base.alpha_to_coverage ? (1u << 10u) : 0u;
+    const uint32_t a2o_bit = base.alpha_to_one ? (1u << 11u) : 0u;
     if (!s.emit_reg(regs::kSpBlendCntl,
                     enable_blend_mask | indep_blend |
                         (dual_src_blend ? (1u << 9u) : 0u) | a2c_bit)) {
@@ -4566,34 +5244,82 @@ bool A750GraphicsEncoder::emit_bind_pipeline_mrt_and_state(Pm4Stream& s,
     if (!s.emit_reg(regs::kRbSrgbCntl, srgb_mask)) return false;
 
     // 5. Rasterizer, Fill Mode, Depth Bias, Multiview, Layered Array Size, Bindless, Depth-Stencil.
-    if (!emit_depth_stencil_state(s, pipe)) return false;
-    const bool poly_offset_en = (pipe.depth_bias != 0.0f || pipe.depth_slope_scale != 0.0f);
-    const bool multiview_en = (pipe.multiview_count > 1u) || (pipe.multiview_mask > 1u);
-    if (!emit_rasterizer_state(s, pipe.cull_mode, pipe.front_face, pipe.clip_depth_clamp,
-                               poly_offset_en, multiview_en)) {
+    if (!emit_depth_stencil_state_fast(s, dyn.ds)) return false;
+    const bool poly_offset_en = (dyn.depth_bias != 0.0f || dyn.depth_slope_scale != 0.0f);
+    const bool multiview_en = (dyn.multiview_count > 1u) || (dyn.multiview_mask > 1u);
+    if (!emit_rasterizer_state(s, dyn.cull_mode, dyn.front_face, dyn.clip_depth_clamp,
+                               poly_offset_en, multiview_en, dyn.viewport_transform_enabled,
+                               dyn.opengl_mode)) {
         return false;
     }
-    if (!emit_depth_bias(s, pipe.depth_bias, pipe.depth_slope_scale, pipe.depth_bias_clamp)) {
+    if (!emit_depth_bias(s, dyn.depth_bias, dyn.depth_slope_scale, dyn.depth_bias_clamp)) {
         return false;
     }
-    if (!emit_fill_mode(s, pipe.fill_mode)) return false;
-    if (!emit_multiview_state(s, pipe.multiview_count, pipe.multiview_mask)) return false;
-    const uint32_t rast_stream = pipe.rasterization_enabled ? 0u : (1u << 2u) /* DISCARD */;
+    if (!emit_fill_mode(s, dyn.fill_mode)) return false;
+    if (!emit_multiview_state(s, dyn.multiview_count, dyn.multiview_mask)) return false;
+    const uint32_t rast_stream = base.rasterization_enabled ? 0u : (1u << 2u) /* DISCARD */;
     if (!s.emit_reg(regs::kVpcRastStreamCntl, rast_stream)) return false;
     if (!s.emit_reg(regs::kVpcRastStreamCntlV2, rast_stream)) return false;
     const uint32_t arr_max =
-        (pipe.render_target_array_length > 1u)
-            ? std::min<uint32_t>(2047u, pipe.render_target_array_length - 1u)
+        (dyn.render_target_array_length > 1u)
+            ? std::min<uint32_t>(2047u, dyn.render_target_array_length - 1u)
             : 0u;
     if (!s.emit_reg(regs::kGrasClArraySize, arr_max)) return false;
-    if (pipe.bindless_mask != 0u) {
-        if (!emit_bind_gfx_bindless_bases(s, pipe.bindless_bases, pipe.bindless_desc_sizes,
-                                          pipe.bindless_mask)) {
+    if (dyn.bindless_mask != 0u) {
+        if (!emit_bind_gfx_bindless_bases(s, dyn.bindless_bases, dyn.bindless_desc_sizes,
+                                          dyn.bindless_mask)) {
             return false;
         }
     }
 
     return true;
+}
+
+bool A750GraphicsEncoder::emit_bind_pipeline_mrt_and_state(Pm4Stream& s,
+                                                           const GraphicsPipelineDesc& pipe) noexcept {
+    if (!pipe.fragment_shader) return false;
+    PipelineMrtDynState dyn{};
+    dyn.ds.uses_kill = pipe.fragment_shader->uses_kill;
+    dyn.ds.writes_depth = pipe.fragment_shader->writes_depth;
+    dyn.ds.writes_sample_mask = pipe.fragment_shader->writes_sample_mask;
+    dyn.ds.has_global_store = pipe.fragment_shader->has_global_store;
+    dyn.ds.depth_test_enable = pipe.depth_test_enable;
+    dyn.ds.depth_write_enable = pipe.depth_write_enable;
+    dyn.ds.depth_compare = pipe.depth_compare;
+    dyn.ds.stencil_test_enable = pipe.stencil_test_enable;
+    dyn.ds.front_stencil = pipe.front_stencil;
+    dyn.ds.back_stencil = pipe.back_stencil;
+    dyn.ds.stencil_front_ref = pipe.stencil_front_ref;
+    dyn.ds.stencil_back_ref = pipe.stencil_back_ref;
+    dyn.ds.preserve_pass_lrz = pipe.preserve_pass_lrz;
+    dyn.ds.emit_per_draw_lrz = pipe.emit_per_draw_lrz;
+    dyn.ds.gras_lrz_cntl = pipe.gras_lrz_cntl;
+    dyn.ds.gras_lrz_cntl2 = pipe.gras_lrz_cntl2;
+    dyn.ds.rb_lrz_enable = pipe.rb_lrz_enable;
+    dyn.cull_mode = pipe.cull_mode;
+    dyn.front_face = pipe.front_face;
+    dyn.fill_mode = pipe.fill_mode;
+    dyn.depth_bias = pipe.depth_bias;
+    dyn.depth_slope_scale = pipe.depth_slope_scale;
+    dyn.depth_bias_clamp = pipe.depth_bias_clamp;
+    dyn.clip_depth_clamp = pipe.clip_depth_clamp;
+    dyn.multiview_count = pipe.multiview_count;
+    dyn.multiview_mask = pipe.multiview_mask;
+    dyn.render_target_array_length = pipe.render_target_array_length;
+    dyn.color_target_count = pipe.color_target_count;
+    dyn.active_rt_mask = 0xffu;
+    for (uint32_t i = 0u; i < gmem::kMaxColorAttachments; ++i) {
+        dyn.color_formats[i] = pipe.color_formats[i];
+        dyn.color_srgb[i] = pipe.color_srgb[i];
+    }
+    dyn.bindless_mask = pipe.bindless_mask;
+    if (pipe.bindless_mask != 0u) {
+        for (uint32_t i = 0u; i < 8u; ++i) {
+            dyn.bindless_bases[i] = pipe.bindless_bases[i];
+            dyn.bindless_desc_sizes[i] = pipe.bindless_desc_sizes[i];
+        }
+    }
+    return emit_bind_pipeline_mrt_and_state_dyn(s, pipe, dyn);
 }
 
 bool A750GraphicsEncoder::emit_bind_pipeline(Pm4Stream& s,
@@ -4625,7 +5351,9 @@ bool A750GraphicsEncoder::emit_rasterizer_state(Pm4Stream& s,
                                                 FrontFace front_face,
                                                 bool clip_depth_clamp,
                                                 bool poly_offset_enable,
-                                                bool multiview_enable) noexcept {
+                                                bool multiview_enable,
+                                                bool viewport_transform_enabled,
+                                                bool opengl_mode) noexcept {
     // LINEHALFWIDTH [10:3] in fixed 6.2 format: 2 = 0.5 px half-width -> 1.0 px Metal lines.
     uint32_t gras_su_cntl = (2u << 3u);
     if (cull_mode == CullMode::Front) gras_su_cntl |= 1u;
@@ -4634,13 +5362,21 @@ bool A750GraphicsEncoder::emit_rasterizer_state(Pm4Stream& s,
     if (poly_offset_enable) gras_su_cntl |= (1u << 11u); // POLY_OFFSET
     if (multiview_enable) gras_su_cntl |= (1u << 17u);   // MULTIVIEW_ENABLE
     if (!s.emit_reg(regs::kGrasSuCntl, gras_su_cntl)) return false;
-    // A7XX+ clipper: ZERO_GB_SCALE_Z (Metal [0,1] Z), Z_CLAMP_ENABLE, VP_CLIP_CODE_IGNORE;
-    // when MTLDepthClipModeClamp is active, disable near/far Z clipping.
+    // A7XX+ clipper: ZERO_GB_SCALE_Z (1 = Metal [0, +w] Z clip, 0 = OpenGL [-w, +w] Z clip when
+    // AppleMetalGLRenderer sets openGLModeEnabled=YES), Z_CLAMP_ENABLE, VP_CLIP_CODE_IGNORE;
+    // when MTLDepthClipModeClamp is active, disable near/far Z clipping;
+    // when setViewportTransformEnabled:NO (AppleMetalGLRenderer pre-transformed window-space
+    // coordinates), disable clip, viewport transform, and perspective division.
     const uint32_t gras_cl_cntl =
-        (1u << 6u) /* ZERO_GB_SCALE_Z */ |
+        (opengl_mode ? 0u : (1u << 6u) /* ZERO_GB_SCALE_Z */) |
         (1u << 5u) /* Z_CLAMP_ENABLE (A7XX+) */ |
         (1u << 7u) /* VP_CLIP_CODE_IGNORE */ |
-        (clip_depth_clamp ? ((1u << 1u) | (1u << 2u)) /* ZNEAR/ZFAR_CLIP_DISABLE */ : 0u);
+        (clip_depth_clamp ? ((1u << 1u) | (1u << 2u)) /* ZNEAR/ZFAR_CLIP_DISABLE */ : 0u) |
+        (viewport_transform_enabled
+             ? 0u
+             : ((1u << 0u) /* CLIP_DISABLE */ |
+                (1u << 8u) /* VP_XFORM_DISABLE */ |
+                (1u << 9u) /* PERSP_DIVISION_DISABLE */));
     return s.emit_reg(regs::kGrasClCntl, gras_cl_cntl);
 }
 
@@ -4741,7 +5477,8 @@ bool A750GraphicsEncoder::emit_set_viewports_scissors(Pm4Stream& s,
                                                       const ViewportDesc* vps,
                                                       uint32_t vp_count,
                                                       const ScissorRect* scs,
-                                                      uint32_t sc_count) noexcept {
+                                                      uint32_t sc_count,
+                                                      bool opengl_mode) noexcept {
     if (!vps || !scs || vp_count == 0u || sc_count == 0u) return false;
     const uint32_t n_vp = std::min<uint32_t>(16u, vp_count);
     const uint32_t n_sc = std::min<uint32_t>(16u, sc_count);
@@ -4758,8 +5495,11 @@ bool A750GraphicsEncoder::emit_set_viewports_scissors(Pm4Stream& s,
         return static_cast<uint32_t>(v);
     };
 
-    float rb_zmin = std::min(vps[0].znear, vps[0].zfar);
-    float rb_zmax = std::max(vps[0].znear, vps[0].zfar);
+    // In AppleMetalGLRenderer openGLModeEnabled=YES, vp.znear=(near+far)/2 and vp.zfar=far so
+    // z_win = z_ndc * (zfar - znear) + znear maps [-1, +1] -> [2*znear - zfar, zfar].
+    const float z0_lo = opengl_mode ? (2.0f * vps[0].znear - vps[0].zfar) : vps[0].znear;
+    float rb_zmin = std::min(z0_lo, vps[0].zfar);
+    float rb_zmax = std::max(z0_lo, vps[0].zfar);
 
     for (uint32_t i = 0u; i < n_slots; ++i) {
         const auto& vp = vps[std::min(i, n_vp - 1u)];
@@ -4774,8 +5514,9 @@ bool A750GraphicsEncoder::emit_set_viewports_scissors(Pm4Stream& s,
         vp_regs[i * 6u + 4u] = float_bits(vp.znear);
         vp_regs[i * 6u + 5u] = float_bits(vp.zfar - vp.znear);
 
-        const float zmin = std::min(vp.znear, vp.zfar);
-        const float zmax = std::max(vp.znear, vp.zfar);
+        const float z_lo = opengl_mode ? (2.0f * vp.znear - vp.zfar) : vp.znear;
+        const float zmin = std::min(z_lo, vp.zfar);
+        const float zmax = std::max(z_lo, vp.zfar);
         zclamp_regs[i * 2u + 0u] = float_bits(zmin);
         zclamp_regs[i * 2u + 1u] = float_bits(zmax);
         rb_zmin = std::min(rb_zmin, zmin);
@@ -4797,17 +5538,20 @@ bool A750GraphicsEncoder::emit_set_viewports_scissors(Pm4Stream& s,
         sc_regs[i * 2u + 0u] = tl;
         sc_regs[i * 2u + 1u] = br;
 
-        const float vp_r = vp.origin_x + vp.width;
-        const float vp_b = vp.origin_y + vp.height;
+        const float vp_l = std::min(vp.origin_x, vp.origin_x + vp.width);
+        const float vp_r = std::max(vp.origin_x, vp.origin_x + vp.width);
+        const float vp_t = std::min(vp.origin_y, vp.origin_y + vp.height);
+        const float vp_b = std::max(vp.origin_y, vp.origin_y + vp.height);
         uint32_t vp_tl = 0u;
         uint32_t vp_br = 0u;
-        if (vp_r <= 0.0f || vp_b <= 0.0f || vp.width <= 0.0f || vp.height <= 0.0f ||
-            vp.origin_x >= 16384.0f || vp.origin_y >= 16384.0f) {
+        if (vp.width == 0.0f || vp.height == 0.0f ||
+            vp_r <= 0.0f || vp_b <= 0.0f ||
+            vp_l >= 16384.0f || vp_t >= 16384.0f) {
             vp_tl = xy_pack(1u, 1u);
             vp_br = xy_pack(0u, 0u);
         } else {
-            const uint32_t vp_x0 = clamp_coord(std::floor(vp.origin_x));
-            const uint32_t vp_y0 = clamp_coord(std::floor(vp.origin_y));
+            const uint32_t vp_x0 = clamp_coord(std::floor(vp_l));
+            const uint32_t vp_y0 = clamp_coord(std::floor(vp_t));
             const uint32_t vp_x1 = (vp_r > 1.0f) ? clamp_coord(std::ceil(vp_r) - 1.0f) : 0u;
             const uint32_t vp_y1 = (vp_b > 1.0f) ? clamp_coord(std::ceil(vp_b) - 1.0f) : 0u;
             if (vp_x1 < vp_x0 || vp_y1 < vp_y0) {
@@ -4845,9 +5589,10 @@ bool A750GraphicsEncoder::emit_set_viewports_scissors(Pm4Stream& s,
 
 bool A750GraphicsEncoder::emit_set_viewport_scissor(Pm4Stream& s,
                                                     const ViewportDesc& vp,
-                                                    const ScissorRect& sc) noexcept {
-    if (vp.width <= 0.0f || vp.height <= 0.0f || sc.width == 0u || sc.height == 0u) return false;
-    return emit_set_viewports_scissors(s, &vp, 1u, &sc, 1u);
+                                                    const ScissorRect& sc,
+                                                    bool opengl_mode) noexcept {
+    if (vp.width == 0.0f || vp.height == 0.0f || sc.width == 0u || sc.height == 0u) return false;
+    return emit_set_viewports_scissors(s, &vp, 1u, &sc, 1u, opengl_mode);
 }
 
 bool A750GraphicsEncoder::emit_set_blend_color(Pm4Stream& s,
@@ -4859,27 +5604,36 @@ bool A750GraphicsEncoder::emit_set_blend_color(Pm4Stream& s,
     return s.emit_regs(regs::kRbBlendRedF32, rgba, 4u);
 }
 
-bool A750GraphicsEncoder::emit_depth_stencil_state(Pm4Stream& s,
-                                                   const GraphicsPipelineDesc& pipe) noexcept {
-    const bool uses_kill = pipe.fragment_shader ? pipe.fragment_shader->uses_kill : false;
-    const bool writes_depth = pipe.fragment_shader ? pipe.fragment_shader->writes_depth : false;
-    const uint32_t ztest_mode = (uses_kill || writes_depth) ? 1u /* LATE_Z */ : 0u /* EARLY_Z */;
-    const bool z_test = pipe.depth_test_enable || pipe.depth_write_enable;
+bool A750GraphicsEncoder::emit_depth_stencil_state_fast(Pm4Stream& s,
+                                                        const DepthStencilDrawState& ds) noexcept {
+    // A750 ztest_mode (a6xx_ztest_mode): 0=EARLY_Z, 1=LATE_Z, 2=EARLY_Z_LATE_Z.
+    // On discard_fragment (uses_kill) without depth/sample_mask/UAV writes or stencil,
+    // EARLY_Z (when !depth_write) or EARLY_Z_LATE_Z (when depth_write) rejects occluded
+    // fragments before FS execution while still deferring depth writes until after kill.
+    const uint32_t ztest_mode =
+        (ds.writes_depth || ds.writes_sample_mask || ds.has_global_store)
+            ? 1u /* LATE_Z */
+            : (ds.uses_kill
+                   ? (ds.stencil_test_enable
+                          ? 1u /* LATE_Z (conservative when stencil + kill active) */
+                          : (ds.depth_write_enable ? 2u /* EARLY_Z_LATE_Z */ : 0u /* EARLY_Z */))
+                   : 0u /* EARLY_Z */);
+    const bool z_test = ds.depth_test_enable || ds.depth_write_enable;
     const bool z_read =
-        z_test && pipe.depth_compare != CompareFunc::Always && pipe.depth_compare != CompareFunc::Never;
+        z_test && ds.depth_compare != CompareFunc::Always && ds.depth_compare != CompareFunc::Never;
     const uint32_t rb_depth_cntl =
         (z_test ? (1u | (1u << 5u) /* Z_CLAMP_ENABLE (A7XX+) */) : 0u) |
-        (pipe.depth_write_enable ? 2u : 0u) |
-        ((static_cast<uint32_t>(pipe.depth_compare) & 0x7u) << 2u) |
+        (ds.depth_write_enable ? 2u : 0u) |
+        ((static_cast<uint32_t>(ds.depth_compare) & 0x7u) << 2u) |
         (z_read ? (1u << 6u) /* Z_READ_ENABLE */ : 0u);
     if (!s.emit_reg(regs::kRbDepthCntl, rb_depth_cntl)) return false;
     if (!s.emit_reg(regs::kRbDepthPlaneCntl, ztest_mode)) return false;
     if (!s.emit_reg(regs::kGrasSuDepthPlaneCntl, ztest_mode)) return false;
     if (!s.emit_reg(regs::kGrasSuDepthCntl, z_test ? 1u : 0u)) return false;
 
-    if (pipe.stencil_test_enable) {
-        const auto& fs_st = pipe.front_stencil;
-        const auto& bs_st = pipe.back_stencil;
+    if (ds.stencil_test_enable) {
+        const auto& fs_st = ds.front_stencil;
+        const auto& bs_st = ds.back_stencil;
         // Enable both front & back explicit stencil programming (matches Metal separate front/back
         // semantics including front-only where back defaults to Always/Keep), and set STENCIL_READ.
         const uint32_t rb_stencil_cntl =
@@ -4895,8 +5649,8 @@ bool A750GraphicsEncoder::emit_depth_stencil_state(Pm4Stream& s,
             ((static_cast<uint32_t>(bs_st.pass_op) & 0x7u) << 26u) |
             ((static_cast<uint32_t>(bs_st.depth_fail_op) & 0x7u) << 29u);
         const uint32_t rb_stencil_ref =
-            static_cast<uint32_t>(pipe.stencil_front_ref) |
-            (static_cast<uint32_t>(pipe.stencil_back_ref) << 8u);
+            static_cast<uint32_t>(ds.stencil_front_ref) |
+            (static_cast<uint32_t>(ds.stencil_back_ref) << 8u);
         const uint32_t rb_stencil_mask =
             static_cast<uint32_t>(fs_st.read_mask) |
             (static_cast<uint32_t>(bs_st.read_mask) << 8u);
@@ -4915,10 +5669,42 @@ bool A750GraphicsEncoder::emit_depth_stencil_state(Pm4Stream& s,
         if (!s.emit_reg(regs::kRbStencilMask, 0u)) return false;
         if (!s.emit_reg(regs::kRbStencilWriteMask, 0u)) return false;
     }
+    if (ds.emit_per_draw_lrz) {
+        if (!s.emit_reg(regs::kGrasLrzCntl, ds.gras_lrz_cntl)) return false;
+        if (!s.emit_reg(regs::kGrasLrzCntl2, ds.gras_lrz_cntl2)) return false;
+        if (!s.emit_reg(regs::kRbLrzCntl, ds.rb_lrz_enable ? 1u : 0u)) return false;
+        return s.emit_reg(regs::kRbLrzCntl2, 0u);
+    }
+    if (ds.preserve_pass_lrz) {
+        return true;
+    }
     if (!s.emit_reg(regs::kGrasLrzCntl, 0u)) return false;
     if (!s.emit_reg(regs::kGrasLrzCntl2, 0u)) return false;
     if (!s.emit_reg(regs::kRbLrzCntl, 0u)) return false;
     return s.emit_reg(regs::kRbLrzCntl2, 0u);
+}
+
+bool A750GraphicsEncoder::emit_depth_stencil_state(Pm4Stream& s,
+                                                   const GraphicsPipelineDesc& pipe) noexcept {
+    DepthStencilDrawState ds{};
+    ds.uses_kill = pipe.fragment_shader ? pipe.fragment_shader->uses_kill : false;
+    ds.writes_depth = pipe.fragment_shader ? pipe.fragment_shader->writes_depth : false;
+    ds.writes_sample_mask = pipe.fragment_shader ? pipe.fragment_shader->writes_sample_mask : false;
+    ds.has_global_store = pipe.fragment_shader ? pipe.fragment_shader->has_global_store : false;
+    ds.depth_test_enable = pipe.depth_test_enable;
+    ds.depth_write_enable = pipe.depth_write_enable;
+    ds.depth_compare = pipe.depth_compare;
+    ds.stencil_test_enable = pipe.stencil_test_enable;
+    ds.front_stencil = pipe.front_stencil;
+    ds.back_stencil = pipe.back_stencil;
+    ds.stencil_front_ref = pipe.stencil_front_ref;
+    ds.stencil_back_ref = pipe.stencil_back_ref;
+    ds.preserve_pass_lrz = pipe.preserve_pass_lrz;
+    ds.emit_per_draw_lrz = pipe.emit_per_draw_lrz;
+    ds.gras_lrz_cntl = pipe.gras_lrz_cntl;
+    ds.gras_lrz_cntl2 = pipe.gras_lrz_cntl2;
+    ds.rb_lrz_enable = pipe.rb_lrz_enable;
+    return emit_depth_stencil_state_fast(s, ds);
 }
 
 bool A750GraphicsEncoder::emit_set_stencil_ref(Pm4Stream& s,
@@ -5136,7 +5922,8 @@ bool A750GraphicsEncoder::emit_draw_indexed(Pm4Stream& s,
     if (!s.emit_reg(regs::kVfdIndexOffset, static_cast<uint32_t>(base_vertex))) return false;
     if (!s.emit_reg(regs::kVfdInstanceStartOffset, first_instance)) return false;
     const bool use_restart =
-        (topo == PrimitiveTopology::TriangleStrip || topo == PrimitiveTopology::LineStrip);
+        (topo == PrimitiveTopology::TriangleStrip || topo == PrimitiveTopology::TriangleFan ||
+         topo == PrimitiveTopology::LineStrip);
     const uint32_t pc_cntl = use_restart ? 1u /* PRIMITIVE_RESTART */ : 0u;
     if (!s.emit_reg(regs::kPcCntl, pc_cntl)) return false;
     if (!s.emit_reg(regs::kVpcPcCntl, pc_cntl)) return false;
@@ -5180,7 +5967,8 @@ bool A750GraphicsEncoder::emit_draw_indexed_indirect(Pm4Stream& s,
                                                      uint32_t vis_cull) noexcept {
     if (index_buffer_va == 0ull || indirect_iova == 0ull) return false;
     const bool use_restart =
-        (topo == PrimitiveTopology::TriangleStrip || topo == PrimitiveTopology::LineStrip);
+        (topo == PrimitiveTopology::TriangleStrip || topo == PrimitiveTopology::TriangleFan ||
+         topo == PrimitiveTopology::LineStrip);
     const uint32_t pc_cntl = use_restart ? 1u /* PRIMITIVE_RESTART */ : 0u;
     if (!s.emit_reg(regs::kPcCntl, pc_cntl)) return false;
     if (!s.emit_reg(regs::kVpcPcCntl, pc_cntl)) return false;
@@ -5236,7 +6024,8 @@ bool A750GraphicsEncoder::emit_draw_indirect_multi(Pm4Stream& s,
     if (is_indexed && index_buffer_va == 0ull) return false;
     const bool use_restart =
         is_indexed &&
-        (topo == PrimitiveTopology::TriangleStrip || topo == PrimitiveTopology::LineStrip);
+        (topo == PrimitiveTopology::TriangleStrip || topo == PrimitiveTopology::TriangleFan ||
+         topo == PrimitiveTopology::LineStrip);
     const uint32_t pc_cntl = use_restart ? 1u /* PRIMITIVE_RESTART */ : 0u;
     if (!s.emit_reg(regs::kPcCntl, pc_cntl)) return false;
     if (!s.emit_reg(regs::kVpcPcCntl, pc_cntl)) return false;

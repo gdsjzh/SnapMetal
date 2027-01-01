@@ -12,6 +12,7 @@
 #include <mutex>
 #include <queue>
 #include <sstream>
+#include <string_view>
 #include <unordered_map>
 #include <unordered_set>
 
@@ -379,6 +380,10 @@ struct BcFuncDecl {
     bool is_proto = false;
     uint32_t value_id = 0;
     std::vector<uint64_t> param_attrs;
+    uint64_t paramattr = 0;           ///< 1-based attribute list (MODULE_CODE_FUNCTION), 0 = none
+    int32_t sret_param = -1;          ///< parameter carrying `sret(<ty>)` (struct returned through it)
+    uint32_t sret_type = UINT32_MAX;  ///< its type id
+    uint64_t byval_params = 0u;       ///< bit i: parameter i is `byval(<ty>)` (the callee gets its own copy)
 };
 
 struct MdItem {
@@ -2125,6 +2130,37 @@ StaticGlobalState evaluate_static_initializers(
                     EvalVal out{};
                     out.bit_width = scalar_bit_width(local_mod, bi.type_id);
                     const uint64_t dm = mask_for_bits(out.bit_width);
+                    if (bi.subop == 11u) {
+                        const uint32_t dst_lanes = std::max(1u, local_mod.flat_lanes(bi.type_id));
+                        if (s.bit_width == out.bit_width && s.lanes.size() == dst_lanes) {
+                            for (uint64_t v : s.lanes) out.lanes.push_back(v & dm);
+                            eval_env[bi.val_id] = std::move(out);
+                        } else if ((s.bit_width == 8u || s.bit_width == 16u || s.bit_width == 32u ||
+                                    s.bit_width == 64u) &&
+                                   (out.bit_width == 8u || out.bit_width == 16u || out.bit_width == 32u ||
+                                    out.bit_width == 64u) &&
+                                   s.lanes.size() * s.bit_width == static_cast<size_t>(dst_lanes) * out.bit_width) {
+                            const size_t sbytes = s.bit_width / 8u;
+                            const size_t dbytes = out.bit_width / 8u;
+                            std::vector<uint8_t> raw;
+                            raw.reserve(s.lanes.size() * sbytes);
+                            for (uint64_t v : s.lanes) {
+                                for (size_t b = 0u; b < sbytes; ++b) {
+                                    raw.push_back(static_cast<uint8_t>((v >> (b * 8u)) & 0xffu));
+                                }
+                            }
+                            out.lanes.reserve(dst_lanes);
+                            for (uint32_t k = 0u; k < dst_lanes; ++k) {
+                                uint64_t dv = 0u;
+                                for (size_t b = 0u; b < dbytes; ++b) {
+                                    dv |= static_cast<uint64_t>(raw[k * dbytes + b]) << (b * 8u);
+                                }
+                                out.lanes.push_back(dv & dm);
+                            }
+                            eval_env[bi.val_id] = std::move(out);
+                        }
+                        break;
+                    }
                     for (uint64_t v : s.lanes) {
                         if (bi.subop == 2u) {
                             out.lanes.push_back(static_cast<uint64_t>(sext_from_bits(v, s.bit_width)) & dm);
@@ -2515,6 +2551,9 @@ std::shared_ptr<const ParsedAirModule> get_or_parse_air_module(const uint8_t* da
     }
 
     const bool use_strtab = !mod.strtab.empty();
+    std::vector<std::vector<uint64_t>> attr_lists;                              // PARAMATTR_BLOCK
+    std::unordered_map<uint64_t, std::pair<uint64_t, uint32_t>> attr_group_sret; // group -> (paramidx, type)
+    std::unordered_map<uint64_t, uint64_t> attr_group_byval;                     // group -> paramidx
     size_t idx = 0;
     while (idx < all_entries.size()) {
         const auto& me = all_entries[idx++];
@@ -2585,6 +2624,54 @@ std::shared_ptr<const ParsedAirModule> get_or_parse_air_module(const uint8_t* da
                     default: break;
                     }
                     mod.types.push_back(std::move(td));
+                }
+            } else if (me.id == 10u || me.id == 9u) {
+                // PARAMATTR_GROUP_BLOCK (10): ENTRY [grpid, paramidx, attr...]; PARAMATTR_BLOCK (9):
+                // ENTRY [grpid...] = one attribute list. Only `sret(<ty>)` is kept (kind 29).
+                int adepth = 1;
+                while (idx < all_entries.size() && adepth > 0) {
+                    const auto& ae = all_entries[idx++];
+                    if (ae.kind == BitstreamParser::EntryKind::SubBlock) { ++adepth; continue; }
+                    if (ae.kind == BitstreamParser::EntryKind::EndBlock) { --adepth; continue; }
+                    if (ae.kind != BitstreamParser::EntryKind::Record || adepth != 1) continue;
+                    if (me.id == 9u && ae.id == 2u) {
+                        attr_lists.push_back(ae.ops);
+                    } else if (me.id == 10u && ae.id == 3u && ae.ops.size() >= 2u) {
+                        const uint64_t grp = ae.ops[0], pidx = ae.ops[1];
+                        size_t k = 2u;
+                        while (k < ae.ops.size()) {
+                            const uint64_t enc = ae.ops[k++];
+                            if (enc == 0u || enc == 5u) {
+                                // enum attribute / type attribute without its type (old byval)
+                                if (enc == 5u && k < ae.ops.size() && ae.ops[k] == 3u) attr_group_byval[grp] = pidx;
+                                if (k < ae.ops.size()) ++k;
+                            }
+                            else if (enc == 1u) { k += 2u; }
+                            else if (enc == 7u || enc == 8u) {
+                                // constant range [kind, bits, lo, hi] / range list [kind, n, bits, (lo, hi) x n];
+                                // values wider than 64 bits are written as word lists (not skipped here)
+                                if (k + 2u >= ae.ops.size()) break;
+                                const uint64_t n = enc == 7u ? 1u : ae.ops[k + 1u];
+                                const uint64_t bits = enc == 7u ? ae.ops[k + 1u] : (k + 2u < ae.ops.size() ? ae.ops[k + 2u] : 0u);
+                                if (bits > 64u || n > 64u) break;
+                                k += (enc == 7u ? 2u : 3u) + 2u * n;
+                            }
+                            else if (enc == 3u || enc == 4u) {
+                                while (k < ae.ops.size() && ae.ops[k] != 0u) ++k;
+                                ++k;
+                                if (enc == 4u) { while (k < ae.ops.size() && ae.ops[k] != 0u) ++k; ++k; }
+                            } else if (enc == 6u) {
+                                if (k + 1u < ae.ops.size() && ae.ops[k] == 29u) {
+                                    attr_group_sret[grp] = {pidx, static_cast<uint32_t>(ae.ops[k + 1u])};
+                                } else if (k < ae.ops.size() && ae.ops[k] == 3u) { // byval
+                                    attr_group_byval[grp] = pidx;
+                                }
+                                k += 2u;
+                            } else {
+                                break;
+                            }
+                        }
+                    }
                 }
             } else if (me.id == 11u) {
                 parse_constants_records(all_entries, &idx, mod, mod.module_values);
@@ -2683,6 +2770,8 @@ std::shared_ptr<const ParsedAirModule> get_or_parse_air_module(const uint8_t* da
                 fn.func_type_id = static_cast<uint32_t>(me.ops[p++]);
                 if (p < me.ops.size()) ++p;
                 if (p < me.ops.size()) fn.is_proto = me.ops[p++] != 0u;
+                if (p < me.ops.size()) ++p; // linkage
+                if (p < me.ops.size()) fn.paramattr = me.ops[p++];
                 fn.value_id = static_cast<uint32_t>(mod.module_values.size());
                 const uint32_t fi = static_cast<uint32_t>(mod.functions.size());
                 mod.functions.push_back(std::move(fn));
@@ -2691,6 +2780,20 @@ std::shared_ptr<const ParsedAirModule> get_or_parse_air_module(const uint8_t* da
         }
     }
 
+    // `sret(<ty>)`: parameter index (attribute paramidx 1 = first parameter) and its type.
+    for (auto& fd : mod.functions) {
+        if (fd.paramattr == 0u || fd.paramattr > attr_lists.size()) continue;
+        for (const uint64_t grp : attr_lists[static_cast<size_t>(fd.paramattr - 1u)]) {
+            if (const auto bv = attr_group_byval.find(grp);
+                bv != attr_group_byval.end() && bv->second >= 1u && bv->second <= 64u) {
+                fd.byval_params |= 1ull << (bv->second - 1u);
+            }
+            const auto it = attr_group_sret.find(grp);
+            if (it == attr_group_sret.end() || it->second.first == 0u || it->second.first == 0xffffffffull) continue;
+            fd.sret_param = static_cast<int32_t>(it->second.first - 1u);
+            fd.sret_type = it->second.second;
+        }
+    }
     {
         size_t b_idx = 0;
         for (const auto& fn_decl : mod.functions) {
@@ -2802,6 +2905,7 @@ struct InlineCallContext {
     std::unordered_map<uint32_t, GlobalPtr> arg_const_ptrs;
     std::unordered_map<uint32_t, std::vector<uint64_t>> arg_const_ints;
     std::unordered_map<uint32_t, AllocaPtr> arg_alloca_ptrs;
+    std::unordered_set<uint32_t> arg_memory_ptrs; ///< arguments pointing into private arrays kept in memory
     std::unordered_map<uint32_t, ImageblockPtr> arg_imageblock_ptrs;
     std::unordered_map<uint32_t, uint32_t> arg_interp_slots;
     std::unordered_map<uint32_t, std::string> arg_func_names;
@@ -2877,6 +2981,7 @@ bool lower_function_body(const ParsedAirModule& parsed_mod,
 
     std::unordered_map<uint32_t, std::vector<std::string>> arg_tags;
     std::unordered_map<uint32_t, uint32_t> arg_loc_idx;
+    std::unordered_map<uint32_t, uint32_t> arg_gl_loc;
     std::unordered_map<uint32_t, uint32_t> arg_rt_idx;
     std::unordered_map<uint32_t, bool> arg_flat;
     std::unordered_map<uint32_t, bool> arg_noperspective;
@@ -2892,6 +2997,7 @@ bool lower_function_body(const ParsedAirModule& parsed_mod,
     uint32_t mesh_verts_per_prim = 3u;
     std::vector<std::vector<std::string>> output_tags;
     std::vector<uint32_t> output_rt_slot;
+    std::vector<int32_t> output_loc_idx;
     std::vector<bool> output_is_depth;
     std::vector<bool> output_is_stencil;
     std::vector<bool> output_is_sample_mask;
@@ -2966,6 +3072,7 @@ bool lower_function_body(const ParsedAirModule& parsed_mod,
                 for (uint32_t oi : decode_air_node_ops(local_mod, local_mod.md_items[ops[1]])) {
                     output_tags.push_back(md_node_tokens(local_mod, oi));
                     uint32_t rt_slot = static_cast<uint32_t>(output_rt_slot.size());
+                    int32_t out_loc = -1;
                     bool is_depth = false;
                     bool is_stencil = false;
                     bool is_sample_mask = false;
@@ -2984,6 +3091,9 @@ bool lower_function_body(const ParsedAirModule& parsed_mod,
                                         rt_slot = 1u;
                                     }
                                 }
+                            } else if (tok == "air.location" && k + 1u < sub.size()) {
+                                const OptU32 ol = resolve_md_u32(sub[k + 1u]);
+                                if (ol.has) out_loc = static_cast<int32_t>(ol.val);
                             } else if (tok == "air.depth") {
                                 is_depth = true;
                             } else if (tok == "air.stencil") {
@@ -2994,11 +3104,32 @@ bool lower_function_body(const ParsedAirModule& parsed_mod,
                         }
                     }
                     output_rt_slot.push_back(rt_slot);
+                    output_loc_idx.push_back(out_loc);
                     output_is_depth.push_back(is_depth);
                     output_is_stencil.push_back(is_stencil);
                     output_is_sample_mask.push_back(is_sample_mask);
                     output_is_active.push_back(is_active);
                 }
+            }
+            // Function attributes (beside the argument list): `!{!"air.max_work_group_size", i32 N}`
+            // from [[max_total_threads_per_threadgroup(N)]] (looked for two levels down).
+            for (size_t oi = 1u; oi < ops.size(); ++oi) {
+                if (oi == 2u || ops[oi] >= local_mod.md_items.size()) continue;
+                auto scan_attrs = [&](auto&& self, uint32_t id, uint32_t depth) -> void {
+                    if (id >= local_mod.md_items.size() || local_mod.md_items[id].kind != MdItem::Kind::Node) return;
+                    const auto sub = decode_air_node_ops(local_mod, local_mod.md_items[id]);
+                    for (size_t k = 0u; k < sub.size(); ++k) {
+                        if (sub[k] >= local_mod.md_items.size()) continue;
+                        const MdItem& it = local_mod.md_items[sub[k]];
+                        if (it.kind == MdItem::Kind::String && it.str == "air.max_work_group_size" && k + 1u < sub.size()) {
+                            const OptU32 v = md_item_u32(local_mod, sub[k + 1u]);
+                            if (v.has && v.val != 0u) out_fn->max_work_group_size = v.val;
+                        } else if (it.kind == MdItem::Kind::Node && depth < 2u) {
+                            self(self, sub[k], depth + 1u);
+                        }
+                    }
+                };
+                scan_attrs(scan_attrs, ops[oi], 0u);
             }
             if (ops.size() >= 3 && ops[2] < local_mod.md_items.size()) {
                 for (uint32_t ai : decode_air_node_ops(local_mod, local_mod.md_items[ops[2]])) {
@@ -3018,6 +3149,16 @@ bool lower_function_body(const ParsedAirModule& parsed_mod,
                             if (tok == "air.location_index" && k + 1 < sub.size()) {
                                 const OptU32 loc = resolve_md_u32(sub[k + 1]);
                                 if (loc.has) arg_loc_idx[arg_no.val] = loc.val;
+                            } else if ((tok == "air.binding" || tok == "air.location") && k + 1 < sub.size()) {
+                                const OptU32 loc = resolve_md_u32(sub[k + 1]);
+                                if (loc.has) {
+                                    if (!arg_loc_idx.count(arg_no.val)) {
+                                        arg_loc_idx[arg_no.val] = loc.val;
+                                    }
+                                    if (tok == "air.location") {
+                                        arg_gl_loc[arg_no.val] = loc.val;
+                                    }
+                                }
                             } else if (tok == "air.render_target" && k + 1 < sub.size()) {
                                 const OptU32 rt = resolve_md_u32(sub[k + 1]);
                                 if (rt.has) arg_rt_idx[arg_no.val] = rt.val;
@@ -3184,6 +3325,15 @@ bool lower_function_body(const ParsedAirModule& parsed_mod,
     };
     DenseValLanes val_lanes(values.size());
     std::unordered_map<uint32_t, GlobalPtr> const_global_ptr;
+    struct DynConstGlobalPtr {
+        uint32_t gvid = 0u;
+        int64_t byte_off = 0;
+        uint32_t dyn_idx_id = 0u;
+        uint32_t dyn_stride = 0u;
+        uint32_t dyn_count = 0u;
+    };
+    std::unordered_map<uint32_t, DynConstGlobalPtr> dyn_const_global_ptrs;
+    std::unordered_map<uint32_t, uint32_t> const_global_bo_offset;
 
     auto alloc_local_mem_global = [&](uint32_t gvid, const BcGlobal& g) -> uint32_t {
         if (auto it = local_mem_offsets.find(gvid); it != local_mem_offsets.end()) {
@@ -3203,7 +3353,14 @@ bool lower_function_body(const ParsedAirModule& parsed_mod,
         return base;
     };
 
+    // Private arrays kept in memory: their pointers take every path a `threadgroup` pointer (an offset)
+    // or a `device` pointer (an address) takes.
+    std::unordered_set<uint32_t> memory_ptrs;
+    if (inline_ctx) {
+        for (const uint32_t ai : inline_ctx->arg_memory_ptrs) memory_ptrs.insert(arg_base_val + ai);
+    }
     auto is_addrspace3_ptr = [&](uint32_t vid) -> bool {
+        if (memory_ptrs.count(vid) != 0u) return opts.private_memory == PrivateMemory::Threadgroup;
         if (vid >= values.size()) return false;
         const auto& vs = values[vid];
         if (vs.kind == BcModule::ValKind::Global && vs.index < local_mod.globals.size()) {
@@ -3229,6 +3386,34 @@ bool lower_function_body(const ParsedAirModule& parsed_mod,
         ins.type = ty;
         out_fn->insts.push_back(std::move(ins));
         return out_fn->insts.back();
+    };
+
+    auto materialize_const_global_ptr = [&](uint32_t gvid, int64_t extra_off) -> uint32_t {
+        auto gmit = static_globals.global_mem.find(gvid);
+        if (gmit == static_globals.global_mem.end() || gmit->second.empty()) return 0u;
+        uint32_t bo_off = 0u;
+        if (auto oit = const_global_bo_offset.find(gvid); oit != const_global_bo_offset.end()) {
+            bo_off = oit->second;
+        } else {
+            const size_t aligned = (out_fn->const_global_data.size() + 15u) & ~size_t(15u);
+            out_fn->const_global_data.resize(aligned, 0u);
+            bo_off = static_cast<uint32_t>(aligned);
+            out_fn->const_global_data.insert(out_fn->const_global_data.end(),
+                                             gmit->second.begin(), gmit->second.end());
+            const_global_bo_offset[gvid] = bo_off;
+        }
+        uint32_t base_id = 0u;
+        {
+            Inst& sv = emit_inst(Op::SysValue, ValueType::Ptr64);
+            sv.sysval = SysValueKind::ConstGlobalBase;
+            base_id = sv.id;
+        }
+        const int64_t total_off = static_cast<int64_t>(bo_off) + extra_off;
+        if (total_off == 0) return base_id;
+        Inst& pa = emit_inst(Op::PtrAddImm, ValueType::Ptr64);
+        pa.operands = {base_id};
+        pa.offset_bytes = static_cast<int32_t>(total_off);
+        return pa.id;
     };
 
     auto zero_const = [&](ValueType st) -> uint32_t {
@@ -3428,6 +3613,7 @@ bool lower_function_body(const ParsedAirModule& parsed_mod,
                                                       : local_slice_write_loops;
     std::unordered_map<uint32_t, uint32_t> interpolant_slot_of;
     std::unordered_map<uint32_t, uint32_t> vft_fn_id_of;
+    std::unordered_map<uint32_t, uint32_t> ift_slot_of;
     uint32_t next_tex_slot = 0u;
     uint32_t next_samp_slot = 0u;
     uint32_t next_vfd_slot = 0u;
@@ -3519,6 +3705,10 @@ bool lower_function_body(const ParsedAirModule& parsed_mod,
         if (has_tag("air.vertex_id") || has_tag("air.instance_id")) {
             Inst& sv = emit_inst(Op::SysValue, ValueType::U32);
             sv.sysval = has_tag("air.vertex_id") ? SysValueKind::VertexId : SysValueKind::InstanceId;
+            val_lanes[arg_vid] = {sv.id};
+        } else if (has_tag("air.base_vertex") || has_tag("air.base_instance")) {
+            Inst& sv = emit_inst(Op::SysValue, ValueType::U32);
+            sv.sysval = has_tag("air.base_vertex") ? SysValueKind::BaseVertex : SysValueKind::BaseInstance;
             val_lanes[arg_vid] = {sv.id};
         } else if (has_tag("air.thread_position_in_grid")) {
             const ValueType sv_ty = is_half_type(st) ? ValueType::U16 : ValueType::U32;
@@ -3778,6 +3968,7 @@ bool lower_function_body(const ParsedAirModule& parsed_mod,
             Inst& pm = emit_inst(Op::Param, ValueType::Ptr64);
             pm.param_index = loc;
             val_lanes[arg_vid] = {pm.id};
+            ift_slot_of[arg_vid] = loc;
         } else if (has_tag("air.acceleration_structure") ||
                    has_tag("air.primitive_acceleration_structure") ||
                    has_tag("air.instance_acceleration_structure")) {
@@ -3932,12 +4123,18 @@ bool lower_function_body(const ParsedAirModule& parsed_mod,
         } else if (out_fn->stage == ShaderStage::Fragment &&
                    (has_tag("air.interpolant") ||
                     (st == ValueType::Ptr64 && has_tag("air.fragment_input") &&
-                     !has_tag("air.buffer")))) {
+                     !has_tag("air.buffer") && !has_tag("air.default_uniform")))) {
+            std::string match_name = generated_name;
+            if (match_name.empty() && arg_gl_loc.count(ai)) {
+                match_name = "gl_loc(" + std::to_string(arg_gl_loc[ai]) + ")";
+            }
             uint32_t slot = next_vpc_in_slot;
-            if (!generated_name.empty()) {
-                auto rit = opts.varying_name_to_slot.find(generated_name);
+            if (!match_name.empty()) {
+                auto rit = opts.varying_name_to_slot.find(match_name);
                 if (rit != opts.varying_name_to_slot.end()) {
                     slot = rit->second;
+                } else if (arg_loc_idx.count(ai)) {
+                    slot = arg_loc_idx[ai];
                 } else {
                     next_vpc_in_slot += 1u;
                 }
@@ -3946,12 +4143,12 @@ bool lower_function_body(const ParsedAirModule& parsed_mod,
             } else {
                 next_vpc_in_slot += 1u;
             }
-            out_fn->bindings.push_back(BindingInfo{ai, BindingKind::StageIn, slot, ValueType::F32, generated_name});
+            out_fn->bindings.push_back(BindingInfo{ai, BindingKind::StageIn, slot, ValueType::F32, match_name});
             interpolant_slot_of[arg_vid] = slot;
             Inst& p = emit_inst(Op::ConstU32, ValueType::Ptr64);
             p.imm_bits = slot;
             val_lanes[arg_vid] = {p.id};
-        } else if (has_tag("air.buffer") || st == ValueType::Ptr64) {
+        } else if (has_tag("air.buffer") || has_tag("air.default_uniform") || st == ValueType::Ptr64) {
             const TypeDesc* arg_pt = local_mod.get_type(arg_ty);
             const uint32_t md_as = arg_addr_space.count(ai)
                                        ? arg_addr_space[ai]
@@ -3966,7 +4163,9 @@ bool lower_function_body(const ParsedAirModule& parsed_mod,
                 lm0.imm_bits = 0u;
                 val_lanes[arg_vid] = {lm0.id};
             } else {
-                const uint32_t loc = arg_loc_idx.count(ai) ? arg_loc_idx[ai] : next_const_slot++;
+                const uint32_t loc = arg_loc_idx.count(ai)
+                                         ? arg_loc_idx[ai]
+                                         : (has_tag("air.default_uniform") ? 12u : next_const_slot++);
                 next_const_slot = std::max(next_const_slot, loc + 1u);
                 BindingInfo bb{};
                 bb.arg_index = ai;
@@ -4001,11 +4200,17 @@ bool lower_function_body(const ParsedAirModule& parsed_mod,
         } else if (out_fn->stage == ShaderStage::Fragment &&
                    (has_tag("air.fragment_input") || !has_tag("air.buffer"))) {
             const uint32_t num_slots = std::max<uint32_t>(1u, (lanes + 3u) >> 2u);
+            std::string match_name = generated_name;
+            if (match_name.empty() && arg_gl_loc.count(ai)) {
+                match_name = "gl_loc(" + std::to_string(arg_gl_loc[ai]) + ")";
+            }
             uint32_t slot = next_vpc_in_slot;
-            if (!generated_name.empty()) {
-                auto rit = opts.varying_name_to_slot.find(generated_name);
+            if (!match_name.empty()) {
+                auto rit = opts.varying_name_to_slot.find(match_name);
                 if (rit != opts.varying_name_to_slot.end()) {
                     slot = rit->second;
+                } else if (arg_loc_idx.count(ai)) {
+                    slot = arg_loc_idx[ai];
                 } else {
                     next_vpc_in_slot += num_slots;
                 }
@@ -4014,7 +4219,7 @@ bool lower_function_body(const ParsedAirModule& parsed_mod,
             } else {
                 next_vpc_in_slot += num_slots;
             }
-            out_fn->bindings.push_back(BindingInfo{ai, BindingKind::StageIn, slot, st, generated_name});
+            out_fn->bindings.push_back(BindingInfo{ai, BindingKind::StageIn, slot, st, match_name});
             std::vector<uint32_t> ls;
             for (uint32_t l = 0; l < lanes; ++l) {
                 Inst& si = emit_inst(Op::StageInput, st);
@@ -4813,15 +5018,49 @@ bool lower_function_body(const ParsedAirModule& parsed_mod,
                                 const uint32_t src_bw = scalar_bit_width(local_mod, src_ty);
                                 const uint32_t dst_bw = scalar_bit_width(local_mod, bi.type_id);
                                 const uint64_t dm = mask_for_bits(dst_bw);
-                                std::vector<uint64_t> folded(src_ints.size());
-                                for (size_t k = 0; k < src_ints.size(); ++k) {
-                                    if (bi.subop == 2u) {
-                                        folded[k] = static_cast<uint64_t>(sext_from_bits(src_ints[k], src_bw)) & dm;
-                                    } else {
-                                        folded[k] = (src_ints[k] & mask_for_bits(src_bw)) & dm;
+                                if (bi.subop == 11u) {
+                                    const uint32_t dst_lanes = std::max(1u, local_mod.flat_lanes(bi.type_id));
+                                    if (src_bw == dst_bw && src_ints.size() == dst_lanes) {
+                                        std::vector<uint64_t> folded(src_ints.size());
+                                        for (size_t k = 0; k < src_ints.size(); ++k) {
+                                            folded[k] = src_ints[k] & dm;
+                                        }
+                                        set_pre_int(bi.val_id, bi.type_id, std::move(folded));
+                                    } else if ((src_bw == 8u || src_bw == 16u || src_bw == 32u || src_bw == 64u) &&
+                                               (dst_bw == 8u || dst_bw == 16u || dst_bw == 32u || dst_bw == 64u) &&
+                                               src_ints.size() * src_bw == static_cast<size_t>(dst_lanes) * dst_bw) {
+                                        const size_t sbytes = src_bw / 8u;
+                                        const size_t dbytes = dst_bw / 8u;
+                                        std::vector<uint8_t> raw;
+                                        raw.reserve(src_ints.size() * sbytes);
+                                        for (uint64_t v : src_ints) {
+                                            for (size_t b = 0u; b < sbytes; ++b) {
+                                                raw.push_back(static_cast<uint8_t>((v >> (b * 8u)) & 0xffu));
+                                            }
+                                        }
+                                        std::vector<uint64_t> folded(dst_lanes, 0u);
+                                        for (uint32_t k = 0u; k < dst_lanes; ++k) {
+                                            uint64_t dv = 0u;
+                                            for (size_t b = 0u; b < dbytes; ++b) {
+                                                dv |= static_cast<uint64_t>(raw[k * dbytes + b]) << (b * 8u);
+                                            }
+                                            folded[k] = dv & dm;
+                                        }
+                                        set_pre_int(bi.val_id, bi.type_id, std::move(folded));
+                                    } else if (pre_const_int.count(bi.val_id)) {
+                                        clear_pre_int(bi.val_id);
                                     }
+                                } else {
+                                    std::vector<uint64_t> folded(src_ints.size());
+                                    for (size_t k = 0; k < src_ints.size(); ++k) {
+                                        if (bi.subop == 2u) {
+                                            folded[k] = static_cast<uint64_t>(sext_from_bits(src_ints[k], src_bw)) & dm;
+                                        } else {
+                                            folded[k] = (src_ints[k] & mask_for_bits(src_bw)) & dm;
+                                        }
+                                    }
+                                    set_pre_int(bi.val_id, bi.type_id, std::move(folded));
                                 }
-                                set_pre_int(bi.val_id, bi.type_id, std::move(folded));
                             } else if (pre_const_int.count(bi.val_id)) {
                                 clear_pre_int(bi.val_id);
                             }
@@ -5464,8 +5703,157 @@ bool lower_function_body(const ParsedAirModule& parsed_mod,
             const bool is_huge = (body_sz >= 512u);
             const bool is_uber_repeat =
                 uber_shader_outlining && (static_cast<size_t>(cnt - 1u) * body_sz >= 200u);
-            if (is_noinline || is_huge || is_uber_repeat) {
+            if ((is_noinline || is_huge || is_uber_repeat) && opts.private_memory == PrivateMemory::Registers) {
                 outline_candidates.insert(cn);
+            }
+        }
+    }
+
+    const bool private_in_memory =
+        opts.private_memory != PrivateMemory::Registers && out_fn->stage == ShaderStage::Compute;
+    const bool private_in_buffer = opts.private_memory == PrivateMemory::Device;
+    uint32_t private_stride_inst_id = 0u;
+    if (private_in_memory && !inline_ctx) {
+        // address of this thread's block = base + thread index * bytes per thread
+        const auto sysval = [&](SysValueKind k, ValueType ty) {
+            Inst& sv = emit_inst(Op::SysValue, ty);
+            sv.sysval = k;
+            return sv.id;
+        };
+        const auto op2 = [&](Op op, uint32_t x, uint32_t y) {
+            Inst& i = emit_inst(op, ValueType::U32);
+            i.operands = {x, y};
+            return i.id;
+        };
+        const uint32_t base_id = private_in_buffer ? sysval(SysValueKind::PrivateMemPtr, ValueType::Ptr64)
+                                                   : sysval(SysValueKind::PrivateMemBase, ValueType::U32);
+        // The thread's index among the threads sharing the memory: those of the group (threadgroup
+        // memory), or those of the batch of groups the runtime runs on one buffer.
+        const uint32_t index_id = private_in_buffer ? sysval(SysValueKind::PrivateThreadIndex, ValueType::U32)
+                                                    : sysval(SysValueKind::LocalIndex, ValueType::U32);
+        uint32_t stride_id = 0u;
+        {
+            Inst& c = emit_inst(Op::ConstU32, ValueType::U32);
+            c.imm_bits = std::max(16u, opts.private_frame_bytes);
+            private_stride_inst_id = c.id;
+            stride_id = c.id;
+        }
+        const uint32_t start_id = op2(Op::IMul, index_id, stride_id);
+        Inst& add = emit_inst(private_in_buffer ? Op::PtrAdd : Op::IAdd,
+                              private_in_buffer ? ValueType::Ptr64 : ValueType::U32);
+        add.operands = {base_id, start_id};
+        out_fn->private_memory = opts.private_memory;
+        out_fn->private_mem_addr_id = add.id;
+    }
+    // Which allocas go to memory: arrays indexed at run time here or handed to a helper (which may do
+    // so), and objects too large for registers. Not those whose address goes where a
+    // threadgroup-memory offset cannot (phi / select / stored / passed to an intrinsic).
+    std::unordered_set<uint32_t> memory_allocas;
+    if (private_in_memory) {
+        std::unordered_map<uint32_t, uint32_t> root_of; // pointer value -> alloca value
+        std::unordered_set<uint32_t> indexed, barred;
+        for (const BcBasicBlock& sb : bbs) {
+            for (const BcInst& si : sb.insts) {
+                if (si.op == BcInst::Opcode::Alloca && si.subop == 1u && !si.ops.empty()) {
+                    root_of[si.val_id] = si.val_id;
+                }
+            }
+        }
+        const auto root = [&](uint64_t vid) -> uint32_t {
+            const auto it = root_of.find(static_cast<uint32_t>(vid));
+            return it == root_of.end() ? 0u : it->second;
+        };
+        for (const uint32_t bb_idx : bb_emit_order) {
+            for (const BcInst& si : bbs[bb_idx].insts) {
+                switch (si.op) {
+                case BcInst::Opcode::GEP:
+                    if (si.ops.size() >= 2u) {
+                        if (const uint32_t r = root(si.ops[1])) {
+                            root_of[si.val_id] = r;
+                            for (size_t k = 2u; k < si.ops.size(); ++k) {
+                                int64_t c = 0;
+                                if (!get_const_i64(static_cast<uint32_t>(si.ops[k]), &c)) indexed.insert(r);
+                            }
+                        }
+                    }
+                    break;
+                case BcInst::Opcode::Cast:
+                    if (!si.ops.empty()) {
+                        if (const uint32_t r = root(si.ops[0])) {
+                            if (si.subop == 11u) root_of[si.val_id] = r;
+                            else barred.insert(r);
+                        }
+                    }
+                    break;
+                case BcInst::Opcode::Load:
+                    break;
+                case BcInst::Opcode::Branch:
+                case BcInst::Opcode::Switch:
+                    break; // operands are block numbers (and a condition), not pointers
+                case BcInst::Opcode::ExtractVal:
+                case BcInst::Opcode::InsertVal: {
+                    // [aggregate, (inserted value,) literal member indices...]: the indices are numbers.
+                    const size_t nvals = si.op == BcInst::Opcode::InsertVal ? 2u : 1u;
+                    for (size_t k = 0u; k < si.ops.size() && k < nvals; ++k) {
+                        if (const uint32_t r = root(si.ops[k])) barred.insert(r);
+                    }
+                    break;
+                }
+                case BcInst::Opcode::Alloca:
+                    break; // operands are the allocated type, not values
+                case BcInst::Opcode::Phi:
+                    // Incoming (value, block) pairs: only the values are pointers.
+                    for (size_t k = 0u; k < si.ops.size(); k += 2u) {
+                        if (const uint32_t r = root(si.ops[k])) barred.insert(r);
+                    }
+                    break;
+                case BcInst::Opcode::Store:
+                    if (si.ops.size() >= 2u) {
+                        if (const uint32_t r = root(si.ops[1])) barred.insert(r);
+                    }
+                    break;
+                case BcInst::Opcode::Call: {
+                    std::string cn;
+                    if (!si.ops.empty()) {
+                        const uint32_t cv = static_cast<uint32_t>(si.ops[0]);
+                        if (cv < values.size() && values[cv].kind == BcModule::ValKind::Function &&
+                            values[cv].index < local_mod.functions.size()) {
+                            cn = local_mod.functions[values[cv].index].name;
+                        }
+                    }
+                    const bool mem_fn = cn.rfind("llvm.memcpy", 0) == 0 || cn.rfind("llvm.memmove", 0) == 0 ||
+                                        cn.rfind("llvm.memset", 0) == 0 || cn.rfind("llvm.lifetime", 0) == 0;
+                    const bool helper = !mem_fn && defined_funcs.count(cn) != 0u;
+                    for (size_t k = 1u; k < si.ops.size(); ++k) {
+                        const uint32_t r = root(si.ops[k]);
+                        if (r == 0u || mem_fn) continue;
+                        if (helper) indexed.insert(r);
+                        else barred.insert(r);
+                    }
+                    break;
+                }
+                default:
+                    for (const uint64_t o : si.ops) {
+                        if (const uint32_t r = root(o)) barred.insert(r);
+                    }
+                    break;
+                }
+            }
+        }
+        for (const BcBasicBlock& sb : bbs) {
+            for (const BcInst& si : sb.insts) {
+                if (si.op != BcInst::Opcode::Alloca || si.subop != 1u || si.ops.empty()) continue;
+                if (barred.count(si.val_id) != 0u) continue;
+                std::vector<FlatLaneLayout> lay;
+                collect_flat_lane_offsets(local_mod, static_cast<uint32_t>(si.ops[0]), 0u, lay);
+                bool plain = !lay.empty();
+                for (const auto& l : lay) {
+                    const TypeDesc* lt = local_mod.get_type(l.llvm_type_id);
+                    if (l.snap_type == ValueType::Ptr64 || (lt && lt->kind == TypeDesc::Kind::Pointer)) plain = false;
+                }
+                if (plain && (lay.size() > 128u || (lay.size() > 8u && indexed.count(si.val_id) != 0u))) {
+                    memory_allocas.insert(si.val_id);
+                }
             }
         }
     }
@@ -5625,8 +6013,17 @@ bool lower_function_body(const ParsedAirModule& parsed_mod,
             case BcInst::Opcode::Cast: {
                 const uint32_t src_vid = static_cast<uint32_t>(bi.ops[0]);
                 if (bi.subop == 11u) { // BitCast / AddrSpaceCast / Freeze pointer pass-through
+                    if (memory_ptrs.count(src_vid) != 0u) {
+                        memory_ptrs.insert(bi.val_id);
+                        val_lanes[bi.val_id] = get_lanes(src_vid);
+                        break;
+                    }
                     if (auto ait = alloca_ptrs.find(src_vid); ait != alloca_ptrs.end()) {
                         alloca_ptrs[bi.val_id] = ait->second;
+                        break;
+                    }
+                    if (auto dgit = dyn_const_global_ptrs.find(src_vid); dgit != dyn_const_global_ptrs.end()) {
+                        dyn_const_global_ptrs[bi.val_id] = dgit->second;
                         break;
                     }
                     if (auto ibit = imageblock_ptrs.find(src_vid); ibit != imageblock_ptrs.end()) {
@@ -5730,11 +6127,11 @@ bool lower_function_body(const ParsedAirModule& parsed_mod,
                     val_lanes[bi.val_id] = {zero_const(ValueType::Ptr64)};
                     break;
                 }
+                const uint32_t src_bw = scalar_bit_width(local_mod, src_ty_id);
+                const uint32_t dst_bw = scalar_bit_width(local_mod, bi.type_id);
                 if (bi.subop == 11u && src_st != ValueType::Ptr64 && dst_st != ValueType::Ptr64) {
                     const uint32_t dst_lanes = std::max(1u, local_mod.flat_lanes(bi.type_id));
-                    const bool src_is_16 = is_half_type(src_st);
-                    const bool dst_is_16 = is_half_type(dst_st);
-                    if (!src_is_16 && dst_is_16 && dst_lanes == src.size() * 2u) {
+                    if (src_bw == 32u && dst_bw == 16u && dst_lanes == src.size() * 2u) {
                         // BitCast <N x 32b> -> <2N x 16b> (e.g. <2 x float> -> <4 x half>)
                         uint32_t sh16_id = 0u;
                         {
@@ -5784,7 +6181,106 @@ bool lower_function_body(const ParsedAirModule& parsed_mod,
                         val_lanes[bi.val_id] = std::move(res);
                         break;
                     }
-                    if (src_is_16 && !dst_is_16 && src.size() == dst_lanes * 2u) {
+                    if (src_bw == 32u && dst_bw == 8u && dst_lanes == src.size() * 4u) {
+                        // BitCast <N x 32b> -> <4N x i8> (e.g. VideoToolbox VTMTSComputeFunction
+                        // `bitcast i32 %px to <4 x i8>` unpacking [Y, Cb, Cr, A] lanes!).
+                        uint32_t mask_ff = 0u;
+                        {
+                            Inst& c = emit_inst(Op::ConstU32, ValueType::U32);
+                            c.imm_bits = 0xffu;
+                            mask_ff = c.id;
+                        }
+                        uint32_t sh_ids[4] = {0u, 0u, 0u, 0u};
+                        for (uint32_t j = 1u; j < 4u; ++j) {
+                            Inst& c = emit_inst(Op::ConstU32, ValueType::U32);
+                            c.imm_bits = j * 8u;
+                            sh_ids[j] = c.id;
+                        }
+                        std::vector<uint32_t> res;
+                        res.reserve(dst_lanes);
+                        for (uint32_t s32 : src) {
+                            uint32_t u32_id = s32;
+                            if (src_st != ValueType::U32) {
+                                Inst& bc = emit_inst(Op::Mov, ValueType::U32);
+                                bc.operands = {s32};
+                                u32_id = bc.id;
+                            }
+                            for (uint32_t j = 0u; j < 4u; ++j) {
+                                uint32_t v = u32_id;
+                                if (j > 0u) {
+                                    Inst& sh = emit_inst(Op::Shr, ValueType::U32);
+                                    sh.operands = {u32_id, sh_ids[j]};
+                                    v = sh.id;
+                                }
+                                uint32_t m = 0u;
+                                {
+                                    Inst& an = emit_inst(Op::BitAnd, ValueType::U32);
+                                    an.operands = {v, mask_ff};
+                                    m = an.id;
+                                }
+                                Inst& tr = emit_inst(Op::ITrunc, dst_st);
+                                tr.operands = {m};
+                                res.push_back(tr.id);
+                            }
+                        }
+                        val_lanes[bi.val_id] = std::move(res);
+                        break;
+                    }
+                    if (src_bw == 16u && dst_bw == 8u && dst_lanes == src.size() * 2u) {
+                        // BitCast <N x 16b> -> <2N x i8>
+                        uint32_t mask_ff = 0u;
+                        {
+                            Inst& c = emit_inst(Op::ConstU32, ValueType::U16);
+                            c.imm_bits = 0xffu;
+                            mask_ff = c.id;
+                        }
+                        uint32_t sh8_id = 0u;
+                        {
+                            Inst& c = emit_inst(Op::ConstU32, ValueType::U16);
+                            c.imm_bits = 8u;
+                            sh8_id = c.id;
+                        }
+                        std::vector<uint32_t> res;
+                        res.reserve(dst_lanes);
+                        for (uint32_t s16 : src) {
+                            uint32_t u16_id = s16;
+                            if (src_st != ValueType::U16) {
+                                Inst& bc = emit_inst(Op::Mov, ValueType::U16);
+                                bc.operands = {s16};
+                                u16_id = bc.id;
+                            }
+                            uint32_t b0 = 0u, hi = 0u, b1 = 0u;
+                            {
+                                Inst& an = emit_inst(Op::BitAnd, ValueType::U16);
+                                an.operands = {u16_id, mask_ff};
+                                b0 = an.id;
+                            }
+                            {
+                                Inst& sh = emit_inst(Op::Shr, ValueType::U16);
+                                sh.operands = {u16_id, sh8_id};
+                                hi = sh.id;
+                            }
+                            {
+                                Inst& an = emit_inst(Op::BitAnd, ValueType::U16);
+                                an.operands = {hi, mask_ff};
+                                b1 = an.id;
+                            }
+                            if (dst_st == ValueType::U16) {
+                                res.push_back(b0);
+                                res.push_back(b1);
+                            } else {
+                                Inst& m0 = emit_inst(Op::Mov, dst_st);
+                                m0.operands = {b0};
+                                res.push_back(m0.id);
+                                Inst& m1 = emit_inst(Op::Mov, dst_st);
+                                m1.operands = {b1};
+                                res.push_back(m1.id);
+                            }
+                        }
+                        val_lanes[bi.val_id] = std::move(res);
+                        break;
+                    }
+                    if (src_bw == 16u && dst_bw == 32u && src.size() == dst_lanes * 2u) {
                         // BitCast <2N x 16b> -> <N x 32b> (e.g. <4 x half> -> <2 x float>)
                         uint32_t sh16_id = 0u;
                         {
@@ -5837,9 +6333,128 @@ bool lower_function_body(const ParsedAirModule& parsed_mod,
                         val_lanes[bi.val_id] = std::move(res);
                         break;
                     }
+                    if (src_bw == 8u && dst_bw == 32u && src.size() == dst_lanes * 4u) {
+                        // BitCast <4N x i8> -> <N x 32b> (preserving all 4 bytes per lane).
+                        uint32_t mask_ff = 0u;
+                        {
+                            Inst& c = emit_inst(Op::ConstU32, ValueType::U32);
+                            c.imm_bits = 0xffu;
+                            mask_ff = c.id;
+                        }
+                        uint32_t sh_ids[4] = {0u, 0u, 0u, 0u};
+                        for (uint32_t j = 1u; j < 4u; ++j) {
+                            Inst& c = emit_inst(Op::ConstU32, ValueType::U32);
+                            c.imm_bits = j * 8u;
+                            sh_ids[j] = c.id;
+                        }
+                        std::vector<uint32_t> res;
+                        res.reserve(dst_lanes);
+                        for (uint32_t d = 0u; d < dst_lanes; ++d) {
+                            uint32_t acc = 0u;
+                            for (uint32_t k = 0u; k < 4u; ++k) {
+                                uint32_t lane32 = src[d * 4u + k];
+                                if (src_st == ValueType::U16 || src_st == ValueType::I16) {
+                                    Inst& ze = emit_inst(Op::ZExt, ValueType::U32);
+                                    ze.operands = {lane32};
+                                    lane32 = ze.id;
+                                } else if (src_st != ValueType::U32) {
+                                    Inst& mv = emit_inst(Op::Mov, ValueType::U32);
+                                    mv.operands = {lane32};
+                                    lane32 = mv.id;
+                                }
+                                uint32_t b = 0u;
+                                {
+                                    Inst& m = emit_inst(Op::BitAnd, ValueType::U32);
+                                    m.operands = {lane32, mask_ff};
+                                    b = m.id;
+                                }
+                                if (k > 0u) {
+                                    Inst& sh = emit_inst(Op::Shl, ValueType::U32);
+                                    sh.operands = {b, sh_ids[k]};
+                                    b = sh.id;
+                                }
+                                if (k == 0u) {
+                                    acc = b;
+                                } else {
+                                    Inst& o = emit_inst(Op::BitOr, ValueType::U32);
+                                    o.operands = {acc, b};
+                                    acc = o.id;
+                                }
+                            }
+                            if (dst_st == ValueType::U32) {
+                                res.push_back(acc);
+                            } else {
+                                Inst& mf = emit_inst(Op::Mov, dst_st);
+                                mf.operands = {acc};
+                                res.push_back(mf.id);
+                            }
+                        }
+                        val_lanes[bi.val_id] = std::move(res);
+                        break;
+                    }
+                    if (src_bw == 8u && dst_bw == 16u && src.size() == dst_lanes * 2u) {
+                        // BitCast <2N x i8> -> <N x 16b> (e.g. VideoToolbox `<2 x i8> -> i16` and
+                        // `<4 x i8> -> <2 x i16>` for 420f individual-pixel UV writes!).
+                        uint32_t mask_ff = 0u;
+                        {
+                            Inst& c = emit_inst(Op::ConstU32, ValueType::U16);
+                            c.imm_bits = 0xffu;
+                            mask_ff = c.id;
+                        }
+                        uint32_t sh8_id = 0u;
+                        {
+                            Inst& c = emit_inst(Op::ConstU32, ValueType::U16);
+                            c.imm_bits = 8u;
+                            sh8_id = c.id;
+                        }
+                        std::vector<uint32_t> res;
+                        res.reserve(dst_lanes);
+                        for (uint32_t d = 0u; d < dst_lanes; ++d) {
+                            uint32_t lo = src[d * 2u];
+                            uint32_t hi = src[d * 2u + 1u];
+                            if (src_st != ValueType::U16) {
+                                Inst& ml = emit_inst(is_half_type(src_st) ? Op::Mov : Op::ITrunc,
+                                                     ValueType::U16);
+                                ml.operands = {lo};
+                                lo = ml.id;
+                                Inst& mh = emit_inst(is_half_type(src_st) ? Op::Mov : Op::ITrunc,
+                                                     ValueType::U16);
+                                mh.operands = {hi};
+                                hi = mh.id;
+                            }
+                            uint32_t lo_m = 0u, hi_m = 0u, hi_sh = 0u, pk = 0u;
+                            {
+                                Inst& an = emit_inst(Op::BitAnd, ValueType::U16);
+                                an.operands = {lo, mask_ff};
+                                lo_m = an.id;
+                            }
+                            {
+                                Inst& an = emit_inst(Op::BitAnd, ValueType::U16);
+                                an.operands = {hi, mask_ff};
+                                hi_m = an.id;
+                            }
+                            {
+                                Inst& sh = emit_inst(Op::Shl, ValueType::U16);
+                                sh.operands = {hi_m, sh8_id};
+                                hi_sh = sh.id;
+                            }
+                            {
+                                Inst& o = emit_inst(Op::BitOr, ValueType::U16);
+                                o.operands = {lo_m, hi_sh};
+                                pk = o.id;
+                            }
+                            if (dst_st == ValueType::U16) {
+                                res.push_back(pk);
+                            } else {
+                                Inst& mf = emit_inst(Op::Mov, dst_st);
+                                mf.operands = {pk};
+                                res.push_back(mf.id);
+                            }
+                        }
+                        val_lanes[bi.val_id] = std::move(res);
+                        break;
+                    }
                 }
-                const uint32_t src_bw = scalar_bit_width(local_mod, src_ty_id);
-                const uint32_t dst_bw = scalar_bit_width(local_mod, bi.type_id);
                 if (bi.subop == 0u && (dst_bw == 1u || dst_bw == 8u)) {
                     // Trunc to i1 or i8: mask low bits after narrowing to dst_st (U16).
                     uint32_t mask_id = 0u;
@@ -5923,55 +6538,6 @@ bool lower_function_body(const ParsedAirModule& parsed_mod,
                     val_lanes[bi.val_id] = std::move(res);
                     break;
                 }
-                if (bi.subop == 11u) {
-                    const uint32_t dst_lanes = std::max(1u, local_mod.flat_lanes(bi.type_id));
-                    const uint32_t src_bw = scalar_bit_width(local_mod, src_ty_id);
-                    if (src.size() == 4u && dst_lanes == 1u && src_bw == 8u &&
-                        (dst_st == ValueType::U32 || dst_st == ValueType::I32)) {
-                        // Pack `bitcast <4 x i8> -> i32` preserving all 4 bytes.
-                        uint32_t mask_ff = 0u;
-                        {
-                            Inst& c = emit_inst(Op::ConstU32, ValueType::U32);
-                            c.imm_bits = 0xffu;
-                            mask_ff = c.id;
-                        }
-                        uint32_t acc = 0u;
-                        for (uint32_t k = 0u; k < 4u; ++k) {
-                            uint32_t lane32 = src[k];
-                            if (src_st == ValueType::U16 || src_st == ValueType::I16) {
-                                Inst& ze = emit_inst(Op::ZExt, ValueType::U32);
-                                ze.operands = {lane32};
-                                lane32 = ze.id;
-                            }
-                            uint32_t b = 0u;
-                            {
-                                Inst& m = emit_inst(Op::BitAnd, ValueType::U32);
-                                m.operands = {lane32, mask_ff};
-                                b = m.id;
-                            }
-                            if (k > 0u) {
-                                uint32_t shc = 0u;
-                                {
-                                    Inst& c = emit_inst(Op::ConstU32, ValueType::U32);
-                                    c.imm_bits = k * 8u;
-                                    shc = c.id;
-                                }
-                                Inst& sh = emit_inst(Op::Shl, ValueType::U32);
-                                sh.operands = {b, shc};
-                                b = sh.id;
-                            }
-                            if (k == 0u) {
-                                acc = b;
-                            } else {
-                                Inst& o = emit_inst(Op::BitOr, ValueType::U32);
-                                o.operands = {acc, b};
-                                acc = o.id;
-                            }
-                        }
-                        val_lanes[bi.val_id] = {acc};
-                        break;
-                    }
-                }
                 Op op = Op::Mov;
                 switch (bi.subop) {
                 case 0: op = Op::ITrunc; break;
@@ -6043,8 +6609,16 @@ bool lower_function_body(const ParsedAirModule& parsed_mod,
                             if (!idx_l.empty() && ap.dyn_idx_id == 0u) {
                                 ap.dyn_idx_id = idx_l[0];
                                 ap.dyn_stride = elem_stride;
+                                // Thread-private arrays live in registers; a dynamically indexed
+                                // one is lowered to a select chain over every element (128 at most,
+                                // the same bound as register-backed objects). The chain must cover
+                                // the whole array: a shorter one reads element 0 for the indices it
+                                // misses and drops their writes. A larger array is reported as not
+                                // lowered instead of being miscompiled.
+                                constexpr uint32_t kMaxDynPrivateArrayElems = 128u;
+                                uint32_t real_count = 1u;
                                 if (arr_count > 0u) {
-                                    ap.dyn_count = std::min(arr_count, 32u);
+                                    real_count = arr_count;
                                 } else if (ap.alloca_id < alloca_objs.size() &&
                                            alloca_objs[ap.alloca_id].total_bytes > 0u) {
                                     const uint32_t rem =
@@ -6054,9 +6628,18 @@ bool lower_function_body(const ParsedAirModule& parsed_mod,
                                             ? (alloca_objs[ap.alloca_id].total_bytes -
                                                static_cast<uint32_t>(ap.byte_off))
                                             : elem_stride;
-                                    ap.dyn_count = std::clamp(rem / elem_stride, 1u, 32u);
-                                } else {
-                                    ap.dyn_count = 1u;
+                                    real_count = std::max(1u, rem / elem_stride);
+                                }
+                                ap.dyn_count = std::min(real_count, kMaxDynPrivateArrayElems);
+                                if (real_count > kMaxDynPrivateArrayElems) {
+                                    out_fn->has_unlowered_intrinsic = true;
+                                    const std::string why = "<private array [" + std::to_string(real_count) +
+                                                            "] with dynamic index>";
+                                    if (std::find(out_fn->unlowered_callees.begin(),
+                                                  out_fn->unlowered_callees.end(),
+                                                  why) == out_fn->unlowered_callees.end()) {
+                                        out_fn->unlowered_callees.push_back(why);
+                                    }
                                 }
                             }
                         }
@@ -6078,6 +6661,49 @@ bool lower_function_body(const ParsedAirModule& parsed_mod,
                     val_lanes[bi.val_id] = {zero_const(ValueType::Ptr64)};
                     break;
                 }
+                if (auto dgit = dyn_const_global_ptrs.find(base_ptr_vid);
+                    dgit != dyn_const_global_ptrs.end()) {
+                    DynConstGlobalPtr dgp = dgit->second;
+                    int64_t goff = 0;
+                    if (compute_gep_const_offset(local_mod, values, cur_ty, base_ptr_vid,
+                                                 bi.ops.size() > 2u ? &bi.ops[2] : nullptr,
+                                                 bi.ops.size() > 2u ? (bi.ops.size() - 2u) : 0u,
+                                                 get_const_i64, &goff)) {
+                        dgp.byte_off += goff;
+                        dyn_const_global_ptrs[bi.val_id] = dgp;
+                        break;
+                    }
+                    // Chained dynamic GEP on a constant global: materialize into const_global_data BO!
+                    uint32_t base_bo_ptr = materialize_const_global_ptr(dgp.gvid, dgp.byte_off);
+                    if (base_bo_ptr != 0u) {
+                        uint32_t scaled_id = dgp.dyn_idx_id;
+                        if (dgp.dyn_stride != 1u) {
+                            uint32_t sc_id = 0u;
+                            {
+                                Inst& sc = emit_inst(Op::ConstU32, ValueType::U32);
+                                sc.imm_bits = dgp.dyn_stride;
+                                sc_id = sc.id;
+                            }
+                            Inst& mul = emit_inst(Op::IMul, ValueType::U32);
+                            mul.operands = {dgp.dyn_idx_id, sc_id};
+                            scaled_id = mul.id;
+                        }
+                        Inst& pa = emit_inst(Op::PtrAdd, ValueType::Ptr64);
+                        pa.operands = {base_bo_ptr, scaled_id};
+                        val_lanes[base_ptr_vid] = {pa.id};
+                        // Fall through to standard GEP lowering below!
+                    } else {
+                        out_fn->has_unlowered_intrinsic = true;
+                        const std::string why = "<const global chained dynamic GEP>";
+                        if (std::find(out_fn->unlowered_callees.begin(),
+                                      out_fn->unlowered_callees.end(),
+                                      why) == out_fn->unlowered_callees.end()) {
+                            out_fn->unlowered_callees.push_back(why);
+                        }
+                        break;
+                    }
+                }
+                uint32_t materialized_cg_ptr = 0u;
                 GlobalPtr gp{};
                 if (resolve_global_ptr_const(local_mod, values, const_global_ptr, base_ptr_vid, &gp)) {
                     int64_t goff = 0;
@@ -6088,9 +6714,101 @@ bool lower_function_body(const ParsedAirModule& parsed_mod,
                         const_global_ptr[bi.val_id] = GlobalPtr{gp.gvid, gp.off + goff};
                         break;
                     }
+                    auto gmit = static_globals.global_mem.find(gp.gvid);
+                    if (gmit != static_globals.global_mem.end()) {
+                        DynConstGlobalPtr dgp{};
+                        dgp.gvid = gp.gvid;
+                        dgp.byte_off = gp.off;
+                        uint32_t walk_ty = cur_ty;
+                        if (walk_ty == 0u && base_ptr_vid < values.size()) {
+                            const TypeDesc* pt = local_mod.get_type(values[base_ptr_vid].type_id);
+                            if (pt && pt->kind == TypeDesc::Kind::Pointer && !pt->opaque_ptr) {
+                                walk_ty = pt->pointee_or_elem;
+                            } else if (values[base_ptr_vid].kind == BcModule::ValKind::Global &&
+                                       values[base_ptr_vid].index < local_mod.globals.size()) {
+                                walk_ty = global_pointee_type(local_mod, local_mod.globals[values[base_ptr_vid].index]);
+                            }
+                        }
+                        bool ok = true;
+                        for (size_t k = 2u; k < bi.ops.size(); ++k) {
+                            const uint32_t idx_vid = static_cast<uint32_t>(bi.ops[k]);
+                            uint32_t elem_stride = 0u;
+                            uint32_t arr_count = 0u;
+                            uint32_t next_ty = walk_ty;
+                            if (k == 2u) {
+                                elem_stride = std::max(1u, type_size_align(local_mod, walk_ty).first);
+                            } else {
+                                const TypeDesc* ctd = local_mod.get_type(walk_ty);
+                                if (ctd && ctd->kind == TypeDesc::Kind::Struct) {
+                                    int64_t f_idx = 0;
+                                    if (!get_const_i64(idx_vid, &f_idx)) { ok = false; break; }
+                                    const uint32_t fi = f_idx >= 0 ? static_cast<uint32_t>(f_idx) : 0u;
+                                    dgp.byte_off += static_cast<int64_t>(struct_member_offset(local_mod, walk_ty, fi));
+                                    walk_ty = (fi < ctd->members.size()) ? ctd->members[fi] : 0u;
+                                    continue;
+                                } else if (ctd && ctd->kind == TypeDesc::Kind::Array) {
+                                    const auto [es, ea] = type_size_align(local_mod, ctd->pointee_or_elem);
+                                    const uint32_t al = std::max(1u, ea);
+                                    elem_stride = std::max(1u, (es + al - 1u) & ~(al - 1u));
+                                    arr_count = std::max(1u, ctd->num_elts);
+                                    next_ty = ctd->pointee_or_elem;
+                                } else if (ctd && ctd->kind == TypeDesc::Kind::Vector) {
+                                    elem_stride = std::max(1u, type_size_align(local_mod, ctd->pointee_or_elem).first);
+                                    arr_count = std::max(1u, ctd->num_elts);
+                                    next_ty = ctd->pointee_or_elem;
+                                }
+                            }
+                            int64_t c_idx = 0;
+                            if (get_const_i64(idx_vid, &c_idx)) {
+                                dgp.byte_off += c_idx * static_cast<int64_t>(elem_stride);
+                            } else if (elem_stride > 0u && dgp.dyn_idx_id == 0u) {
+                                const auto idx_l = get_lanes(idx_vid);
+                                if (idx_l.empty()) { ok = false; break; }
+                                dgp.dyn_idx_id = idx_l[0];
+                                dgp.dyn_stride = elem_stride;
+                                constexpr uint32_t kMaxInlineSelectElems = 16u;
+                                uint32_t real_count = 1u;
+                                if (arr_count > 0u) {
+                                    real_count = arr_count;
+                                } else if (dgp.byte_off >= 0 &&
+                                           static_cast<size_t>(dgp.byte_off) < gmit->second.size()) {
+                                    real_count = std::max(
+                                        1u, static_cast<uint32_t>(
+                                                (gmit->second.size() - static_cast<size_t>(dgp.byte_off)) /
+                                                elem_stride));
+                                }
+                                dgp.dyn_count = std::min(real_count, kMaxInlineSelectElems);
+                                if (real_count > kMaxInlineSelectElems) {
+                                    ok = false;
+                                }
+                            } else {
+                                ok = false;
+                                break;
+                            }
+                            walk_ty = next_ty;
+                        }
+                        if (ok && dgp.dyn_idx_id != 0u && dgp.dyn_count > 0u) {
+                            dyn_const_global_ptrs[bi.val_id] = dgp;
+                            break;
+                        }
+                        // Large constant global (>16 elements, e.g. ZZZ ImmCB_5[384]) or multi-dim
+                        // dynamic GEP: materialize into shader const_global_data BO and fall through
+                        // to standard O(1) PtrAdd + LoadGlobal (`ldg`) lowering!
+                        materialized_cg_ptr = materialize_const_global_ptr(gp.gvid, gp.off);
+                        if (materialized_cg_ptr == 0u) {
+                            out_fn->has_unlowered_intrinsic = true;
+                            const std::string why = "<const global with dynamic index>";
+                            if (std::find(out_fn->unlowered_callees.begin(),
+                                          out_fn->unlowered_callees.end(),
+                                          why) == out_fn->unlowered_callees.end()) {
+                                out_fn->unlowered_callees.push_back(why);
+                            }
+                            break;
+                        }
+                    }
                 }
                 bool is_local_as = false;
-                {
+                if (materialized_cg_ptr == 0u) {
                     const uint32_t pty_id = (base_ptr_vid < values.size()) ? values[base_ptr_vid].type_id : 0u;
                     const TypeDesc* ptd = local_mod.get_type(pty_id);
                     const TypeDesc* rtd = local_mod.get_type(bi.type_id);
@@ -6112,7 +6830,9 @@ bool lower_function_body(const ParsedAirModule& parsed_mod,
                         break;
                     }
                 }
-                const auto ptr_l = get_lanes(base_ptr_vid);
+                const std::vector<uint32_t> ptr_l =
+                    (materialized_cg_ptr != 0u) ? std::vector<uint32_t>{materialized_cg_ptr}
+                                                : get_lanes(base_ptr_vid);
                 if (ptr_l.empty()) break;
                 if (cur_ty == 0u && base_ptr_vid < values.size()) {
                     const TypeDesc* pt = local_mod.get_type(values[base_ptr_vid].type_id);
@@ -6180,6 +6900,7 @@ bool lower_function_body(const ParsedAirModule& parsed_mod,
                     cur_ty = next_ty;
                 }
                 uint32_t res_ptr = ptr_l[0];
+                if (memory_ptrs.count(base_ptr_vid) != 0u) memory_ptrs.insert(bi.val_id);
                 if (is_local_as) {
                     if (const_off != 0) {
                         uint32_t cid = 0u;
@@ -6448,6 +7169,73 @@ bool lower_function_body(const ParsedAirModule& parsed_mod,
                         }
                         val_lanes[bi.val_id] = std::move(res);
                         if (all_int) const_int_vals[bi.val_id] = std::move(int_vals);
+                        break;
+                    }
+                }
+                if (auto dgit = dyn_const_global_ptrs.find(ptr_vid);
+                    dgit != dyn_const_global_ptrs.end()) {
+                    const DynConstGlobalPtr& dgp = dgit->second;
+                    auto git = static_globals.global_mem.find(dgp.gvid);
+                    if (git != static_globals.global_mem.end()) {
+                        std::vector<uint32_t> res;
+                        res.reserve(lane_info.size());
+                        for (const auto& l : lane_info) {
+                            const uint32_t lbw = scalar_bit_width(local_mod, l.llvm_type_id);
+                            const uint64_t lmask = mask_for_bits(lbw);
+                            const Op cop = (l.snap_type == ValueType::F16) ? Op::ConstF16
+                                         : (l.snap_type == ValueType::F32 ? Op::ConstF32 : Op::ConstU32);
+                            const uint64_t first_val =
+                                read_le_bytes(git->second, dgp.byte_off + l.off_bytes, l.byte_width) & lmask;
+                            bool all_same = true;
+                            for (uint32_t k = 1u; k < dgp.dyn_count; ++k) {
+                                const int64_t off =
+                                    dgp.byte_off + static_cast<int64_t>(k) * static_cast<int64_t>(dgp.dyn_stride) +
+                                    static_cast<int64_t>(l.off_bytes);
+                                const uint64_t kv = read_le_bytes(git->second, off, l.byte_width) & lmask;
+                                if (kv != first_val) { all_same = false; break; }
+                            }
+                            if (all_same) {
+                                Inst& ci = emit_inst(cop, l.snap_type);
+                                ci.imm_bits = first_val;
+                                res.push_back(ci.id);
+                                continue;
+                            }
+                            uint32_t acc = 0u;
+                            {
+                                Inst& ci0 = emit_inst(cop, l.snap_type);
+                                ci0.imm_bits = first_val;
+                                acc = ci0.id;
+                            }
+                            for (uint32_t k = 1u; k < dgp.dyn_count; ++k) {
+                                const int64_t off =
+                                    dgp.byte_off + static_cast<int64_t>(k) * static_cast<int64_t>(dgp.dyn_stride) +
+                                    static_cast<int64_t>(l.off_bytes);
+                                const uint64_t kv = read_le_bytes(git->second, off, l.byte_width) & lmask;
+                                uint32_t kv_id = 0u, kc_id = 0u, eq_id = 0u;
+                                {
+                                    Inst& ci = emit_inst(cop, l.snap_type);
+                                    ci.imm_bits = kv;
+                                    kv_id = ci.id;
+                                }
+                                {
+                                    Inst& kc = emit_inst(Op::ConstU32, ValueType::U32);
+                                    kc.imm_bits = k;
+                                    kc_id = kc.id;
+                                }
+                                {
+                                    Inst& eq = emit_inst(Op::ICmp, ValueType::U32);
+                                    eq.comp = static_cast<uint8_t>(CmpPred::Eq);
+                                    eq.flag = true;
+                                    eq.operands = {dgp.dyn_idx_id, kc_id};
+                                    eq_id = eq.id;
+                                }
+                                Inst& sel = emit_inst(Op::Select, l.snap_type);
+                                sel.operands = {eq_id, kv_id, acc};
+                                acc = sel.id;
+                            }
+                            res.push_back(acc);
+                        }
+                        val_lanes[bi.val_id] = std::move(res);
                         break;
                     }
                 }
@@ -7119,6 +7907,7 @@ bool lower_function_body(const ParsedAirModule& parsed_mod,
                     std::vector<std::vector<uint32_t>> call_arg_lanes;
                     std::unordered_map<uint32_t, uint32_t> call_tex_slots, call_samp_slots, call_isamp_slots;
                     std::unordered_map<uint32_t, AllocaPtr> call_alloca_ptrs;
+                    std::unordered_set<uint32_t> call_memory_ptrs;
                     std::unordered_map<uint32_t, ImageblockPtr> call_ib_ptrs;
                     std::unordered_map<uint32_t, uint32_t> call_interp_slots;
                     for (size_t a = 1u; a < bi.ops.size(); ++a) {
@@ -7129,6 +7918,7 @@ bool lower_function_body(const ParsedAirModule& parsed_mod,
                         if (sampler_slot_of.count(av)) call_samp_slots[ai] = sampler_slot_of[av];
                         else if (inline_sampler_slots.count(av)) call_isamp_slots[ai] = inline_sampler_slots[av];
                         if (alloca_ptrs.count(av)) call_alloca_ptrs[ai] = alloca_ptrs[av];
+                        if (memory_ptrs.count(av)) call_memory_ptrs.insert(ai);
                         if (imageblock_ptrs.count(av)) call_ib_ptrs[ai] = imageblock_ptrs[av];
                         if (interpolant_slot_of.count(av)) call_interp_slots[ai] = interpolant_slot_of[av];
                     }
@@ -7162,7 +7952,8 @@ bool lower_function_body(const ParsedAirModule& parsed_mod,
                         if (!callee_decl || !callee_body) continue;
                         const uint32_t case_lbl = next_tramp_label++;
                         const uint32_t next_lbl = (ci + 1u < n_cases) ? next_tramp_label++ : done_lbl;
-                        const uint32_t idx_c = make_u32_const(static_cast<uint32_t>(ci));
+                        const uint32_t idx_c = make_u32_const(
+                            target_lf.handle_id ? target_lf.handle_id : static_cast<uint32_t>(ci));
                         uint32_t eq_id = 0u;
                         {
                             Inst& eq = emit_inst(Op::ICmp, ValueType::U32);
@@ -7213,6 +8004,7 @@ bool lower_function_body(const ParsedAirModule& parsed_mod,
                         sub_ctx.arg_samp_slots = call_samp_slots;
                         sub_ctx.arg_inline_samp_slots = call_isamp_slots;
                         sub_ctx.arg_alloca_ptrs = call_alloca_ptrs;
+                        sub_ctx.arg_memory_ptrs = call_memory_ptrs;
                         sub_ctx.arg_imageblock_ptrs = call_ib_ptrs;
                         sub_ctx.arg_interp_slots = call_interp_slots;
                         (void)lower_function_body(*callee_parsed, *callee_decl, *callee_body,
@@ -7235,14 +8027,17 @@ bool lower_function_body(const ParsedAirModule& parsed_mod,
                     }
                     break;
                 }
+                constexpr std::string_view kVisibleFnRefSuffix = ".MTL_VISIBLE_FN_REF";
+                const bool is_visible_fn_ref =
+                    cname.size() > kVisibleFnRefSuffix.size() &&
+                    cname.compare(cname.size() - kVisibleFnRefSuffix.size(),
+                                  kVisibleFnRefSuffix.size(), kVisibleFnRefSuffix) == 0;
                 if (df_it == defined_funcs.end() && opts.enable_helper_inline &&
                     !opts.linked_functions.empty() &&
                     cname.rfind("air.", 0) != 0 && cname.rfind("llvm.", 0) != 0 && !is_recursive) {
                     std::string ref_base = cname;
-                    const std::string suffix = ".MTL_VISIBLE_FN_REF";
-                    if (ref_base.size() > suffix.size() &&
-                        ref_base.compare(ref_base.size() - suffix.size(), suffix.size(), suffix) == 0) {
-                        ref_base.erase(ref_base.size() - suffix.size());
+                    if (is_visible_fn_ref) {
+                        ref_base.erase(ref_base.size() - kVisibleFnRefSuffix.size());
                     }
                     for (const auto& lf : opts.linked_functions) {
                         if (!lf.ref_name.empty() && (lf.ref_name == ref_base || lf.ref_name == cname)) {
@@ -7259,10 +8054,50 @@ bool lower_function_body(const ParsedAirModule& parsed_mod,
                             }
                         }
                     }
+                    if (!linked_match && is_visible_fn_ref && ref_base.size() > 4u) {
+                        const bool has_f_sfx =
+                            (ref_base.compare(ref_base.size() - 4u, 4u, "_f32") == 0 ||
+                             ref_base.compare(ref_base.size() - 4u, 4u, "_f16") == 0);
+                        if (has_f_sfx) {
+                            const std::string stem = ref_base.substr(0u, ref_base.size() - 4u);
+                            for (const auto& lf : opts.linked_functions) {
+                                if ((!lf.ref_name.empty() && lf.ref_name == stem) ||
+                                    (!lf.entry_name.empty() && lf.entry_name == stem)) {
+                                    linked_match = &lf;
+                                    break;
+                                }
+                            }
+                        }
+                    }
                     if (!linked_match && ref_base == "custom_fn" && opts.linked_functions.size() == 1u &&
                         opts.linked_functions[0].ref_name.empty()) {
                         linked_match = &opts.linked_functions[0];
                     }
+                    // A linked function that is being expanded already: following it again only
+                    // nests until the depth limit. Report it as unresolved instead.
+                    if (linked_match && !linked_match->entry_name.empty() &&
+                        active_inline_stack.count(linked_match->entry_name) != 0u) {
+                        linked_match = nullptr;
+                    }
+                }
+                if (df_it == defined_funcs.end() && !linked_match && is_visible_fn_ref) {
+                    // Never allow unresolved visible-function references to fall through into
+                    // substring math heuristics (e.g. `sqrt`/`floor`/`fmin`).
+                    out_fn->has_unlowered_intrinsic = true;
+                    if (std::find(out_fn->unlowered_callees.begin(), out_fn->unlowered_callees.end(),
+                                  cname) == out_fn->unlowered_callees.end()) {
+                        out_fn->unlowered_callees.push_back(cname);
+                    }
+                    const std::vector<ValueType> rtypes = local_mod.flat_lane_types(bi.type_id);
+                    if (!rtypes.empty()) {
+                        std::vector<uint32_t> zres;
+                        zres.reserve(rtypes.size());
+                        for (ValueType rt : rtypes) {
+                            zres.push_back(zero_const(rt));
+                        }
+                        val_lanes[bi.val_id] = std::move(zres);
+                    }
+                    break;
                 }
 
                 if (linked_match && under_budget && (!inline_ctx || inline_ctx->depth < 8u)) {
@@ -7530,7 +8365,20 @@ bool lower_function_body(const ParsedAirModule& parsed_mod,
                                                 &linked_ret_tex, &linked_ret_samp, &linked_ret_isamp)) {
                             return false;
                         }
-                    } else if (linked_match->stitch_root < linked_match->stitch_nodes.size()) {
+                    } else {
+                        const bool has_valid_roots =
+                            !linked_match->stitch_nodes.empty() &&
+                            (!linked_match->stitch_roots.empty() ||
+                             linked_match->stitch_root < linked_match->stitch_nodes.size());
+                        if (!has_valid_roots) {
+                            if (out_error && out_error->empty()) {
+                                *out_error = "invalid stitch graph for '" +
+                                             (linked_match->ref_name.empty() ? cname : linked_match->ref_name) +
+                                             "': nodes=" + std::to_string(linked_match->stitch_nodes.size()) +
+                                             " root=" + std::to_string(linked_match->stitch_root);
+                            }
+                            return false;
+                        }
                         struct StitchEval {
                             std::vector<uint32_t> lanes;
                             int32_t tex_slot = -1;
@@ -7542,16 +8390,78 @@ bool lower_function_body(const ParsedAirModule& parsed_mod,
                             bool has_alloca = false;
                             AllocaPtr alloca_ptr{};
                         };
+                        const uint32_t final_root_nid =
+                            !linked_match->stitch_roots.empty()
+                                ? linked_match->stitch_roots.back()
+                                : linked_match->stitch_root;
                         std::unordered_map<uint32_t, StitchEval> memo;
+                        uint32_t stitch_end_label = 0u; // where an early return goes
                         std::function<bool(uint32_t, uint32_t, StitchEval*)> eval_stitch =
                             [&](uint32_t nid, uint32_t sdepth, StitchEval* out_ev) -> bool {
-                            if (sdepth > 32u || nid >= linked_match->stitch_nodes.size()) return false;
+                            if (sdepth > 32u || nid >= linked_match->stitch_nodes.size()) {
+                                if (out_error && out_error->empty()) {
+                                    *out_error = "stitch graph depth/index out of range: nid=" +
+                                                 std::to_string(nid) + " depth=" + std::to_string(sdepth);
+                                }
+                                return false;
+                            }
                             if (auto mit = memo.find(nid); mit != memo.end()) {
                                 *out_ev = mit->second;
                                 return true;
                             }
                             const auto& sn = linked_match->stitch_nodes[nid];
                             StitchEval ev{};
+                            if (sn.buffer_address) {
+                                // The address; the node fed by it loads the value when it is a deref.
+                                if (sn.input_index >= call_arg_lanes.size() ||
+                                    call_arg_lanes[sn.input_index].size() != 1u) {
+                                    if (out_error && out_error->empty()) {
+                                        *out_error = "stitch graph buffer input " + std::to_string(sn.input_index) +
+                                                     " is not a buffer";
+                                    }
+                                    return false;
+                                }
+                                uint32_t addr = call_arg_lanes[sn.input_index][0];
+                                if (sn.byte_offset != 0u) {
+                                    Inst& pa = emit_inst(Op::PtrAddImm, ValueType::Ptr64);
+                                    pa.operands = {addr};
+                                    pa.offset_bytes = static_cast<int32_t>(sn.byte_offset);
+                                    addr = pa.id;
+                                }
+                                ev.lanes = {addr};
+                                memo[nid] = ev;
+                                *out_ev = std::move(ev);
+                                return true;
+                            }
+                            // Leaves the kernel when `cond` is true; the code that follows runs otherwise.
+                            auto emit_early_return = [&](uint32_t cond) {
+                                if (stitch_end_label == 0u) stitch_end_label = next_tramp_label++;
+                                const uint32_t cont = next_tramp_label++;
+                                Inst& cbr = emit_inst(Op::CondBranch, ValueType::Void);
+                                cbr.operands = {cond};
+                                cbr.param_index = stitch_end_label;
+                                cbr.aux_id = cont;
+                                Inst& cl = emit_inst(Op::Label, ValueType::Void);
+                                cl.aux_id = cont;
+                            };
+                            if (sn.early_return && sn.func_name.empty()) {
+                                for (uint32_t dep_nid : sn.control_deps) {
+                                    StitchEval dev{};
+                                    if (!eval_stitch(dep_nid, sdepth + 1u, &dev)) return false;
+                                }
+                                StitchEval cev{};
+                                if (!eval_stitch(sn.cond_node, sdepth + 1u, &cev)) return false;
+                                if (cev.lanes.empty()) {
+                                    if (out_error && out_error->empty()) {
+                                        *out_error = "stitch graph early return has no condition value";
+                                    }
+                                    return false;
+                                }
+                                emit_early_return(cev.lanes[0]);
+                                memo[nid] = ev;
+                                *out_ev = std::move(ev);
+                                return true;
+                            }
                             if (sn.is_input) {
                                 if (sn.input_index < call_arg_lanes.size()) {
                                     ev.lanes = call_arg_lanes[sn.input_index];
@@ -7576,23 +8486,110 @@ bool lower_function_body(const ParsedAirModule& parsed_mod,
                                 *out_ev = std::move(ev);
                                 return true;
                             }
+                            for (uint32_t dep_nid : sn.control_deps) {
+                                StitchEval dev{};
+                                if (!eval_stitch(dep_nid, sdepth + 1u, &dev)) return false;
+                            }
                             const LinkedAirFunction* block_fn = nullptr;
+                            auto strip_sym_prefix = [](const std::string& s) -> std::string {
+                                if (!s.empty() && (s[0] == '\x01' || s[0] == '_')) {
+                                    return s.substr(1u);
+                                }
+                                return s;
+                            };
+                            const std::string want_stripped = strip_sym_prefix(sn.func_name);
                             for (const auto& blk : linked_match->stitch_blocks) {
-                                if (blk.entry_name == sn.func_name || blk.ref_name == sn.func_name) {
+                                if (blk.entry_name == sn.func_name || blk.ref_name == sn.func_name ||
+                                    (!want_stripped.empty() &&
+                                     (strip_sym_prefix(blk.entry_name) == want_stripped ||
+                                      strip_sym_prefix(blk.ref_name) == want_stripped))) {
                                     block_fn = &blk;
                                     break;
                                 }
                             }
-                            if (!block_fn) return false;
+                            if (!block_fn) {
+                                if (out_error && out_error->empty()) {
+                                    *out_error = "missing stitch block function '" + sn.func_name + "'";
+                                }
+                                return false;
+                            }
                             std::vector<std::vector<uint32_t>> sub_args;
                             std::unordered_map<uint32_t, uint32_t> sub_tex, sub_samp, sub_isamp;
                             AggSlotMap sub_agg_tex, sub_agg_samp, sub_agg_isamp;
                             std::unordered_map<uint32_t, AllocaPtr> sub_alloca;
                             std::unordered_map<uint32_t, std::string> sub_fn_names;
                             sub_args.reserve(sn.arg_nodes.size());
+                            // The block's LLVM parameters, for arguments that take their shape from the
+                            // parameter they feed (a value read from a buffer, a thread position).
+                            std::shared_ptr<const ParsedAirModule> pparsed;
+                            const TypeDesc* pfty = nullptr;
+                            uint32_t pcur = 0u;
+                            if (block_fn->bitcode_data && block_fn->bitcode_size >= 4u) {
+                                pparsed = get_or_parse_air_module(block_fn->bitcode_data, block_fn->bitcode_size,
+                                                                  out_error);
+                                if (pparsed) {
+                                    auto pit = pparsed->defined_funcs.find(block_fn->entry_name);
+                                    if (pit != pparsed->defined_funcs.end()) {
+                                        const BcFuncDecl* pd = pit->second.first;
+                                        pfty = pparsed->mod.get_type(pd->func_type_id);
+                                        if (pfty && pfty->kind == TypeDesc::Kind::Pointer) {
+                                            pfty = pparsed->mod.get_type(pfty->pointee_or_elem);
+                                        }
+                                        if (pfty && pfty->kind != TypeDesc::Kind::Function) pfty = nullptr;
+                                        if (pd->sret_param == 0 && pd->sret_type != UINT32_MAX) pcur = 1u;
+                                    }
+                                }
+                            }
                             for (uint32_t ai = 0u; ai < sn.arg_nodes.size(); ++ai) {
                                 StitchEval cev{};
                                 if (!eval_stitch(sn.arg_nodes[ai], sdepth + 1u, &cev)) return false;
+                                const StitchGraphNodeSpec& an = linked_match->stitch_nodes[sn.arg_nodes[ai]];
+                                const uint32_t ptype = (pfty && 1u + pcur < pfty->members.size())
+                                                           ? pfty->members[1u + pcur]
+                                                           : UINT32_MAX;
+                                if (an.buffer_address && an.deref) {
+                                    std::vector<FlatLaneLayout> layout;
+                                    if (ptype != UINT32_MAX) collect_flat_lane_offsets(pparsed->mod, ptype, 0u, layout);
+                                    if (layout.empty() || layout.size() > 128u || cev.lanes.size() != 1u) {
+                                        if (out_error && out_error->empty()) {
+                                            *out_error = "stitch block '" + sn.func_name + "' argument " +
+                                                         std::to_string(ai) + ": no parameter type for a buffer value";
+                                        }
+                                        return false;
+                                    }
+                                    std::vector<uint32_t> vals;
+                                    vals.reserve(layout.size());
+                                    for (const auto& l : layout) {
+                                        uint32_t addr = cev.lanes[0];
+                                        if (l.off_bytes > 0u) {
+                                            Inst& pa = emit_inst(Op::PtrAddImm, ValueType::Ptr64);
+                                            pa.operands = {addr};
+                                            pa.offset_bytes = static_cast<int32_t>(l.off_bytes);
+                                            addr = pa.id;
+                                        }
+                                        Inst& ld = emit_inst(Op::LoadGlobal, l.snap_type);
+                                        ld.operands = {addr};
+                                        ld.flag = (l.byte_width == 1u);
+                                        vals.push_back(ld.id);
+                                    }
+                                    cev.lanes = std::move(vals);
+                                    ++pcur;
+                                } else if (an.trim_to_param) {
+                                    if (ptype != UINT32_MAX) {
+                                        const uint32_t n = std::max<uint32_t>(1u, pparsed->mod.flat_lanes(ptype));
+                                        if (cev.lanes.size() > n) cev.lanes.resize(n);
+                                    }
+                                    ++pcur;
+                                } else if (pfty) {
+                                    // A struct value can feed several consecutive parameters.
+                                    uint32_t covered = 0u;
+                                    do {
+                                        if (1u + pcur >= pfty->members.size()) break;
+                                        covered += std::max<uint32_t>(
+                                            1u, pparsed->mod.flat_lanes(pfty->members[1u + pcur]));
+                                        ++pcur;
+                                    } while (covered < cev.lanes.size());
+                                }
                                 sub_args.push_back(std::move(cev.lanes));
                                 if (cev.tex_slot >= 0) sub_tex[ai] = static_cast<uint32_t>(cev.tex_slot);
                                 if (cev.samp_slot >= 0) sub_samp[ai] = static_cast<uint32_t>(cev.samp_slot);
@@ -7602,26 +8599,136 @@ bool lower_function_body(const ParsedAirModule& parsed_mod,
                                 if (!cev.agg_isamp.empty()) sub_agg_isamp[ai] = std::move(cev.agg_isamp);
                                 if (cev.has_alloca) sub_alloca[ai] = cev.alloca_ptr;
                             }
+                            // A block that returns a struct does so through an `sret(<ty>)` pointer the
+                            // caller provides (the graph's nodes only name the other arguments): give
+                            // it a private object of that type; the node's value is that object, which
+                            // the nodes using it receive as their (byval) struct pointer.
+                            bool sret_node = false;
+                            AllocaPtr sret_ptr{};
+                            const BcFuncDecl* bdecl = nullptr;
+                            if (block_fn->bitcode_data && block_fn->bitcode_size >= 4u) {
+                                auto bparsed = get_or_parse_air_module(block_fn->bitcode_data, block_fn->bitcode_size,
+                                                                       out_error);
+                                if (bparsed) {
+                                    auto bit = bparsed->defined_funcs.find(block_fn->entry_name);
+                                    if (bit != bparsed->defined_funcs.end()) bdecl = bit->second.first;
+                                }
+                                if (bdecl && bdecl->sret_param == 0 && bdecl->sret_type != UINT32_MAX) {
+                                    const BcModule& bmod = bparsed->mod;
+                                    std::vector<FlatLaneLayout> layout;
+                                    collect_flat_lane_offsets(bmod, bdecl->sret_type, 0u, layout);
+                                    if (layout.empty() || layout.size() > 128u) {
+                                        if (out_error && out_error->empty()) {
+                                            *out_error = "stitch block '" + sn.func_name + "' returns a struct of " +
+                                                         std::to_string(layout.size()) + " scalars";
+                                        }
+                                        return false;
+                                    }
+                                    AllocaObj obj{};
+                                    obj.total_bytes = std::max(1u, type_size_align(bmod, bdecl->sret_type).first);
+                                    for (const auto& l : layout) {
+                                        const uint32_t vreg = next_id++;
+                                        Inst& init_mv = emit_inst(Op::Mov, l.snap_type);
+                                        init_mv.aux_id = vreg;
+                                        init_mv.operands = {zero_const(l.snap_type)};
+                                        AllocaSlot sl{};
+                                        sl.off_bytes = l.off_bytes;
+                                        sl.byte_width = l.byte_width;
+                                        sl.snap_type = l.snap_type;
+                                        sl.vreg_id = vreg;
+                                        obj.slots.push_back(sl);
+                                    }
+                                    const uint32_t aid = static_cast<uint32_t>(alloca_objs.size());
+                                    alloca_objs.push_back(std::move(obj));
+                                    sret_ptr = AllocaPtr{aid, 0, 0u, 0u, 0u};
+                                    sret_node = true;
+                                    // Shift the named arguments behind the sret parameter.
+                                    auto shift = [](auto& m) {
+                                        std::remove_reference_t<decltype(m)> out;
+                                        for (auto& [k, v] : m) out[k + 1u] = std::move(v);
+                                        m = std::move(out);
+                                    };
+                                    shift(sub_tex); shift(sub_samp); shift(sub_isamp);
+                                    shift(sub_agg_tex); shift(sub_agg_samp); shift(sub_agg_isamp);
+                                    shift(sub_alloca); shift(sub_fn_names);
+                                    sub_args.insert(sub_args.begin(), std::vector<uint32_t>{zero_const(ValueType::Ptr64)});
+                                    sub_alloca[0u] = sret_ptr;
+                                }
+                            }
+                            // A byval(<ty>) parameter is the callee's own copy: a node's struct can feed several
+                            // blocks, and one that writes to its argument must not change what the others read.
+                            if (bdecl && bdecl->byval_params != 0u) {
+                                for (auto& [ai, ap] : sub_alloca) {
+                                    if (ai >= 64u || (bdecl->byval_params & (1ull << ai)) == 0u) continue;
+                                    if (ap.dyn_idx_id != 0u || ap.byte_off != 0 || ap.alloca_id >= alloca_objs.size()) {
+                                        if (out_error && out_error->empty()) {
+                                            *out_error = "stitch block '" + sn.func_name + "' takes a byval argument that is not a whole object";
+                                        }
+                                        return false;
+                                    }
+                                    AllocaObj copy{};
+                                    copy.total_bytes = alloca_objs[ap.alloca_id].total_bytes;
+                                    for (const AllocaSlot& src : alloca_objs[ap.alloca_id].slots) {
+                                        AllocaSlot sl = src;
+                                        sl.vreg_id = next_id++;
+                                        Inst& mv = emit_inst(Op::Mov, src.snap_type);
+                                        mv.aux_id = sl.vreg_id;
+                                        mv.operands = {src.vreg_id};
+                                        copy.slots.push_back(sl);
+                                    }
+                                    const uint32_t cid = static_cast<uint32_t>(alloca_objs.size());
+                                    alloca_objs.push_back(std::move(copy));
+                                    ap = AllocaPtr{cid, 0, 0u, 0u, 0u};
+                                }
+                            }
                             const std::vector<ValueType> empty_rt{};
                             const std::vector<ValueType>& use_rt =
-                                (nid == linked_match->stitch_root) ? expected_rtypes : empty_rt;
+                                (nid == final_root_nid && !sret_node) ? expected_rtypes : empty_rt;
                             if (!inline_external_fn(*block_fn, sub_args, sub_tex, sub_samp, sub_isamp,
                                                     sub_agg_tex, sub_agg_samp, sub_agg_isamp,
                                                     sub_alloca, sub_fn_names, use_rt, &ev.lanes,
                                                     &ev.tex_slot, &ev.samp_slot, &ev.isamp_slot)) {
                                 return false;
                             }
+                            if (sret_node) {
+                                ev.has_alloca = true;
+                                ev.alloca_ptr = sret_ptr;
+                            }
+                            if (sn.early_return) {
+                                if (ev.lanes.empty()) {
+                                    if (out_error && out_error->empty()) {
+                                        *out_error = "stitch block '" + sn.func_name + "' is an early return without a value";
+                                    }
+                                    return false;
+                                }
+                                emit_early_return(ev.lanes[0]);
+                            }
                             memo[nid] = ev;
                             *out_ev = std::move(ev);
                             return true;
                         };
                         StitchEval root_ev{};
-                        if (eval_stitch(linked_match->stitch_root, 0u, &root_ev)) {
-                            linked_res = std::move(root_ev.lanes);
-                            linked_ret_tex = root_ev.tex_slot;
-                            linked_ret_samp = root_ev.samp_slot;
-                            linked_ret_isamp = root_ev.isamp_slot;
+                        if (!linked_match->stitch_roots.empty()) {
+                            for (uint32_t r : linked_match->stitch_roots) {
+                                StitchEval rev{};
+                                if (!eval_stitch(r, 0u, &rev)) {
+                                    return false;
+                                }
+                                root_ev = std::move(rev);
+                            }
+                        } else {
+                            if (!eval_stitch(linked_match->stitch_root, 0u, &root_ev)) {
+                                return false;
+                            }
                         }
+                        if (stitch_end_label != 0u) {
+                            Inst& el = emit_inst(Op::Label, ValueType::Void);
+                            el.aux_id = stitch_end_label;
+                        }
+                        linked_res = std::move(root_ev.lanes);
+                        linked_ret_tex = root_ev.tex_slot;
+                        linked_ret_samp = root_ev.samp_slot;
+                        linked_ret_isamp = root_ev.isamp_slot;
                     }
                     if (linked_ret_tex >= 0) texture_slot_of[bi.val_id] = static_cast<uint32_t>(linked_ret_tex);
                     if (linked_ret_samp >= 0) sampler_slot_of[bi.val_id] = static_cast<uint32_t>(linked_ret_samp);
@@ -7995,6 +9102,7 @@ bool lower_function_body(const ParsedAirModule& parsed_mod,
                             if (auto ait = alloca_ptrs.find(av); ait != alloca_ptrs.end()) {
                                 sub_ctx.arg_alloca_ptrs[ai] = ait->second;
                             }
+                            if (memory_ptrs.count(av)) sub_ctx.arg_memory_ptrs.insert(ai);
                             if (auto ibit = imageblock_ptrs.find(av); ibit != imageblock_ptrs.end()) {
                                 sub_ctx.arg_imageblock_ptrs[ai] = ibit->second;
                             }
@@ -8086,6 +9194,7 @@ bool lower_function_body(const ParsedAirModule& parsed_mod,
                         if (auto ait = alloca_ptrs.find(av); ait != alloca_ptrs.end()) {
                             sub_ctx.arg_alloca_ptrs[ai] = ait->second;
                         }
+                        if (memory_ptrs.count(av)) sub_ctx.arg_memory_ptrs.insert(ai);
                         if (auto ibit = imageblock_ptrs.find(av); ibit != imageblock_ptrs.end()) {
                             sub_ctx.arg_imageblock_ptrs[ai] = ibit->second;
                         }
@@ -9153,13 +10262,18 @@ bool lower_function_body(const ParsedAirModule& parsed_mod,
                     Inst& mf = emit_inst(Op::MemFence, ValueType::Void);
                     mf.subop = 2u; // texture/image fence
                 } else if ((cname.rfind("air.gather_texture_", 0) == 0 ||
-                            cname.rfind("air.gather_depth_", 0) == 0) &&
+                            cname.rfind("air.gather_depth_", 0) == 0 ||
+                            cname.rfind("air.gather_compare_depth_", 0) == 0) &&
                            bi.ops.size() >= 4u) {
                     // `air.gather_texture_2d`:       (tex[1], samp[2], uv[3], clamp[4], off[5], comp[6], ...)
                     // `air.gather_texture_2d_array`: (tex[1], samp[2], uv[3], slice[4], clamp[5], off[6], comp[7], ...)
                     // `air.gather_texture_cube`:     (tex[1], samp[2], uvw[3], comp[4], ...)
                     // `air.gather_depth_2d`:         (tex[1], samp[2], depth_mode[3], uv[4], clamp[5], off[6], ...)
-                    const bool is_depth = (cname.rfind("air.gather_depth_", 0) == 0);
+                    // `air.gather_compare_depth_2d`: (tex[1], samp[2], depth_mode[3], uv[4], [slice], ref, clamp, off, ...)
+                    const bool is_depth = (cname.rfind("air.gather_depth_", 0) == 0 ||
+                                           cname.rfind("air.gather_compare_depth_", 0) == 0);
+                    const bool is_cmp = (cname.rfind("air.gather_compare_depth_", 0) == 0 ||
+                                         (is_depth && cname.find("compare") != std::string::npos));
                     const bool is_arr = (cname.find("_array") != std::string::npos);
                     const bool is_cube = (cname.find("_cube") != std::string::npos);
                     const uint32_t tex_vid = static_cast<uint32_t>(bi.ops[1]);
@@ -9175,20 +10289,26 @@ bool lower_function_body(const ParsedAirModule& parsed_mod,
                             samp_slot = inline_sampler_slots[sgp.gvid];
                         }
                     }
-                    const size_t coord_idx = is_depth ? 4u : 3u;
-                    auto uv_l = (coord_idx < bi.ops.size())
-                                    ? get_lanes(static_cast<uint32_t>(bi.ops[coord_idx]))
+                    size_t idx = is_depth ? 4u : 3u;
+                    auto uv_l = (idx < bi.ops.size())
+                                    ? get_lanes(static_cast<uint32_t>(bi.ops[idx]))
                                     : std::vector<uint32_t>{};
+                    ++idx;
                     const size_t ncoords = is_cube ? 3u : 2u;
                     while (uv_l.size() < ncoords) uv_l.push_back(zero_const(ValueType::F32));
                     uint8_t tflags = kTexFlagNone;
                     if (is_arr) tflags |= kTexFlagArray;
                     if (is_cube) tflags |= kTexFlag3D;
-                    if (is_depth && cname.find("compare") != std::string::npos) tflags |= kTexFlagShadow;
+                    if (is_cmp) tflags |= kTexFlagShadow;
                     uint32_t slice_id = 0u;
-                    if (is_arr && coord_idx + 1u < bi.ops.size()) {
-                        const auto sl = get_lanes(static_cast<uint32_t>(bi.ops[coord_idx + 1u]));
+                    if (is_arr && idx < bi.ops.size()) {
+                        const auto sl = get_lanes(static_cast<uint32_t>(bi.ops[idx++]));
                         slice_id = sl.empty() ? zero_const(ValueType::U32) : sl[0];
+                    }
+                    uint32_t ref_id = 0u;
+                    if (is_cmp && idx < bi.ops.size()) {
+                        const auto rl = get_lanes(static_cast<uint32_t>(bi.ops[idx++]));
+                        ref_id = rl.empty() ? zero_const(ValueType::F32) : rl[0];
                     }
                     uint8_t comp = 0u;
                     if (!is_depth) {
@@ -9202,7 +10322,8 @@ bool lower_function_body(const ParsedAirModule& parsed_mod,
                     }
                     std::vector<uint32_t> off_l;
                     if (!is_cube) {
-                        const size_t off_idx = coord_idx + (is_arr ? 3u : 2u);
+                        // After [coord, slice?, ref?], next operands are (clamp, offset)
+                        const size_t off_idx = idx + 1u;
                         if (off_idx < bi.ops.size()) {
                             const uint32_t off_vid = static_cast<uint32_t>(bi.ops[off_idx]);
                             std::vector<uint64_t> off_ci;
@@ -9227,7 +10348,9 @@ bool lower_function_body(const ParsedAirModule& parsed_mod,
                     tx_ptr->comp = comp;
                     tx_ptr->tex_flags = tflags;
                     for (size_t k = 0u; k < ncoords; ++k) tx_ptr->operands.push_back(uv_l[k]);
+                    // Canonical order matching ir3_codegen.cpp: array slice FIRST, then shadow ref!
                     if (is_arr) tx_ptr->operands.push_back(slice_id);
+                    if (is_cmp) tx_ptr->operands.push_back(ref_id);
                     if ((tflags & kTexFlagOffset) != 0u) {
                         tx_ptr->operands.push_back(off_l[0]);
                         tx_ptr->operands.push_back(off_l[1]);
@@ -9391,10 +10514,12 @@ bool lower_function_body(const ParsedAirModule& parsed_mod,
                     tx_ptr->aux_slot = static_cast<uint8_t>(samp_slot);
                     tx_ptr->subop = is_1d ? 1u : static_cast<uint8_t>(ncoords);
                     tx_ptr->tex_flags = tflags;
-                    for (size_t k = 0u; k < ncoords; ++k) tx_ptr->operands.push_back(coord_l[k]);
-                    // Per snap_ir.hpp: shadow ref precedes array slice in SRC1!
-                    if ((tflags & kTexFlagShadow) != 0u) tx_ptr->operands.push_back(ref_id);
+                    const size_t push_coords = is_1d ? 1u : ncoords;
+                    for (size_t k = 0u; k < push_coords; ++k) tx_ptr->operands.push_back(coord_l[k]);
+                    // Canonical SnapIR operand order matching ir3_codegen.cpp:
+                    // [coords..., array_slice?, shadow_ref?, lod_or_bias?, grads..., offsets...]
                     if ((tflags & kTexFlagArray) != 0u) tx_ptr->operands.push_back(slice_id);
+                    if ((tflags & kTexFlagShadow) != 0u) tx_ptr->operands.push_back(ref_id);
                     if ((tflags & (kTexFlagLod | kTexFlagBias)) != 0u) {
                         tx_ptr->operands.push_back(lod_or_bias_id);
                     }
@@ -9438,9 +10563,33 @@ bool lower_function_body(const ParsedAirModule& parsed_mod,
                     const bool is_cube = (cname.find("_cube") != std::string::npos);
                     const uint32_t tex_vid = static_cast<uint32_t>(bi.ops[1]);
                     const uint32_t tex_slot = texture_slot_of.count(tex_vid) ? texture_slot_of[tex_vid] : 0u;
-                    // Real Apple AIR: read_depth_* has i32 depth_mode at ops[3], coords at ops[4];
-                    // all read_texture_* have (tex[1], samp[2], coords[3], ...).
-                    size_t idx = is_depth ? 4u : 3u;
+                    auto is_ptr_val = [&](uint32_t vid) -> bool {
+                        if (vid >= values.size()) return false;
+                        const uint32_t tid = values[vid].type_id;
+                        return tid < local_mod.types.size() &&
+                               local_mod.types[tid].kind == TypeDesc::Kind::Pointer;
+                    };
+                    auto is_vec_val = [&](uint32_t vid) -> bool {
+                        if (vid >= values.size()) return false;
+                        const uint32_t tid = values[vid].type_id;
+                        return tid < local_mod.types.size() &&
+                               local_mod.types[tid].kind == TypeDesc::Kind::Vector;
+                    };
+                    // AIR >=2.5 passes a `ptr addrspace(2)` read_sampler at ops[2] (plus an offset
+                    // operand before lod for 2D/2DArray/3D). Classic AIR <=2.4 (Metal 2.0, e.g. ZZZ)
+                    // omits BOTH the sampler pointer AND the offset operand:
+                    //   read_texture_2d_array(tex, <2 x i32> xy, i32 slice, i32 lod, i32 flags)
+                    //   read_texture_3d(tex, <3 x i32> xyz, i32 lod, i32 flags)
+                    //   read_texture_2d_ms(tex, <2 x i32> xy, i32 sample, i32 flags)
+                    //   read_texture_cube(tex, <2 x i32> xy, i32 face, i32 lod, i32 flags)
+                    const bool has_read_samp =
+                        bi.ops.size() >= 3u && is_ptr_val(static_cast<uint32_t>(bi.ops[2]));
+                    size_t idx = has_read_samp ? (is_depth ? 4u : 3u)
+                                               : ((is_depth && bi.ops.size() >= 4u &&
+                                                   !is_vec_val(static_cast<uint32_t>(bi.ops[2])) &&
+                                                   is_vec_val(static_cast<uint32_t>(bi.ops[3])))
+                                                      ? 3u
+                                                      : 2u);
                     auto coord_l = (idx < bi.ops.size())
                                        ? get_lanes(static_cast<uint32_t>(bi.ops[idx++]))
                                        : std::vector<uint32_t>{};
@@ -9461,8 +10610,9 @@ bool lower_function_body(const ParsedAirModule& parsed_mod,
                             sample_id = zero_const(ValueType::U32);
                         }
                     } else {
-                        // Add non-zero offset for 2D/2DArray/3D (1D and Cube have no offset arg before lod).
-                        if (!is_1d && !is_cube && idx < bi.ops.size()) {
+                        // AIR >=2.5 includes a texel offset vector before lod for 2D/2DArray/3D.
+                        // AIR <=2.4 (`!has_read_samp`) has no offset operand; next arg is lod directly.
+                        if (has_read_samp && !is_1d && !is_cube && idx < bi.ops.size()) {
                             const uint32_t off_vid = static_cast<uint32_t>(bi.ops[idx++]);
                             std::vector<uint64_t> off_ci;
                             const bool z_off = resolve_const_ints(off_vid, &off_ci) &&
@@ -9493,6 +10643,7 @@ bool lower_function_body(const ParsedAirModule& parsed_mod,
                     if (!is_ms) tflags |= kTexFlagLod;
                     const bool is_rw_load = !is_ms && !is_depth && (rw_texture_vids.count(tex_vid) != 0u);
                     const Op tx_op = is_rw_load ? Op::ImageLoadEx : Op::TexFetchEx;
+                    const uint32_t row_id = is_1d ? zero_const(ValueType::U32) : 0u;
                     const size_t tx_idx = out_fn->insts.size();
                     const uint32_t tx_id = emit_inst(tx_op, st).id;
                     auto* tx_ptr = &out_fn->insts[tx_idx];
@@ -9509,7 +10660,7 @@ bool lower_function_body(const ParsedAirModule& parsed_mod,
                     } else {
                         tx_ptr->subop = is_1d ? 1u : ((is_arr || is_3d || is_cube) ? 3u : 2u);
                         if (is_1d) {
-                            tx_ptr->operands = {coord_l[0], zero_const(ValueType::U32), lod_id};
+                            tx_ptr->operands = {coord_l[0], row_id, lod_id};
                         } else {
                             for (size_t k = 0u; k < ncoords; ++k) tx_ptr->operands.push_back(coord_l[k]);
                             if (is_arr || is_cube) tx_ptr->operands.push_back(slice_or_face_id);
@@ -9642,10 +10793,25 @@ bool lower_function_body(const ParsedAirModule& parsed_mod,
                              cname.rfind("air.read_texture_2d.", 0) == 0)) &&
                            bi.ops.size() >= 4u) {
                     const uint32_t tex_vid = static_cast<uint32_t>(bi.ops[1]);
-                    const uint32_t samp_vid = static_cast<uint32_t>(bi.ops[2]);
-                    std::vector<uint32_t> uv_l = get_lanes(static_cast<uint32_t>(bi.ops[3]));
                     const bool is_3d = cname.rfind("air.sample_texture_3d", 0) == 0;
                     const bool is_fetch = cname.rfind("air.read_texture_2d", 0) == 0;
+                    // AIR >=2.5 `air.read_texture_2d` passes `(tex[1], ptr samp[2], <2 x i32> xy[3],
+                    // <2 x i32> offset[4], i32 lod[5], i32 flags[6])`.
+                    // AIR <=2.4 (Metal 2.0, e.g. ZZZ) passes `(tex[1], <2 x i32> xy[2], i32 lod[3],
+                    // i32 flags[4])` with NO sampler pointer and NO offset operand!
+                    const bool fetch_has_samp =
+                        !is_fetch ||
+                        (bi.ops.size() >= 3u &&
+                         static_cast<uint32_t>(bi.ops[2]) < values.size() &&
+                         values[static_cast<uint32_t>(bi.ops[2])].type_id < local_mod.types.size() &&
+                         local_mod.types[values[static_cast<uint32_t>(bi.ops[2])].type_id].kind ==
+                             TypeDesc::Kind::Pointer);
+                    const uint32_t samp_vid = fetch_has_samp ? static_cast<uint32_t>(bi.ops[2]) : 0u;
+                    const size_t coord_op_idx = fetch_has_samp ? 3u : 2u;
+                    std::vector<uint32_t> uv_l =
+                        (coord_op_idx < bi.ops.size())
+                            ? get_lanes(static_cast<uint32_t>(bi.ops[coord_op_idx]))
+                            : std::vector<uint32_t>{};
                     const ValueType uv_zero_ty = is_fetch ? ValueType::U32 : ValueType::F32;
                     const size_t need_coords = is_3d ? 3u : 2u;
                     while (uv_l.size() < need_coords) {
@@ -9653,20 +10819,22 @@ bool lower_function_body(const ParsedAirModule& parsed_mod,
                     }
                     uint32_t tex_slot = texture_slot_of.count(tex_vid) ? texture_slot_of[tex_vid] : 0u;
                     uint32_t samp_slot = 0u;
-                    if (sampler_slot_of.count(samp_vid)) {
-                        samp_slot = sampler_slot_of[samp_vid];
-                    } else if (inline_sampler_slots.count(samp_vid)) {
-                        samp_slot = inline_sampler_slots[samp_vid];
-                    } else {
-                        GlobalPtr sgp{};
-                        if (resolve_global_ptr_const(local_mod, values, const_global_ptr, samp_vid, &sgp)) {
-                            if (auto isit = inline_sampler_slots.find(sgp.gvid);
-                                isit != inline_sampler_slots.end()) {
-                                samp_slot = isit->second;
+                    if (fetch_has_samp) {
+                        if (sampler_slot_of.count(samp_vid)) {
+                            samp_slot = sampler_slot_of[samp_vid];
+                        } else if (inline_sampler_slots.count(samp_vid)) {
+                            samp_slot = inline_sampler_slots[samp_vid];
+                        } else {
+                            GlobalPtr sgp{};
+                            if (resolve_global_ptr_const(local_mod, values, const_global_ptr, samp_vid, &sgp)) {
+                                if (auto isit = inline_sampler_slots.find(sgp.gvid);
+                                    isit != inline_sampler_slots.end()) {
+                                    samp_slot = isit->second;
+                                }
                             }
                         }
                     }
-                    if (is_fetch && bi.ops.size() >= 5u) {
+                    if (is_fetch && fetch_has_samp && bi.ops.size() >= 5u) {
                         const uint32_t off_vid = static_cast<uint32_t>(bi.ops[4]);
                         std::vector<uint64_t> off_ci;
                         const bool is_zero_off =
@@ -9761,8 +10929,9 @@ bool lower_function_body(const ParsedAirModule& parsed_mod,
                     bool use_lod_bias = false;
                     uint32_t lod_id = 0u;
                     if (is_fetch) {
-                        if (bi.ops.size() >= 6u) {
-                            const uint32_t fetch_lod_vid = static_cast<uint32_t>(bi.ops[5]);
+                        const size_t fetch_lod_idx = fetch_has_samp ? 5u : 3u;
+                        if (bi.ops.size() > fetch_lod_idx) {
+                            const uint32_t fetch_lod_vid = static_cast<uint32_t>(bi.ops[fetch_lod_idx]);
                             std::vector<uint64_t> fl_ci;
                             const bool is_zero_lod =
                                 resolve_const_ints(fetch_lod_vid, &fl_ci) &&
@@ -10510,6 +11679,12 @@ bool lower_function_body(const ParsedAirModule& parsed_mod,
                     }
                     out_fn->imageblock_bytes_per_sample = std::max<uint32_t>(
                         out_fn->imageblock_bytes_per_sample, static_cast<uint32_t>(val_l.size()) * elem_bytes);
+                } else if ((cname.rfind("air.map_screen_to_physical_coordinates", 0) == 0 ||
+                            cname.rfind("air.map_physical_to_screen_coordinates", 0) == 0) &&
+                           bi.ops.size() >= 2u) {
+                    // Rasterization rate maps render every zone at full rate (the runtime's maps are
+                    // the identity: physical size = screen size), so both directions return the point.
+                    val_lanes[bi.val_id] = get_lanes(static_cast<uint32_t>(bi.ops[1]));
                 } else if (cname == "air.simd_is_helper_thread" || cname == "air.quad_is_helper_thread") {
                     if (cname == "air.simd_is_helper_thread") out_fn->uses_simd_ops = true;
                     else out_fn->uses_quad_ops = true;
@@ -10561,16 +11736,22 @@ bool lower_function_body(const ParsedAirModule& parsed_mod,
                         std::vector<uint32_t> res(out_lanes);
                         for (uint32_t k = 0u; k < out_lanes; ++k) {
                             const uint32_t xk = (k < v0.size()) ? v0[k] : zero_const(st);
+                            uint32_t op1 = 0u, op2 = 0u;
+                            if (nargs == 2u) {
+                                op1 = !v1.empty() ? v1[0] : zero_const(ValueType::U32);
+                            } else if (nargs == 3u) {
+                                op1 = (k < v1.size()) ? v1[k] : (!v1.empty() ? v1.back() : zero_const(st));
+                                op2 = !v2.empty() ? v2[0] : zero_const(ValueType::U32);
+                            }
                             Inst& qi = emit_inst(Op::QuadOp, st == ValueType::Void ? ValueType::U32 : st);
                             qi.subop = static_cast<uint8_t>(qop);
                             qi.flag = is_signed_int;
                             qi.operands.push_back(xk);
                             if (nargs == 2u) {
-                                qi.operands.push_back(!v1.empty() ? v1[0] : zero_const(ValueType::U32));
+                                qi.operands.push_back(op1);
                             } else if (nargs == 3u) {
-                                const uint32_t fk = (k < v1.size()) ? v1[k] : (!v1.empty() ? v1.back() : zero_const(st));
-                                qi.operands.push_back(fk);
-                                qi.operands.push_back(!v2.empty() ? v2[0] : zero_const(ValueType::U32));
+                                qi.operands.push_back(op1);
+                                qi.operands.push_back(op2);
                             }
                             res[k] = qi.id;
                         }
@@ -10626,16 +11807,22 @@ bool lower_function_body(const ParsedAirModule& parsed_mod,
                         std::vector<uint32_t> res(out_lanes);
                         for (uint32_t k = 0u; k < out_lanes; ++k) {
                             const uint32_t xk = (k < v0.size()) ? v0[k] : zero_const(st);
+                            uint32_t op1 = 0u, op2 = 0u;
+                            if (nargs == 2u) {
+                                op1 = !v1.empty() ? v1[0] : zero_const(ValueType::U32);
+                            } else if (nargs == 3u) {
+                                op1 = (k < v1.size()) ? v1[k] : (!v1.empty() ? v1.back() : zero_const(st));
+                                op2 = !v2.empty() ? v2[0] : zero_const(ValueType::U32);
+                            }
                             Inst& si = emit_inst(Op::SimdOp, st == ValueType::Void ? ValueType::U32 : st);
                             si.subop = static_cast<uint8_t>(sop);
                             si.flag = is_signed_int;
                             si.operands.push_back(xk);
                             if (nargs == 2u) {
-                                si.operands.push_back(!v1.empty() ? v1[0] : zero_const(ValueType::U32));
+                                si.operands.push_back(op1);
                             } else if (nargs == 3u) {
-                                const uint32_t fk = (k < v1.size()) ? v1[k] : (!v1.empty() ? v1.back() : zero_const(st));
-                                si.operands.push_back(fk);
-                                si.operands.push_back(!v2.empty() ? v2[0] : zero_const(ValueType::U32));
+                                si.operands.push_back(op1);
+                                si.operands.push_back(op2);
                             }
                             res[k] = si.id;
                         }
@@ -11239,6 +12426,8 @@ bool lower_function_body(const ParsedAirModule& parsed_mod,
                     else if (cname.find("_xor_") != std::string::npos) aop = 0x1au;
                     const bool is_signed = (cname.find(".s.") != std::string::npos);
                     const ValueType aty = is_signed ? ValueType::I32 : ValueType::U32;
+                    const uint32_t data_id = !data_l.empty() ? data_l[0] : zero_const(aty);
+                    const uint32_t zero_pad = zero_const(aty);
                     Inst& ai = emit_inst(Op::AtomicImage, aty);
                     ai.slot = static_cast<uint8_t>(tex_slot);
                     ai.comp = aop;
@@ -11246,10 +12435,11 @@ bool lower_function_body(const ParsedAirModule& parsed_mod,
                     ai.tex_flags = static_cast<uint8_t>((is_arr ? kTexFlagArray : 0u) | (is_3d ? kTexFlag3D : 0u));
                     for (size_t k = 0u; k < ncoords; ++k) ai.operands.push_back(coord_l[k]);
                     if (is_arr) ai.operands.push_back(slice_id);
-                    ai.operands.push_back(!data_l.empty() ? data_l[0] : zero_const(aty));
+                    ai.operands.push_back(data_id);
+                    const uint32_t ai_id = ai.id;
                     const uint32_t out_lanes = std::max(1u, local_mod.flat_lanes(bi.type_id));
-                    std::vector<uint32_t> res(out_lanes, zero_const(aty));
-                    res[0] = ai.id;
+                    std::vector<uint32_t> res(out_lanes, zero_pad);
+                    res[0] = ai_id;
                     val_lanes[bi.val_id] = std::move(res);
                 } else if (cname.rfind("air.atomic.", 0) == 0 && bi.ops.size() >= 2u) {
                     // Lower `air.atomic.global.*` / `air.atomic.local.*` to native Adreno Cat6 loads/stores/atomics,
@@ -12350,14 +13540,20 @@ bool lower_function_body(const ParsedAirModule& parsed_mod,
 
                     const bool has_inst = (cname.find("instancing") != std::string::npos);
                     const bool has_tri = (cname.find("triangle_data") != std::string::npos);
+                    const bool accept_any_static =
+                        (cname.find("accept_any") != std::string::npos) ||
+                        (cname.find("any_hit") != std::string::npos);
 
                     // Compute HW `flags_and_mask = (ray_flags << 4) | ((cull_mask & 0xff) << 16) | 0xf`.
+                    // Parse `cull_mask` (if instancing) and optional `ray_flags` integer operand.
                     uint32_t cull_mask_id = make_u32_const(0xffu);
+                    size_t next_opt_op = 6u;
                     if (has_inst && bi.ops.size() > 6u) {
                         const uint32_t m_vid = static_cast<uint32_t>(bi.ops[6]);
                         const TypeDesc* m_td =
                             (m_vid < values.size()) ? local_mod.get_type(values[m_vid].type_id) : nullptr;
                         if (m_td && m_td->kind == TypeDesc::Kind::Integer) {
+                            next_opt_op = 7u;
                             const auto ml = get_lanes(m_vid);
                             if (!ml.empty()) {
                                 const uint32_t m255 = make_u32_const(0xffu);
@@ -12373,15 +13569,157 @@ bool lower_function_body(const ParsedAirModule& parsed_mod,
                             }
                         }
                     }
+                    uint32_t ray_flags_id = zero_const(ValueType::U32);
+                    uint32_t accept_any_dyn_id = 0u;
+                    uint32_t ift_ptr = 0u;
+                    for (size_t oi = next_opt_op; oi < bi.ops.size(); ++oi) {
+                        const uint32_t o_vid = static_cast<uint32_t>(bi.ops[oi]);
+                        if (ift_ptr == 0u && ift_slot_of.count(o_vid)) {
+                            const auto il = get_lanes(o_vid);
+                            if (!il.empty()) ift_ptr = il[0];
+                        }
+                    }
+                    const bool is_real_apple_air = (bi.ops.size() >= 18u);
+                    if (is_real_apple_air) {
+                        // Real Apple Metal AIR @air.intersect.* passes (..., i64 time,
+                        // winding, tri_cull, i32, op_cull, force_op, geom_mask, ..., i1 accept_any).
+                        auto read_u32_op = [&](size_t oi) -> uint32_t {
+                            if (oi >= bi.ops.size()) return 0u;
+                            const uint32_t vid = static_cast<uint32_t>(bi.ops[oi]);
+                            const TypeDesc* td =
+                                (vid < values.size()) ? local_mod.get_type(values[vid].type_id) : nullptr;
+                            if (!td || td->kind != TypeDesc::Kind::Integer) return 0u;
+                            const auto vl = get_lanes(vid);
+                            if (vl.empty()) return 0u;
+                            uint32_t v32 = vl[0];
+                            if (is_half_type(local_mod.scalar_snap_type(values[vid].type_id))) {
+                                Inst& ze = emit_inst(Op::ZExt, ValueType::U32);
+                                ze.operands = {v32};
+                                v32 = ze.id;
+                            }
+                            return v32;
+                        };
+                        auto emit_eq_sel_flag = [&](uint32_t val_id, uint32_t match_v,
+                                                    uint32_t flag_bit, uint32_t cur_flags) -> uint32_t {
+                            const uint32_t mc = make_u32_const(match_v);
+                            const uint32_t fb = make_u32_const(flag_bit);
+                            Inst& eq = emit_inst(Op::ICmp, ValueType::U32);
+                            eq.comp = static_cast<uint8_t>(CmpPred::Eq);
+                            eq.flag = true;
+                            eq.operands = {val_id, mc};
+                            const uint32_t hit = eq.id;
+                            // Before the select: emitting it grows fn.insts, and `sel` would dangle.
+                            const uint32_t none = zero_const(ValueType::U32);
+                            Inst& sel = emit_inst(Op::Select, ValueType::U32);
+                            sel.operands = {hit, fb, none};
+                            const uint32_t add_b = sel.id;
+                            Inst& bo = emit_inst(Op::BitOr, ValueType::U32);
+                            bo.operands = {cur_flags, add_b};
+                            return bo.id;
+                        };
+                        // The options are the run of i32 operands after the ray time, the last i64.
+                        // Motion, multi-level instancing, intersection function buffers and user data
+                        // each add operands before it, so its position is found, not assumed.
+                        const auto int_width = [&](size_t oi) -> uint32_t {
+                            const uint32_t vid = static_cast<uint32_t>(bi.ops[oi]);
+                            const TypeDesc* td =
+                                (vid < values.size()) ? local_mod.get_type(values[vid].type_id) : nullptr;
+                            return (td && td->kind == TypeDesc::Kind::Integer)
+                                       ? scalar_bit_width(local_mod, values[vid].type_id)
+                                       : 0u;
+                        };
+                        size_t base_opt = 0u;
+                        for (size_t oi = 6u; oi < bi.ops.size(); ++oi) {
+                            if (int_width(oi) == 64u) base_opt = oi;
+                        }
+                        while (base_opt != 0u && base_opt < bi.ops.size() && int_width(base_opt) != 32u) {
+                            ++base_opt;
+                        }
+                        bool options_found = base_opt != 0u && base_opt + 5u < bi.ops.size();
+                        for (size_t k = 0u; options_found && k <= 5u; ++k) {
+                            options_found = int_width(base_opt + k) == 32u;
+                        }
+                        if (!options_found) {
+                            out_fn->has_unlowered_intrinsic = true;
+                            out_fn->unlowered_callees.push_back(cname + " (operand layout)");
+                        } else {
+                            const uint32_t tri_cull = read_u32_op(base_opt + 1u);
+                            const uint32_t op_cull = read_u32_op(base_opt + 3u);
+                            const uint32_t force_op = read_u32_op(base_opt + 4u);
+                            const uint32_t geom_mask = read_u32_op(base_opt + 5u);
+                            // tri_cull: 1=front -> 0x20, 2=back -> 0x10
+                            ray_flags_id = emit_eq_sel_flag(tri_cull, 1u, 0x20u, ray_flags_id);
+                            ray_flags_id = emit_eq_sel_flag(tri_cull, 2u, 0x10u, ray_flags_id);
+                            // op_cull: 1=opaque -> 0x40, 2=non_opaque -> 0x80
+                            ray_flags_id = emit_eq_sel_flag(op_cull, 1u, 0x40u, ray_flags_id);
+                            ray_flags_id = emit_eq_sel_flag(op_cull, 2u, 0x80u, ray_flags_id);
+                            // force_op: 1=opaque -> 0x01, 2=non_opaque -> 0x02
+                            ray_flags_id = emit_eq_sel_flag(force_op, 1u, 0x01u, ray_flags_id);
+                            ray_flags_id = emit_eq_sel_flag(force_op, 2u, 0x02u, ray_flags_id);
+                            // geom_mask: 1=tri_only (skip AABB 0x200), 2=bbox_only (skip tri 0x100)
+                            ray_flags_id = emit_eq_sel_flag(geom_mask, 1u, 0x200u, ray_flags_id);
+                            ray_flags_id = emit_eq_sel_flag(geom_mask, 2u, 0x100u, ray_flags_id);
+                        }
+                        // accept_any is the last i1; intersection function buffers put i32s after it.
+                        size_t a_op = bi.ops.size() - 1u;
+                        while (a_op > 6u && int_width(a_op) != 1u) --a_op;
+                        const uint32_t a_vid = static_cast<uint32_t>(bi.ops[a_op]);
+                        const TypeDesc* a_td =
+                            (a_vid < values.size()) ? local_mod.get_type(values[a_vid].type_id) : nullptr;
+                        if (a_td && a_td->kind == TypeDesc::Kind::Integer) {
+                            const auto al = get_lanes(a_vid);
+                            if (!al.empty()) {
+                                uint32_t a32 = al[0];
+                                if (is_half_type(local_mod.scalar_snap_type(values[a_vid].type_id))) {
+                                    Inst& ze = emit_inst(Op::ZExt, ValueType::U32);
+                                    ze.operands = {a32};
+                                    a32 = ze.id;
+                                }
+                                const uint32_t one_m = make_u32_const(1u);
+                                Inst& an = emit_inst(Op::BitAnd, ValueType::U32);
+                                an.operands = {a32, one_m};
+                                accept_any_dyn_id = an.id;
+                            }
+                        }
+                    } else {
+                        for (size_t oi = next_opt_op; oi < bi.ops.size(); ++oi) {
+                            const uint32_t f_vid = static_cast<uint32_t>(bi.ops[oi]);
+                            const TypeDesc* f_td =
+                                (f_vid < values.size()) ? local_mod.get_type(values[f_vid].type_id) : nullptr;
+                            if (f_td && f_td->kind == TypeDesc::Kind::Integer) {
+                                const auto fl = get_lanes(f_vid);
+                                if (!fl.empty()) {
+                                    const uint32_t fmask = make_u32_const(0xfffu);
+                                    uint32_t f32 = fl[0];
+                                    if (is_half_type(local_mod.scalar_snap_type(values[f_vid].type_id))) {
+                                        Inst& ze = emit_inst(Op::ZExt, ValueType::U32);
+                                        ze.operands = {f32};
+                                        f32 = ze.id;
+                                    }
+                                    Inst& an = emit_inst(Op::BitAnd, ValueType::U32);
+                                    an.operands = {f32, fmask};
+                                    ray_flags_id = an.id;
+                                }
+                                break;
+                            }
+                        }
+                    }
                     uint32_t flags_mask_id = 0u;
                     {
+                        const uint32_t c4 = make_u32_const(4u);
                         const uint32_t c16 = make_u32_const(16u);
                         const uint32_t c0f = make_u32_const(0xfu);
+                        Inst& rsh_i = emit_inst(Op::Shl, ValueType::U32);
+                        rsh_i.operands = {ray_flags_id, c4};
+                        const uint32_t rsh = rsh_i.id;
                         Inst& sh = emit_inst(Op::Shl, ValueType::U32);
                         sh.operands = {cull_mask_id, c16};
                         const uint32_t msh = sh.id;
+                        Inst& bo0 = emit_inst(Op::BitOr, ValueType::U32);
+                        bo0.operands = {msh, rsh};
+                        const uint32_t mr = bo0.id;
                         Inst& bo = emit_inst(Op::BitOr, ValueType::U32);
-                        bo.operands = {msh, c0f};
+                        bo.operands = {mr, c0f};
                         flags_mask_id = bo.id;
                     }
 
@@ -12508,21 +13846,25 @@ bool lower_function_body(const ParsedAirModule& parsed_mod,
                         init_vreg(stk_vr[s], ValueType::U32, zero_u);
                     }
                     const uint32_t sp_vr = next_id++;
+                    const uint32_t stk_overflow_vr = next_id++;
                     const uint32_t iter_vr = next_id++;
                     const uint32_t push_k_vr = next_id++;
                     const uint32_t cur_bvh_vr = next_id++;
                     const uint32_t cur_iidx_vr = next_id++;
                     const uint32_t cur_uiid_vr = next_id++;
+                    const uint32_t cur_ift_off_vr = next_id++;
                     const uint32_t in_blas_vr = next_id++;
                     const uint32_t tlas_mark_vr = next_id++;
                     std::array<uint32_t, 3> ro_vr = {next_id++, next_id++, next_id++};
                     std::array<uint32_t, 3> rd_vr = {next_id++, next_id++, next_id++};
                     init_vreg(sp_vr, ValueType::U32, one_u); // root node 0 pre-pushed in stk_vr[0]
+                    init_vreg(stk_overflow_vr, ValueType::U32, zero_u); // tracks pushes dropped at kHwStkCap
                     init_vreg(iter_vr, ValueType::U32, zero_u);
                     init_vreg(push_k_vr, ValueType::U32, zero_u);
                     init_vreg(cur_bvh_vr, ValueType::Ptr64, top_hw_bvh_va);
                     init_vreg(cur_iidx_vr, ValueType::U32, zero_u);
                     init_vreg(cur_uiid_vr, ValueType::U32, zero_u);
+                    init_vreg(cur_ift_off_vr, ValueType::U32, zero_u);
                     init_vreg(in_blas_vr, ValueType::U32, zero_u);
                     init_vreg(tlas_mark_vr, ValueType::U32, zero_u);
                     for (uint32_t k = 0u; k < 3u; ++k) {
@@ -12537,10 +13879,26 @@ bool lower_function_body(const ParsedAirModule& parsed_mod,
                         lt.operands = {sp_vr, ccap};
                         const uint32_t room = lt.id;
                         uint32_t push_ok = room;
+                        uint32_t want_full = 0u;
+                        {
+                            Inst& ge = emit_inst(Op::ICmp, ValueType::U32);
+                            ge.comp = static_cast<uint8_t>(CmpPred::Ge);
+                            ge.flag = true;
+                            ge.operands = {sp_vr, ccap};
+                            want_full = ge.id;
+                        }
                         if (cond_id != 0u) {
                             Inst& ok_i = emit_inst(Op::BitAnd, ValueType::U32);
                             ok_i.operands = {cond_id, room};
                             push_ok = ok_i.id;
+                            Inst& ov_i = emit_inst(Op::BitAnd, ValueType::U32);
+                            ov_i.operands = {cond_id, want_full};
+                            want_full = ov_i.id;
+                        }
+                        {
+                            Inst& ov_or = emit_inst(Op::BitOr, ValueType::U32);
+                            ov_or.operands = {stk_overflow_vr, want_full};
+                            init_vreg(stk_overflow_vr, ValueType::U32, ov_or.id);
                         }
                         for (uint32_t s = 0u; s < kHwStkCap; ++s) {
                             const uint32_t sc = make_u32_const(s);
@@ -12634,6 +13992,7 @@ bool lower_function_body(const ParsedAirModule& parsed_mod,
                         };
                         cond_restore(cur_bvh_vr, ValueType::Ptr64, top_hw_bvh_va);
                         cond_restore(in_blas_vr, ValueType::U32, zero_u);
+                        cond_restore(cur_ift_off_vr, ValueType::U32, zero_u);
                         for (uint32_t k = 0u; k < 3u; ++k) {
                             cond_restore(ro_vr[k], ValueType::F32, orig_l[k]);
                             cond_restore(rd_vr[k], ValueType::F32, dir_l[k]);
@@ -12893,6 +14252,440 @@ bool lower_function_body(const ParsedAirModule& parsed_mod,
                             eq.operands = {bf, zero_u};
                             ff_b = eq.id;
                         }
+                        // Stage 4b: NonOpaque (bit 10) / AABB (bit 11) IntersectionFunctionTable dispatch.
+                        // Fast path (opaque triangles or no linked intersection functions) incurs zero overhead.
+                        if (ift_ptr != 0u && !opts.linked_functions.empty() &&
+                            opts.enable_helper_inline && (!inline_ctx || inline_ctx->depth < 6u)) {
+                            const uint32_t hit_t_vr = next_id++;
+                            const uint32_t closer_vr = next_id++;
+                            init_vreg(hit_t_vr, ValueType::F32, hit_t);
+                            init_vreg(closer_vr, ValueType::U32, closer);
+                            const uint32_t rt_ift_check_lbl = next_tramp_label++;
+                            const uint32_t rt_ift_done_lbl = next_tramp_label++;
+                            uint32_t is_aabb_flag = zero_u;
+                            uint32_t need_ift = zero_u;
+                            {
+                                const uint32_t aabb_m = make_u32_const(1u << 11);
+                                Inst& aa = emit_inst(Op::BitAnd, ValueType::U32);
+                                aa.operands = {status_v, aabb_m};
+                                const uint32_t a_raw = aa.id;
+                                Inst& ane = emit_inst(Op::ICmp, ValueType::U32);
+                                ane.comp = static_cast<uint8_t>(CmpPred::Ne);
+                                ane.flag = true;
+                                ane.operands = {a_raw, zero_u};
+                                is_aabb_flag = ane.id;
+
+                                const uint32_t nonop_m = make_u32_const((1u << 10) | (1u << 11));
+                                Inst& na = emit_inst(Op::BitAnd, ValueType::U32);
+                                na.operands = {status_v, nonop_m};
+                                const uint32_t n_raw = na.id;
+                                Inst& nne = emit_inst(Op::ICmp, ValueType::U32);
+                                nne.comp = static_cast<uint8_t>(CmpPred::Ne);
+                                nne.flag = true;
+                                nne.operands = {n_raw, zero_u};
+                                need_ift = nne.id;
+
+                                Inst& cbr = emit_inst(Op::CondBranch, ValueType::Void);
+                                cbr.operands = {need_ift};
+                                cbr.param_index = rt_ift_check_lbl;
+                                cbr.aux_id = rt_ift_done_lbl;
+                            }
+                            {
+                                Inst& cl = emit_inst(Op::Label, ValueType::Void);
+                                cl.aux_id = rt_ift_check_lbl;
+                            }
+                            // Load IFT entry func_id at `ift_ptr + 512 + (geom_id + cur_ift_off_vr) * 4`.
+                            const uint32_t tbl_cnt = load_hdr(ift_ptr, 0, ValueType::U32);
+                            uint32_t ift_idx = zero_u;
+                            {
+                                Inst& ad = emit_inst(Op::IAdd, ValueType::U32);
+                                ad.operands = {geom_id, cur_ift_off_vr};
+                                ift_idx = ad.id;
+                            }
+                            uint32_t in_tbl = zero_u;
+                            {
+                                Inst& lt = emit_inst(Op::ICmp, ValueType::U32);
+                                lt.comp = static_cast<uint8_t>(CmpPred::Lt);
+                                lt.flag = true;
+                                lt.operands = {ift_idx, tbl_cnt};
+                                in_tbl = lt.id;
+                            }
+                            uint32_t fn_id_v = zero_u;
+                            {
+                                const uint32_t c_zero = zero_u;
+                                Inst& safe_i = emit_inst(Op::Select, ValueType::U32);
+                                safe_i.operands = {in_tbl, ift_idx, c_zero};
+                                const uint32_t si = safe_i.id;
+                                const uint32_t c4 = make_u32_const(4u);
+                                Inst& ml = emit_inst(Op::IMul, ValueType::U32);
+                                ml.operands = {si, c4};
+                                const uint32_t off4 = ml.id;
+                                Inst& pa0 = emit_inst(Op::PtrAddImm, ValueType::Ptr64);
+                                pa0.operands = {ift_ptr};
+                                pa0.offset_bytes = 512;
+                                const uint32_t base_p = pa0.id;
+                                Inst& pa1 = emit_inst(Op::PtrAdd, ValueType::Ptr64);
+                                pa1.operands = {base_p, off4};
+                                const uint32_t raw_fn = load_hdr(pa1.id, 0, ValueType::U32);
+                                Inst& sel_fn = emit_inst(Op::Select, ValueType::U32);
+                                sel_fn.operands = {in_tbl, raw_fn, c_zero};
+                                fn_id_v = sel_fn.id;
+                            }
+                            // Default AABB miss if no IFT entry matches (NonOpaque triangles keep closer).
+                            // Preserve raw closer for opaque AABB sentinel before defaulting AABB to miss.
+                            const uint32_t closer_orig_v = closer;
+                            {
+                                Inst& not_aabb = emit_inst(Op::ICmp, ValueType::U32);
+                                not_aabb.comp = static_cast<uint8_t>(CmpPred::Eq);
+                                not_aabb.flag = true;
+                                not_aabb.operands = {is_aabb_flag, zero_u};
+                                const uint32_t def_keep = not_aabb.id;
+                                Inst& cl_cur = emit_inst(Op::Mov, ValueType::U32);
+                                cl_cur.operands = {closer_vr};
+                                const uint32_t cc = cl_cur.id;
+                                Inst& upd = emit_inst(Op::BitAnd, ValueType::U32);
+                                upd.operands = {cc, def_keep};
+                                init_vreg(closer_vr, ValueType::U32, upd.id);
+                            }
+                            // Handle opaque triangle (0xfffffffeu) and opaque bounding-box (0xfffffffdu) sentinels.
+                            {
+                                const uint32_t op_tri_lbl = next_tramp_label++;
+                                const uint32_t chk_op_aabb_lbl = next_tramp_label++;
+                                const uint32_t op_aabb_lbl = next_tramp_label++;
+                                const uint32_t after_sentinels_lbl = next_tramp_label++;
+
+                                const uint32_t c_op_tri = make_u32_const(0xfffffffeu);
+                                Inst& eq_ot = emit_inst(Op::ICmp, ValueType::U32);
+                                eq_ot.comp = static_cast<uint8_t>(CmpPred::Eq);
+                                eq_ot.flag = true;
+                                eq_ot.operands = {fn_id_v, c_op_tri};
+                                const uint32_t is_op_tri = eq_ot.id;
+                                Inst& cbr_ot = emit_inst(Op::CondBranch, ValueType::Void);
+                                cbr_ot.operands = {is_op_tri};
+                                cbr_ot.param_index = op_tri_lbl;
+                                cbr_ot.aux_id = chk_op_aabb_lbl;
+
+                                Inst& l_ot = emit_inst(Op::Label, ValueType::Void);
+                                l_ot.aux_id = op_tri_lbl;
+                                {
+                                    Inst& not_ab = emit_inst(Op::ICmp, ValueType::U32);
+                                    not_ab.comp = static_cast<uint8_t>(CmpPred::Eq);
+                                    not_ab.flag = true;
+                                    not_ab.operands = {is_aabb_flag, zero_u};
+                                    const uint32_t nb = not_ab.id;
+                                    Inst& keep_t = emit_inst(Op::BitAnd, ValueType::U32);
+                                    keep_t.operands = {closer_orig_v, nb};
+                                    init_vreg(closer_vr, ValueType::U32, keep_t.id);
+                                }
+                                Inst& br_ot = emit_inst(Op::Branch, ValueType::Void);
+                                br_ot.aux_id = rt_ift_done_lbl;
+
+                                Inst& l_ca = emit_inst(Op::Label, ValueType::Void);
+                                l_ca.aux_id = chk_op_aabb_lbl;
+                                const uint32_t c_op_aabb = make_u32_const(0xfffffffdu);
+                                Inst& eq_oa = emit_inst(Op::ICmp, ValueType::U32);
+                                eq_oa.comp = static_cast<uint8_t>(CmpPred::Eq);
+                                eq_oa.flag = true;
+                                eq_oa.operands = {fn_id_v, c_op_aabb};
+                                const uint32_t is_op_aabb = eq_oa.id;
+                                Inst& cbr_oa = emit_inst(Op::CondBranch, ValueType::Void);
+                                cbr_oa.operands = {is_op_aabb};
+                                cbr_oa.param_index = op_aabb_lbl;
+                                cbr_oa.aux_id = after_sentinels_lbl;
+
+                                Inst& l_oa = emit_inst(Op::Label, ValueType::Void);
+                                l_oa.aux_id = op_aabb_lbl;
+                                init_vreg(closer_vr, ValueType::U32, closer_orig_v);
+                                Inst& br_oa = emit_inst(Op::Branch, ValueType::Void);
+                                br_oa.aux_id = rt_ift_done_lbl;
+
+                                Inst& l_as = emit_inst(Op::Label, ValueType::Void);
+                                l_as.aux_id = after_sentinels_lbl;
+                            }
+                            const size_t n_cases = std::min<size_t>(opts.linked_functions.size(), 16u);
+                            for (size_t ci = 0u; ci < n_cases; ++ci) {
+                                const LinkedAirFunction& target_lf = opts.linked_functions[ci];
+                                if (!target_lf.bitcode_data || target_lf.bitcode_size < 4u) continue;
+                                auto callee_parsed = get_or_parse_air_module(
+                                    target_lf.bitcode_data, target_lf.bitcode_size, out_error);
+                                if (!callee_parsed) continue;
+                                const BcFuncDecl* callee_decl = nullptr;
+                                const std::vector<BitstreamParser::Entry>* callee_body = nullptr;
+                                if (!target_lf.entry_name.empty()) {
+                                    auto cit = callee_parsed->defined_funcs.find(target_lf.entry_name);
+                                    if (cit != callee_parsed->defined_funcs.end()) {
+                                        callee_decl = cit->second.first;
+                                        callee_body = cit->second.second;
+                                    }
+                                }
+                                if (!callee_decl) {
+                                    for (const auto& [fn_name, pair_val] : callee_parsed->defined_funcs) {
+                                        if (fn_name.rfind("_GLOBAL__sub_I_", 0) != 0 &&
+                                            fn_name.find("_stitching_traits") == std::string::npos) {
+                                            callee_decl = pair_val.first;
+                                            callee_body = pair_val.second;
+                                            break;
+                                        }
+                                    }
+                                }
+                                if (!callee_decl || !callee_body) continue;
+
+                                const uint32_t case_lbl = next_tramp_label++;
+                                const uint32_t next_lbl =
+                                    (ci + 1u < n_cases) ? next_tramp_label++ : rt_ift_done_lbl;
+                                const uint32_t match_id = make_u32_const(
+                                    target_lf.handle_id ? target_lf.handle_id
+                                                        : static_cast<uint32_t>(ci + 1u));
+                                uint32_t eq_id = 0u;
+                                {
+                                    Inst& eq = emit_inst(Op::ICmp, ValueType::U32);
+                                    eq.comp = static_cast<uint8_t>(CmpPred::Eq);
+                                    eq.flag = true;
+                                    eq.operands = {fn_id_v, match_id};
+                                    eq_id = eq.id;
+                                }
+                                {
+                                    Inst& cbr = emit_inst(Op::CondBranch, ValueType::Void);
+                                    cbr.operands = {eq_id};
+                                    cbr.param_index = case_lbl;
+                                    cbr.aux_id = next_lbl;
+                                }
+                                {
+                                    Inst& lbl = emit_inst(Op::Label, ValueType::Void);
+                                    lbl.aux_id = case_lbl;
+                                }
+                                // Prepare return slots and inspect callee `!air.intersection` metadata.
+                                const TypeDesc* callee_ft =
+                                    callee_parsed->mod.get_type(callee_decl->func_type_id);
+                                if (callee_ft && callee_ft->kind == TypeDesc::Kind::Pointer) {
+                                    callee_ft = callee_parsed->mod.get_type(callee_ft->pointee_or_elem);
+                                }
+                                // A function type keeps its return type in members[0] (the parameters
+                                // follow); pointee_or_elem is not set for it. Taking the latter gave every
+                                // intersection function a single return lane, which dropped the distance
+                                // of a bounding-box function returning {accept, distance}.
+                                const std::vector<ValueType> rtypes_if =
+                                    (callee_ft && callee_ft->kind == TypeDesc::Kind::Function &&
+                                     !callee_ft->members.empty())
+                                        ? callee_parsed->mod.flat_lane_types(callee_ft->members[0])
+                                        : std::vector<ValueType>{};
+                                std::vector<uint32_t> ret_slots(rtypes_if.size(), 0u);
+                                for (size_t l = 0u; l < rtypes_if.size(); ++l) {
+                                    ret_slots[l] = next_id++;
+                                    init_vreg(ret_slots[l], rtypes_if[l], zero_const(rtypes_if[l]));
+                                }
+
+                                bool has_ift_md = false;
+                                size_t accept_lane = 0u;
+                                size_t dist_lane =
+                                    (rtypes_if.size() >= 2u && rtypes_if[1] == ValueType::F32) ? 1u : SIZE_MAX;
+                                std::unordered_map<uint32_t, std::vector<std::string>> ift_arg_tags;
+                                std::unordered_map<uint32_t, uint32_t> ift_arg_loc;
+                                if (auto mdit = callee_parsed->mod.named_md.find("air.intersection");
+                                    mdit != callee_parsed->mod.named_md.end()) {
+                                    for (uint32_t entry_idx : mdit->second) {
+                                        if (entry_idx >= callee_parsed->mod.md_items.size()) continue;
+                                        const auto eops = decode_air_node_ops(
+                                            callee_parsed->mod, callee_parsed->mod.md_items[entry_idx]);
+                                        if (eops.empty() || eops[0] >= callee_parsed->mod.md_items.size()) continue;
+                                        const auto& fn_ref = callee_parsed->mod.md_items[eops[0]];
+                                        if (fn_ref.kind != MdItem::Kind::Value ||
+                                            fn_ref.val_id >= callee_parsed->mod.module_values.size()) continue;
+                                        const auto& mv = callee_parsed->mod.module_values[fn_ref.val_id];
+                                        if (mv.kind != BcModule::ValKind::Function ||
+                                            mv.index >= callee_parsed->mod.functions.size() ||
+                                            callee_parsed->mod.functions[mv.index].name != callee_decl->name) {
+                                            continue;
+                                        }
+                                        has_ift_md = true;
+                                        if (eops.size() >= 2u && eops[1] < callee_parsed->mod.md_items.size()) {
+                                            const auto out_nodes = decode_air_node_ops(
+                                                callee_parsed->mod, callee_parsed->mod.md_items[eops[1]]);
+                                            bool found_dist = false;
+                                            for (size_t oi = 0u; oi < out_nodes.size(); ++oi) {
+                                                const auto toks = md_node_tokens(callee_parsed->mod, out_nodes[oi]);
+                                                for (const auto& t : toks) {
+                                                    if (t == "air.accept_intersection") accept_lane = oi;
+                                                    else if (t == "air.distance") {
+                                                        dist_lane = oi;
+                                                        found_dist = true;
+                                                    }
+                                                }
+                                            }
+                                            if (!found_dist) dist_lane = SIZE_MAX;
+                                        }
+                                        if (eops.size() >= 3u && eops[2] < callee_parsed->mod.md_items.size()) {
+                                            for (uint32_t ai_md : decode_air_node_ops(
+                                                     callee_parsed->mod, callee_parsed->mod.md_items[eops[2]])) {
+                                                const auto sub = decode_air_node_ops(
+                                                    callee_parsed->mod, callee_parsed->mod.md_items[ai_md]);
+                                                if (sub.empty()) continue;
+                                                const OptU32 arg_no = md_item_u32(callee_parsed->mod, sub[0]);
+                                                if (!arg_no.has) continue;
+                                                ift_arg_tags[arg_no.val] = md_node_tokens(callee_parsed->mod, ai_md);
+                                                for (size_t k = 0u; k + 1u < sub.size(); ++k) {
+                                                    if (sub[k] < callee_parsed->mod.md_items.size() &&
+                                                        callee_parsed->mod.md_items[sub[k]].kind == MdItem::Kind::String &&
+                                                        callee_parsed->mod.md_items[sub[k]].str == "air.location_index") {
+                                                        const OptU32 loc = md_item_u32(callee_parsed->mod, sub[k + 1u]);
+                                                        if (loc.has) ift_arg_loc[arg_no.val] = loc.val;
+                                                    }
+                                                }
+                                            }
+                                        }
+                                        break;
+                                    }
+                                }
+
+                                BitcodeAirOptions callee_opts{};
+                                callee_opts.function_constants = target_lf.function_constants;
+                                callee_opts.enable_helper_inline = opts.enable_helper_inline;
+                                callee_opts.linked_functions = opts.linked_functions;
+                                StaticGlobalState custom_cg{};
+                                const StaticGlobalState& callee_globals =
+                                    callee_opts.function_constants.empty()
+                                        ? callee_parsed->get_default_static_globals()
+                                        : (custom_cg = evaluate_static_initializers(
+                                               callee_parsed->mod, callee_parsed->function_bodies,
+                                               callee_opts, &callee_parsed->base_global_mem,
+                                               callee_parsed.get()));
+                                InlineCallContext sub_ctx{};
+                                sub_ctx.next_id = &next_id;
+                                sub_ctx.next_label = &next_tramp_label;
+                                sub_ctx.depth = inline_ctx ? (inline_ctx->depth + 1u) : 1u;
+                                const uint32_t after_case_lbl = next_tramp_label++;
+                                sub_ctx.after_call_label = after_case_lbl;
+                                sub_ctx.next_samp_slot = next_samp_slot;
+                                sub_ctx.next_samp_slot_ptr =
+                                    (inline_ctx && inline_ctx->next_samp_slot_ptr)
+                                        ? inline_ctx->next_samp_slot_ptr
+                                        : &next_samp_slot;
+                                sub_ctx.is_cross_module = true;
+                                sub_ctx.alloca_objs = &alloca_objs;
+                                sub_ctx.slice_write_loops = &slice_write_loops;
+                                sub_ctx.active_inline_stack = &active_inline_stack;
+                                sub_ctx.ret_slots = ret_slots;
+                                sub_ctx.ret_slot_types = rtypes_if;
+                                if (has_ift_md && callee_ft && callee_ft->kind == TypeDesc::Kind::Function &&
+                                    callee_ft->members.size() > 1u) {
+                                    const size_t n_params = callee_ft->members.size() - 1u;
+                                    sub_ctx.arg_lanes.reserve(n_params);
+                                    const size_t payload_op = has_inst ? 8u : 7u;
+                                    for (size_t pi = 0u; pi < n_params; ++pi) {
+                                        const auto& tags = ift_arg_tags[static_cast<uint32_t>(pi)];
+                                        auto has_t = [&](const char* t) {
+                                            return std::find(tags.begin(), tags.end(), t) != tags.end();
+                                        };
+                                        if (has_t("air.origin")) {
+                                            sub_ctx.arg_lanes.push_back({ro_vr[0], ro_vr[1], ro_vr[2]});
+                                        } else if (has_t("air.direction")) {
+                                            sub_ctx.arg_lanes.push_back({rd_vr[0], rd_vr[1], rd_vr[2]});
+                                        } else if (has_t("air.min_distance")) {
+                                            sub_ctx.arg_lanes.push_back({tmin_id});
+                                        } else if (has_t("air.max_distance")) {
+                                            sub_ctx.arg_lanes.push_back({best_t});
+                                        } else if (has_t("air.distance")) {
+                                            sub_ctx.arg_lanes.push_back({hit_t});
+                                        } else if (has_t("air.barycentric_coord")) {
+                                            sub_ctx.arg_lanes.push_back({hit_u, hit_v});
+                                        } else if (has_t("air.primitive_id")) {
+                                            sub_ctx.arg_lanes.push_back({rdefs[1]});
+                                        } else if (has_t("air.geometry_id")) {
+                                            sub_ctx.arg_lanes.push_back({geom_id});
+                                        } else if (has_t("air.front_facing")) {
+                                            sub_ctx.arg_lanes.push_back({ff_b});
+                                        } else if (has_t("air.instance_id")) {
+                                            sub_ctx.arg_lanes.push_back({cur_iidx_vr});
+                                        } else if (has_t("air.user_instance_id")) {
+                                            sub_ctx.arg_lanes.push_back({cur_uiid_vr});
+                                        } else if (has_t("air.payload") || has_t("air.ray_data")) {
+                                            std::vector<uint32_t> pl;
+                                            if (payload_op < bi.ops.size()) {
+                                                pl = get_lanes(static_cast<uint32_t>(bi.ops[payload_op]));
+                                            }
+                                            if (pl.empty()) pl.push_back(zero_const(ValueType::Ptr64));
+                                            sub_ctx.arg_lanes.push_back(std::move(pl));
+                                        } else if (has_t("air.buffer")) {
+                                            const auto lit = ift_arg_loc.find(static_cast<uint32_t>(pi));
+                                            const uint32_t loc = (lit != ift_arg_loc.end()) ? lit->second : 0xffffffffu;
+                                            if (loc < 31u) {
+                                                const int32_t buf_off = static_cast<int32_t>(16u + loc * 8u);
+                                                sub_ctx.arg_lanes.push_back({load_hdr(ift_ptr, buf_off, ValueType::Ptr64)});
+                                            } else {
+                                                sub_ctx.arg_lanes.push_back({zero_const(ValueType::Ptr64)});
+                                            }
+                                        } else {
+                                            const auto ptypes = callee_parsed->mod.flat_lane_types(
+                                                callee_ft->members[1u + pi]);
+                                            std::vector<uint32_t> zlanes;
+                                            zlanes.reserve(ptypes.size());
+                                            for (ValueType pt : ptypes) zlanes.push_back(zero_const(pt));
+                                            sub_ctx.arg_lanes.push_back(std::move(zlanes));
+                                        }
+                                    }
+                                } else {
+                                    sub_ctx.arg_lanes = {
+                                        {ro_vr[0], ro_vr[1], ro_vr[2]},
+                                        {rd_vr[0], rd_vr[1], rd_vr[2]},
+                                        {tmin_id},
+                                        {best_t},
+                                        {hit_u},
+                                        {hit_v},
+                                        {ff_b},
+                                        {geom_id},
+                                        {rdefs[1]},
+                                    };
+                                }
+                                (void)lower_function_body(*callee_parsed, *callee_decl, *callee_body,
+                                                          callee_opts, callee_globals,
+                                                          callee_parsed->defined_funcs, nullptr,
+                                                          out_fn, out_error, &sub_ctx);
+                                {
+                                    Inst& al = emit_inst(Op::Label, ValueType::Void);
+                                    al.aux_id = after_case_lbl;
+                                }
+                                if (accept_lane < ret_slots.size()) {
+                                    Inst& acc_nz = emit_inst(Op::ICmp, ValueType::U32);
+                                    acc_nz.comp = static_cast<uint8_t>(CmpPred::Ne);
+                                    acc_nz.flag = true;
+                                    acc_nz.operands = {ret_slots[accept_lane], zero_u};
+                                    const uint32_t acc = acc_nz.id;
+                                    uint32_t eff_t = hit_t;
+                                    if (dist_lane < ret_slots.size() && rtypes_if[dist_lane] == ValueType::F32) {
+                                        Inst& ts = emit_inst(Op::Select, ValueType::F32);
+                                        ts.operands = {is_aabb_flag, ret_slots[dist_lane], hit_t};
+                                        eff_t = ts.id;
+                                        init_vreg(hit_t_vr, ValueType::F32, eff_t);
+                                    }
+                                    Inst& ge = emit_inst(Op::FCmp, ValueType::U32);
+                                    ge.comp = static_cast<uint8_t>(CmpPred::Ge);
+                                    ge.operands = {eff_t, tmin_id};
+                                    const uint32_t ge_min = ge.id;
+                                    Inst& lt = emit_inst(Op::FCmp, ValueType::U32);
+                                    lt.comp = static_cast<uint8_t>(CmpPred::Lt);
+                                    lt.operands = {eff_t, best_t};
+                                    const uint32_t lt_max = lt.id;
+                                    Inst& in_rng = emit_inst(Op::BitAnd, ValueType::U32);
+                                    in_rng.operands = {ge_min, lt_max};
+                                    const uint32_t rng_ok = in_rng.id;
+                                    Inst& acc_ok = emit_inst(Op::BitAnd, ValueType::U32);
+                                    acc_ok.operands = {acc, rng_ok};
+                                    init_vreg(closer_vr, ValueType::U32, acc_ok.id);
+                                }
+                                if (next_lbl != rt_ift_done_lbl) {
+                                    Inst& br = emit_inst(Op::Branch, ValueType::Void);
+                                    br.aux_id = rt_ift_done_lbl;
+                                    Inst& nl = emit_inst(Op::Label, ValueType::Void);
+                                    nl.aux_id = next_lbl;
+                                }
+                            }
+                            {
+                                Inst& dl = emit_inst(Op::Label, ValueType::Void);
+                                dl.aux_id = rt_ift_done_lbl;
+                            }
+                            hit_t = hit_t_vr;
+                            closer = closer_vr;
+                        }
                         auto cond_upd = [&](uint32_t vr, ValueType ty, uint32_t new_v) {
                             Inst& om = emit_inst(Op::Mov, ty);
                             om.operands = {vr};
@@ -12911,8 +14704,24 @@ bool lower_function_body(const ParsedAirModule& parsed_mod,
                         cond_upd(best_v, ValueType::F32, hit_v);
                         cond_upd(best_ff, ValueType::U32, ff_b);
 
-                        Inst& br = emit_inst(Op::Branch, ValueType::Void);
-                        br.aux_id = rt_loop_cont_lbl;
+                        if (accept_any_static) {
+                            // Early-exit traversal loop as soon as a valid hit is accepted.
+                            Inst& cbr = emit_inst(Op::CondBranch, ValueType::Void);
+                            cbr.operands = {closer};
+                            cbr.param_index = rt_done_lbl;
+                            cbr.aux_id = rt_loop_cont_lbl;
+                        } else if (accept_any_dyn_id != 0u) {
+                            Inst& an = emit_inst(Op::BitAnd, ValueType::U32);
+                            an.operands = {closer, accept_any_dyn_id};
+                            const uint32_t exit_now = an.id;
+                            Inst& cbr = emit_inst(Op::CondBranch, ValueType::Void);
+                            cbr.operands = {exit_now};
+                            cbr.param_index = rt_done_lbl;
+                            cbr.aux_id = rt_loop_cont_lbl;
+                        } else {
+                            Inst& br = emit_inst(Op::Branch, ValueType::Void);
+                            br.aux_id = rt_loop_cont_lbl;
+                        }
                     }
                     // TLAS instance leaf: r1 = instance_index into HwBvh8InstanceDesc[] (stride 128B).
                     {
@@ -12960,6 +14769,14 @@ bool lower_function_body(const ParsedAirModule& parsed_mod,
                         const uint32_t b_lo = load_hdr(tlas_iptr, 0, ValueType::U32);
                         const uint32_t b_hi = load_hdr(tlas_iptr, 4, ValueType::U32);
                         const uint32_t user_iid = load_hdr(tlas_iptr, 8, ValueType::U32);
+                        const uint32_t sbt_flags = load_hdr(tlas_iptr, 12, ValueType::U32);
+                        uint32_t inst_ift_off = zero_u;
+                        {
+                            const uint32_t m24 = make_u32_const(0xffffffu);
+                            Inst& an = emit_inst(Op::BitAnd, ValueType::U32);
+                            an.operands = {sbt_flags, m24};
+                            inst_ift_off = an.id;
+                        }
                         Inst& bor = emit_inst(Op::BitOr, ValueType::U32);
                         bor.operands = {b_lo, b_hi};
                         const uint32_t b_nz = bor.id;
@@ -13010,6 +14827,7 @@ bool lower_function_body(const ParsedAirModule& parsed_mod,
                         cond_descend(cur_bvh_vr, ValueType::Ptr64, blas_bvh_va);
                         cond_descend(cur_iidx_vr, ValueType::U32, rdefs[1]);
                         cond_descend(cur_uiid_vr, ValueType::U32, user_iid);
+                        cond_descend(cur_ift_off_vr, ValueType::U32, inst_ift_off);
                         for (uint32_t r = 0u; r < 3u; ++r) {
                             cond_descend(ro_vr[r], ValueType::F32, obj_o[r]);
                             cond_descend(rd_vr[r], ValueType::F32, obj_d[r]);
@@ -13162,6 +14980,9 @@ bool lower_function_body(const ParsedAirModule& parsed_mod,
                     const bool is_fma =
                         cname.find(".fma.") != std::string::npos || cname == "air.fma" ||
                         cname.find("fast_fma.") != std::string::npos || cname == "air.fast_fma" ||
+                        (is_float_type(st) &&
+                         (cname.find(".mad.") != std::string::npos || cname == "air.mad" ||
+                          cname.find("fast_mad.") != std::string::npos || cname == "air.fast_mad")) ||
                         cname.find("fmuladd") != std::string::npos;
 
                     if (cname == "air.is_uniform" || cname.rfind("air.is_uniform.", 0) == 0) {
@@ -13178,6 +14999,19 @@ bool lower_function_body(const ParsedAirModule& parsed_mod,
                         ci.imm_bits = uval;
                         val_lanes[bi.val_id] = {ci.id};
                         record_const_int_lanes(bi.val_id, bi.type_id, {static_cast<uint64_t>(uval)});
+                    } else if (cname == "air.get_vertex_id" || cname.rfind("air.get_vertex_id.", 0) == 0 ||
+                               cname == "air.get_instance_id" || cname.rfind("air.get_instance_id.", 0) == 0) {
+                        Inst& sv = emit_inst(Op::SysValue, ValueType::U32);
+                        sv.sysval = (cname.rfind("air.get_instance_id", 0) == 0)
+                                        ? SysValueKind::InstanceId
+                                        : SysValueKind::VertexId;
+                        uint32_t r = sv.id;
+                        if (is_half_type(st)) {
+                            Inst& tr = emit_inst(Op::ITrunc, st);
+                            tr.operands = {r};
+                            r = tr.id;
+                        }
+                        val_lanes[bi.val_id] = {r};
                     } else if (cname == "air.get_local_linear_id" ||
                                cname.rfind("air.get_local_linear_id.", 0) == 0) {
                         Inst& sv = emit_inst(Op::SysValue, ValueType::U32);
@@ -13327,13 +15161,17 @@ bool lower_function_body(const ParsedAirModule& parsed_mod,
                         const size_t n = std::max<size_t>(out_lanes, a0.size());
                         std::vector<uint32_t> res(n);
                         for (size_t k = 0u; k < n; ++k) {
+                            const uint32_t v0 = lane_or_zero(a0, k);
+                            const uint32_t v1 = (nargs >= 2u) ? lane_or_zero(a1, k) : 0u;
+                            const uint32_t v2 = (nargs >= 3u) ? lane_or_zero(a2, k) : 0u;
+                            const uint32_t v3 = (nargs >= 4u) ? lane_or_zero(a3, k) : 0u;
                             Inst& ins = emit_inst(Op::BitOp, st);
                             ins.subop = static_cast<uint8_t>(bsub);
                             ins.flag = signed_flag;
-                            ins.operands.push_back(lane_or_zero(a0, k));
-                            if (nargs >= 2u) ins.operands.push_back(lane_or_zero(a1, k));
-                            if (nargs >= 3u) ins.operands.push_back(lane_or_zero(a2, k));
-                            if (nargs >= 4u) ins.operands.push_back(lane_or_zero(a3, k));
+                            ins.operands.push_back(v0);
+                            if (nargs >= 2u) ins.operands.push_back(v1);
+                            if (nargs >= 3u) ins.operands.push_back(v2);
+                            if (nargs >= 4u) ins.operands.push_back(v3);
                             res[k] = ins.id;
                         }
                         val_lanes[bi.val_id] = std::move(res);
@@ -13463,10 +15301,11 @@ bool lower_function_body(const ParsedAirModule& parsed_mod,
                         const size_t n = std::max<size_t>(out_lanes, a0.size());
                         std::vector<uint32_t> res(n);
                         for (size_t k = 0u; k < n; ++k) {
+                            const uint32_t x = lane_or_zero(a0, k);
                             uint32_t xpi = 0u;
                             {
                                 Inst& ml = emit_inst(Op::FMul, st);
-                                ml.operands = {lane_or_zero(a0, k), pi_c};
+                                ml.operands = {x, pi_c};
                                 xpi = ml.id;
                             }
                             if (is_tan) {
@@ -13853,8 +15692,9 @@ bool lower_function_body(const ParsedAirModule& parsed_mod,
                         const size_t n = std::max<size_t>(out_lanes, a0.size());
                         std::vector<uint32_t> res(n);
                         for (size_t k = 0u; k < n; ++k) {
+                            const uint32_t x = lane_or_zero(a0, k);
                             Inst& ins = emit_inst(Op::FRndne, st);
-                            ins.operands = {lane_or_zero(a0, k)};
+                            ins.operands = {x};
                             res[k] = ins.id;
                         }
                         val_lanes[bi.val_id] = std::move(res);
@@ -13864,10 +15704,11 @@ bool lower_function_body(const ParsedAirModule& parsed_mod,
                         const size_t n = std::max<size_t>(out_lanes, a0.size());
                         std::vector<uint32_t> res(n);
                         for (size_t k = 0u; k < n; ++k) {
+                            const uint32_t x = lane_or_zero(a0, k);
                             uint32_t lg = 0u;
                             {
                                 Inst& i = emit_inst(Op::FLog2, st);
-                                i.operands = {lane_or_zero(a0, k)};
+                                i.operands = {x};
                                 lg = i.id;
                             }
                             Inst& ml = emit_inst(Op::FMul, st);
@@ -13880,10 +15721,11 @@ bool lower_function_body(const ParsedAirModule& parsed_mod,
                         const size_t n = std::max<size_t>(out_lanes, a0.size());
                         std::vector<uint32_t> res(n);
                         for (size_t k = 0u; k < n; ++k) {
+                            const uint32_t x = lane_or_zero(a0, k);
                             uint32_t ml = 0u;
                             {
                                 Inst& i = emit_inst(Op::FMul, st);
-                                i.operands = {lane_or_zero(a0, k), log2_10};
+                                i.operands = {x, log2_10};
                                 ml = i.id;
                             }
                             Inst& ex = emit_inst(Op::FExp2, st);
@@ -13908,15 +15750,17 @@ bool lower_function_body(const ParsedAirModule& parsed_mod,
                         const size_t n = std::max<size_t>(out_lanes, a0.size());
                         std::vector<uint32_t> res(n);
                         for (size_t k = 0u; k < n; ++k) {
+                            const uint32_t x0 = lane_or_zero(a0, k);
+                            const uint32_t x1 = lane_or_zero(a1, k);
                             uint32_t ba = 0u, bb = 0u, ma = 0u, sb = 0u, bo = 0u;
                             {
                                 Inst& m = emit_inst(Op::Mov, uty);
-                                m.operands = {lane_or_zero(a0, k)};
+                                m.operands = {x0};
                                 ba = m.id;
                             }
                             {
                                 Inst& m = emit_inst(Op::Mov, uty);
-                                m.operands = {lane_or_zero(a1, k)};
+                                m.operands = {x1};
                                 bb = m.id;
                             }
                             {
@@ -14203,15 +16047,18 @@ bool lower_function_body(const ParsedAirModule& parsed_mod,
                         const size_t n = std::max<size_t>(out_lanes, a0.size());
                         std::vector<uint32_t> res(n);
                         for (size_t k = 0u; k < n; ++k) {
+                            const uint32_t x0 = lane_or_zero(a0, k);
+                            const uint32_t x1 = lane_or_zero(a1, k);
+                            const uint32_t x2 = is_mad ? lane_or_zero(a2, k) : 0u;
                             uint32_t pr = 0u;
                             {
                                 Inst& m = emit_inst(Op::IMul, st);
-                                m.operands = {lane_or_zero(a0, k), lane_or_zero(a1, k)};
+                                m.operands = {x0, x1};
                                 pr = m.id;
                             }
                             if (is_mad) {
                                 Inst& ad = emit_inst(Op::IAdd, st);
-                                ad.operands = {pr, lane_or_zero(a2, k)};
+                                ad.operands = {pr, x2};
                                 res[k] = ad.id;
                             } else {
                                 res[k] = pr;
@@ -14222,9 +16069,31 @@ bool lower_function_body(const ParsedAirModule& parsed_mod,
                         const size_t n = std::max<size_t>(out_lanes, a0.size());
                         std::vector<uint32_t> res(n);
                         for (size_t k = 0; k < n; ++k) {
+                            const uint32_t x0 = lane_or_zero(a0, k);
+                            const uint32_t x1 = lane_or_zero(a1, k);
+                            const uint32_t x2 = lane_or_zero(a2, k);
                             Inst& ins = emit_inst(Op::FMad, st);
-                            ins.operands = {lane_or_zero(a0, k), lane_or_zero(a1, k), lane_or_zero(a2, k)};
+                            ins.operands = {x0, x1, x2};
                             res[k] = ins.id;
+                        }
+                        val_lanes[bi.val_id] = std::move(res);
+                    } else if (!is_float_type(st) &&
+                               (cname.find(".mad.") != std::string::npos || cname == "air.mad")) {
+                        const size_t n = std::max<size_t>(out_lanes, a0.size());
+                        std::vector<uint32_t> res(n);
+                        for (size_t k = 0; k < n; ++k) {
+                            const uint32_t x0 = lane_or_zero(a0, k);
+                            const uint32_t x1 = lane_or_zero(a1, k);
+                            const uint32_t x2 = lane_or_zero(a2, k);
+                            uint32_t pr = 0u;
+                            {
+                                Inst& m = emit_inst(Op::IMul, st);
+                                m.operands = {x0, x1};
+                                pr = m.id;
+                            }
+                            Inst& ad = emit_inst(Op::IAdd, st);
+                            ad.operands = {pr, x2};
+                            res[k] = ad.id;
                         }
                         val_lanes[bi.val_id] = std::move(res);
                     } else if (cname.find("mix") != std::string::npos) {
@@ -14247,15 +16116,19 @@ bool lower_function_body(const ParsedAirModule& parsed_mod,
                         val_lanes[bi.val_id] = std::move(res);
                     } else if (cname.find(".dot.") != std::string::npos) {
                         const size_t n = std::max<size_t>(1u, std::min(a0.size(), a1.size()));
+                        const uint32_t p0_a = lane_or_zero(a0, 0u);
+                        const uint32_t p0_b = lane_or_zero(a1, 0u);
                         uint32_t acc = 0u;
                         {
                             Inst& p0 = emit_inst(Op::FMul, st);
-                            p0.operands = {lane_or_zero(a0, 0u), lane_or_zero(a1, 0u)};
+                            p0.operands = {p0_a, p0_b};
                             acc = p0.id;
                         }
                         for (size_t k = 1u; k < n; ++k) {
+                            const uint32_t x0 = lane_or_zero(a0, k);
+                            const uint32_t x1 = lane_or_zero(a1, k);
                             Inst& fma = emit_inst(Op::FMad, st);
-                            fma.operands = {lane_or_zero(a0, k), lane_or_zero(a1, k), acc};
+                            fma.operands = {x0, x1, acc};
                             acc = fma.id;
                         }
                         val_lanes[bi.val_id] = {acc};
@@ -14264,14 +16137,17 @@ bool lower_function_body(const ParsedAirModule& parsed_mod,
                         std::vector<uint32_t> res(n);
                         if (is_float_type(st)) {
                             for (size_t k = 0; k < n; ++k) {
+                                const uint32_t x0 = lane_or_zero(a0, k);
+                                const uint32_t x1 = lane_or_zero(a1, k);
+                                const uint32_t x2 = lane_or_zero(a2, k);
                                 uint32_t mx_id = 0u;
                                 {
                                     Inst& mx = emit_inst(Op::FMax, st);
-                                    mx.operands = {lane_or_zero(a0, k), lane_or_zero(a1, k)};
+                                    mx.operands = {x0, x1};
                                     mx_id = mx.id;
                                 }
                                 Inst& mn = emit_inst(Op::FMin, st);
-                                mn.operands = {mx_id, lane_or_zero(a2, k)};
+                                mn.operands = {mx_id, x2};
                                 res[k] = mn.id;
                             }
                         } else {
@@ -14296,9 +16172,22 @@ bool lower_function_body(const ParsedAirModule& parsed_mod,
                                 fl.operands = {x};
                                 fl_id = fl.id;
                             }
-                            Inst& sub = emit_inst(Op::FSub, st);
-                            sub.operands = {x, fl_id};
-                            res[k] = sub.id;
+                            uint32_t sub_id = 0u;
+                            {
+                                Inst& sub = emit_inst(Op::FSub, st);
+                                sub.operands = {x, fl_id};
+                                sub_id = sub.id;
+                            }
+                            // Clamp per MSL spec: fract(x) = min(x - floor(x), nextafter(1.0, 0.0)).
+                            uint32_t max_id = 0u;
+                            {
+                                Inst& mc = emit_inst(st == ValueType::F16 ? Op::ConstF16 : Op::ConstF32, st);
+                                mc.imm_bits = (st == ValueType::F16) ? 0x3bffu : 0x3f7fffffu;
+                                max_id = mc.id;
+                            }
+                            Inst& mn = emit_inst(Op::FMin, st);
+                            mn.operands = {sub_id, max_id};
+                            res[k] = mn.id;
                         }
                         val_lanes[bi.val_id] = std::move(res);
                     } else if (cname.find("powr") != std::string::npos || cname.find(".pow.") != std::string::npos ||
@@ -14400,10 +16289,11 @@ bool lower_function_body(const ParsedAirModule& parsed_mod,
                         const size_t n = std::max<size_t>(out_lanes, a0.size());
                         std::vector<uint32_t> res(n);
                         for (size_t k = 0; k < n; ++k) {
+                            const uint32_t x = lane_or_zero(a0, k);
                             uint32_t mul_id = 0u;
                             {
                                 Inst& mul = emit_inst(Op::FMul, st);
-                                mul.operands = {lane_or_zero(a0, k), log2e_id};
+                                mul.operands = {x, log2e_id};
                                 mul_id = mul.id;
                             }
                             Inst& ex = emit_inst(Op::FExp2, st);
@@ -14417,10 +16307,11 @@ bool lower_function_body(const ParsedAirModule& parsed_mod,
                         const size_t n = std::max<size_t>(out_lanes, a0.size());
                         std::vector<uint32_t> res(n);
                         for (size_t k = 0; k < n; ++k) {
+                            const uint32_t x = lane_or_zero(a0, k);
                             uint32_t lg_id = 0u;
                             {
                                 Inst& lg = emit_inst(Op::FLog2, st);
-                                lg.operands = {lane_or_zero(a0, k)};
+                                lg.operands = {x};
                                 lg_id = lg.id;
                             }
                             Inst& mul = emit_inst(Op::FMul, st);
@@ -14449,8 +16340,9 @@ bool lower_function_body(const ParsedAirModule& parsed_mod,
                             if (!is_fs || a0.empty()) {
                                 res[k] = zero_const(dt);
                             } else if (is_dx || is_dy) {
+                                const uint32_t x = lane_or_zero(a0, k);
                                 Inst& d = emit_inst(is_dx ? Op::DerivX : Op::DerivY, dt);
-                                d.operands = {lane_or_zero(a0, k)};
+                                d.operands = {x};
                                 res[k] = d.id;
                                 out_fn->uses_derivs = true;
                             } else {
@@ -15565,10 +17457,12 @@ bool lower_function_body(const ParsedAirModule& parsed_mod,
                         const size_t n = std::max<size_t>(out_lanes, a0.size());
                         std::vector<uint32_t> res(n);
                         for (size_t k = 0; k < n; ++k) {
+                            const uint32_t x0 = lane_or_zero(a0, k);
+                            const uint32_t x1 = lane_or_zero(a1, k);
                             uint32_t ef = 0u, sc = 0u;
                             {
                                 Inst& cv = emit_inst(Op::SIToFP, st);
-                                cv.operands = {lane_or_zero(a1, k)};
+                                cv.operands = {x1};
                                 ef = cv.id;
                             }
                             {
@@ -15577,7 +17471,7 @@ bool lower_function_body(const ParsedAirModule& parsed_mod,
                                 sc = ex.id;
                             }
                             Inst& ml = emit_inst(Op::FMul, st);
-                            ml.operands = {lane_or_zero(a0, k), sc};
+                            ml.operands = {x0, sc};
                             res[k] = ml.id;
                         }
                         val_lanes[bi.val_id] = std::move(res);
@@ -15598,10 +17492,11 @@ bool lower_function_body(const ParsedAirModule& parsed_mod,
                         std::vector<uint32_t> res(n);
                         for (size_t k = 0; k < n; ++k) {
                             const uint32_t x = lane_or_zero(a0, k);
+                            const uint32_t y = lane_or_zero(a1, k);
                             uint32_t r = 0u, inv_r = 0u, inv_m = 0u, lo = 0u, hi = 0u;
                             {
                                 Inst& m = emit_inst(Op::BitAnd, st);
-                                m.operands = {lane_or_zero(a1, k), mask_c};
+                                m.operands = {y, mask_c};
                                 r = m.id;
                             }
                             {
@@ -15654,16 +17549,34 @@ bool lower_function_body(const ParsedAirModule& parsed_mod,
                             const size_t n = std::max<size_t>(out_lanes, a0.size());
                             res.resize(n);
                             for (size_t k = 0; k < n; ++k) {
+                                const uint32_t x0 = lane_or_zero(a0, k);
+                                const uint32_t x1 = binary ? lane_or_zero(a1, k) : 0u;
                                 Inst& ins = emit_inst(mop, st);
-                                ins.operands = binary
-                                                   ? std::vector<uint32_t>{lane_or_zero(a0, k), lane_or_zero(a1, k)}
-                                                   : std::vector<uint32_t>{lane_or_zero(a0, k)};
+                                ins.operands = binary ? std::vector<uint32_t>{x0, x1}
+                                                      : std::vector<uint32_t>{x0};
                                 res[k] = ins.id;
                             }
                         } else {
                             // Honest unlowered intrinsic reporting across ALL shader stages.
-                            if (cname.rfind("air.", 0) == 0) {
+                            const bool is_unlowered_vis_ref =
+                                cname.size() > 19u &&
+                                cname.compare(cname.size() - 19u, 19u, ".MTL_VISIBLE_FN_REF") == 0;
+                            const bool is_benign_llvm_noop =
+                                (cname.rfind("llvm.lifetime.", 0) == 0 ||
+                                 cname.rfind("llvm.dbg.", 0) == 0 ||
+                                 cname.rfind("llvm.assume", 0) == 0 ||
+                                 cname.rfind("llvm.expect", 0) == 0 ||
+                                 cname.rfind("llvm.invariant.", 0) == 0 ||
+                                 cname.rfind("llvm.sideeffect", 0) == 0);
+                            if (cname.rfind("air.", 0) == 0 ||
+                                cname.rfind("__tensorops_", 0) == 0 ||
+                                is_unlowered_vis_ref ||
+                                (cname.rfind("llvm.", 0) == 0 && !is_benign_llvm_noop)) {
                                 out_fn->has_unlowered_intrinsic = true;
+                            }
+                            if (std::find(out_fn->unlowered_callees.begin(), out_fn->unlowered_callees.end(),
+                                          cname) == out_fn->unlowered_callees.end()) {
+                                out_fn->unlowered_callees.push_back(cname);
                             }
                             if (st != ValueType::Void) {
                                 res.resize(out_lanes);
@@ -15743,6 +17656,9 @@ bool lower_function_body(const ParsedAirModule& parsed_mod,
                                         if (t == "air.clip_distance") is_clip_dist = true;
                                         if (t.rfind("generated(", 0) == 0 || t.rfind("user(", 0) == 0) vname = t;
                                     }
+                                }
+                                if (vname.empty() && m < output_loc_idx.size() && output_loc_idx[m] >= 0) {
+                                    vname = "gl_loc(" + std::to_string(output_loc_idx[m]) + ")";
                                 }
                                 if (is_layer && !is_pos) {
                                     if (flat_pos < ret_l.size()) {
@@ -16165,13 +18081,44 @@ bool lower_function_body(const ParsedAirModule& parsed_mod,
             case BcInst::Opcode::Alloca: {
                 if (bi.subop != 1u || bi.ops.empty()) break;
                 const uint32_t alloc_ty = static_cast<uint32_t>(bi.ops[0]);
+                if (memory_allocas.count(bi.val_id) != 0u && out_fn->private_mem_addr_id != 0u) {
+                    const uint32_t off = (out_fn->private_mem_bytes + 15u) & ~15u;
+                    out_fn->private_mem_bytes =
+                        (off + std::max(4u, type_size_align(local_mod, alloc_ty).first) + 15u) & ~15u;
+                    uint32_t addr = out_fn->private_mem_addr_id;
+                    if (off != 0u && private_in_buffer) {
+                        Inst& add = emit_inst(Op::PtrAddImm, ValueType::Ptr64);
+                        add.operands = {addr};
+                        add.offset_bytes = static_cast<int32_t>(off);
+                        addr = add.id;
+                    } else if (off != 0u) {
+                        const uint32_t oc = make_u32_const(off);
+                        Inst& add = emit_inst(Op::IAdd, ValueType::U32);
+                        add.operands = {addr, oc};
+                        addr = add.id;
+                    }
+                    val_lanes[bi.val_id] = {addr};
+                    memory_ptrs.insert(bi.val_id);
+                    break;
+                }
                 std::vector<FlatLaneLayout> layout;
                 collect_flat_lane_offsets(local_mod, alloc_ty, 0u, layout);
                 if (layout.empty()) {
                     layout.push_back(FlatLaneLayout{0u, scalar_byte_width(local_mod, alloc_ty),
                                                     local_mod.scalar_snap_type(alloc_ty), alloc_ty});
                 }
-                if (layout.size() > 128u) break;
+                if (layout.size() > 128u) {
+                    // Too large for register backing. Without storage every load of it would read
+                    // 0 and every store would vanish, so report the function as not lowered.
+                    out_fn->has_unlowered_intrinsic = true;
+                    const std::string why =
+                        "<private object of " + std::to_string(layout.size()) + " scalars>";
+                    if (std::find(out_fn->unlowered_callees.begin(), out_fn->unlowered_callees.end(),
+                                  why) == out_fn->unlowered_callees.end()) {
+                        out_fn->unlowered_callees.push_back(why);
+                    }
+                    break;
+                }
                 AllocaObj obj{};
                 obj.total_bytes = std::max(1u, type_size_align(local_mod, alloc_ty).first);
                 obj.slots.reserve(layout.size());
@@ -16757,14 +18704,19 @@ bool lower_function_body(const ParsedAirModule& parsed_mod,
             if (true_lbl_idx == SIZE_MAX || true_lbl_idx == 0u) continue;
             const uint32_t l_true = insts[true_lbl_idx].aux_id;
             const Inst& guard_cbr = insts[true_lbl_idx - 1u];
-            if (guard_cbr.op != Op::CondBranch || guard_cbr.param_index != l_true ||
+            const bool guard_direct =
+                (guard_cbr.op == Op::CondBranch && guard_cbr.param_index == l_true);
+            const bool guard_inverted =
+                (guard_cbr.op == Op::CondBranch && guard_cbr.aux_id == l_true);
+            if ((!guard_direct && !guard_inverted) ||
                 guard_cbr.operands.empty() || lbl_preds[l_true] != 1u) {
                 continue;
             }
-            const uint32_t l_false = guard_cbr.aux_id;
+            const uint32_t l_false = guard_direct ? guard_cbr.aux_id : guard_cbr.param_index;
 
             // 2. Verify guard condition strictly tests threadgroup leader (tid.x|tid.y [|tid.z] == 0,
-            //    (simd_lane|simd_group) == 0, or linearized lid.y * stride + lid.x == 0).
+            //    (simd_lane|simd_group) == 0, or linearized lid.y * stride + lid.x == 0), supporting
+            //    both direct (`== 0 -> l_true`) and LLVM-inverted (`!= 0 -> l_false`) guards.
             std::function<bool(uint32_t, int)> is_pos_const = [&](uint32_t vid, int depth) -> bool {
                 if (depth > 4) return false;
                 auto it = id_to_idx.find(vid);
@@ -16822,27 +18774,34 @@ bool lower_function_body(const ParsedAirModule& parsed_mod,
                 }
                 return false;
             };
-            std::function<bool(uint32_t, int)> is_tid0_cond = [&](uint32_t vid, int depth) -> bool {
+            std::function<bool(uint32_t, bool, int)> is_tid0_cond =
+                [&](uint32_t vid, bool expect_nonzero, int depth) -> bool {
                 if (depth > 6) return false;
                 auto it = id_to_idx.find(vid);
                 if (it == id_to_idx.end()) return false;
                 const Inst& ins = insts[it->second];
-                if (ins.op == Op::ICmp && ins.comp == static_cast<uint8_t>(CmpPred::Eq) &&
+                const uint8_t want_pred = static_cast<uint8_t>(
+                    expect_nonzero ? CmpPred::Ne : CmpPred::Eq);
+                if (ins.op == Op::ICmp && ins.comp == want_pred &&
                     ins.operands.size() >= 2u) {
                     return (is_local_id_expr(ins.operands[0], 0) && is_zero_val(ins.operands[1], 0)) ||
                            (is_local_id_expr(ins.operands[1], 0) && is_zero_val(ins.operands[0], 0));
                 }
-                if (ins.op == Op::BitAnd && ins.operands.size() >= 2u) {
-                    return is_tid0_cond(ins.operands[0], depth + 1) &&
-                           is_tid0_cond(ins.operands[1], depth + 1);
+                if (!expect_nonzero && ins.op == Op::BitAnd && ins.operands.size() >= 2u) {
+                    return is_tid0_cond(ins.operands[0], false, depth + 1) &&
+                           is_tid0_cond(ins.operands[1], false, depth + 1);
+                }
+                if (expect_nonzero && ins.op == Op::BitOr && ins.operands.size() >= 2u) {
+                    return is_tid0_cond(ins.operands[0], true, depth + 1) &&
+                           is_tid0_cond(ins.operands[1], true, depth + 1);
                 }
                 if ((ins.op == Op::ZExt || ins.op == Op::ITrunc || ins.op == Op::Mov) &&
                     !ins.operands.empty()) {
-                    return is_tid0_cond(ins.operands[0], depth + 1);
+                    return is_tid0_cond(ins.operands[0], expect_nonzero, depth + 1);
                 }
                 return false;
             };
-            if (!is_tid0_cond(guard_cbr.operands[0], 0)) continue;
+            if (!is_tid0_cond(guard_cbr.operands[0], guard_inverted, 0)) continue;
 
             // 3. Find block terminator `Branch(l_false)` after `y_done_idx`.
             size_t end_br_idx = SIZE_MAX;
@@ -17603,6 +19562,16 @@ bool lower_function_body(const ParsedAirModule& parsed_mod,
         }
     }
 
+    // Patch per-thread private frame stride by ID (safe across hoisting/imageblock rewrites).
+    if (private_stride_inst_id != 0u && out_fn->private_mem_bytes > 16u) {
+        for (Inst& ins : out_fn->insts) {
+            if (ins.id == private_stride_inst_id && ins.op == Op::ConstU32) {
+                ins.imm_bits = out_fn->private_mem_bytes;
+                break;
+            }
+        }
+    }
+
     if (out_reflection && !stage_var_names.empty()) {
         out_reflection->stage_varying_names[fn_decl.name] = std::move(stage_var_names);
     }
@@ -17661,21 +19630,9 @@ bool BitcodeAirReader::load_from_memory(const uint8_t* data,
     return true;
 }
 
-bool BitcodeAirReader::inspect_function_constants(const uint8_t* data,
-                                                  size_t size,
-                                                  std::vector<FunctionConstantInfo>* out_constants,
-                                                  std::string* out_error) {
-    if (!data || size < 4u || !out_constants) {
-        if (out_error) *out_error = "null AIR bitcode input";
-        return false;
-    }
-    out_constants->clear();
-
-    std::shared_ptr<const ParsedAirModule> parsed = get_or_parse_air_module(data, size, out_error);
-    if (!parsed) return false;
-
-    const BcModule& mod = parsed->mod;
-    auto mtl_type_from_str = [](const std::string& s) noexcept -> uint32_t {
+namespace {
+/// AIR `air.arg_type_name` string -> Apple MTLDataType enum value (0 when unknown).
+uint32_t mtl_data_type_from_air_type_name(const std::string& s) noexcept {
         if (s == "bool") return 53u;
         if (s == "bool2") return 54u;
         if (s == "bool3") return 55u;
@@ -17715,6 +19672,158 @@ bool BitcodeAirReader::inspect_function_constants(const uint8_t* data,
         if (s == "long" || s == "int64_t") return 121u;
         if (s == "ulong" || s == "uint64_t") return 125u;
         return 0u;
+    }
+} // namespace
+
+bool BitcodeAirReader::inspect_stage_inputs(const uint8_t* data,
+                                            size_t size,
+                                            const std::string& function_name,
+                                            std::vector<StageInputInfo>* out_inputs,
+                                            std::string* out_error) {
+    if (!data || size < 4u || !out_inputs) {
+        if (out_error) *out_error = "null AIR bitcode input";
+        return false;
+    }
+    out_inputs->clear();
+    std::shared_ptr<const ParsedAirModule> parsed = get_or_parse_air_module(data, size, out_error);
+    if (!parsed) return false;
+    const BcModule& mod = parsed->mod;
+
+    bool found_entry = false;
+    for (const char* md_name : {"air.vertex", "air.kernel"}) {
+        const auto it = mod.named_md.find(md_name);
+        if (it == mod.named_md.end()) continue;
+        for (uint32_t entry_idx : it->second) {
+            if (entry_idx >= mod.md_items.size()) continue;
+            const auto ops = decode_air_node_ops(mod, mod.md_items[entry_idx]);
+            if (ops.size() < 3u) continue;
+            const MdItem& fn_ref = mod.md_items[ops[0]];
+            if (fn_ref.kind != MdItem::Kind::Value || fn_ref.val_id >= mod.module_values.size()) continue;
+            const auto& slot = mod.module_values[fn_ref.val_id];
+            if (slot.kind != BcModule::ValKind::Function || slot.index >= mod.functions.size()) continue;
+            // An empty name selects the only entry (single-function AIR modules).
+            if (!function_name.empty() && mod.functions[slot.index].name != function_name) continue;
+            found_entry = true;
+            for (uint32_t in_idx : decode_air_node_ops(mod, mod.md_items[ops[2]])) {
+                const auto sub = decode_air_node_ops(mod, mod.md_items[in_idx]);
+                StageInputInfo info{};
+                bool is_stage_in = false;
+                bool has_loc = false;
+                for (size_t k = 0u; k < sub.size(); ++k) {
+                    const MdItem& m = mod.md_items[sub[k]];
+                    if (m.kind != MdItem::Kind::String) continue;
+                    if (m.str == "air.vertex_input") {
+                        is_stage_in = true;
+                    } else if (m.str == "air.patch_input") {
+                        is_stage_in = true;
+                        info.patch_data = true;
+                    } else if (m.str == "air.patch_control_point_input") {
+                        is_stage_in = true;
+                        info.patch_control_point_data = true;
+                    } else if (m.str == "air.location_index" && k + 1u < sub.size()) {
+                        if (const OptU32 loc = md_item_u32(mod, sub[k + 1u]); loc.has) {
+                            info.attribute_index = loc.val;
+                            has_loc = true;
+                        }
+                    } else if (m.str == "air.arg_type_name" && k + 1u < sub.size() &&
+                               mod.md_items[sub[k + 1u]].kind == MdItem::Kind::String) {
+                        info.mtl_data_type = mtl_data_type_from_air_type_name(mod.md_items[sub[k + 1u]].str);
+                    } else if (m.str == "air.arg_name" && k + 1u < sub.size() &&
+                               mod.md_items[sub[k + 1u]].kind == MdItem::Kind::String) {
+                        info.name = mod.md_items[sub[k + 1u]].str;
+                    } else if (m.str == "air.arg_unused") {
+                        info.active = false;
+                    }
+                }
+                if (is_stage_in && has_loc) out_inputs->push_back(std::move(info));
+            }
+            break;
+        }
+        if (found_entry) break;
+    }
+    if (!found_entry) {
+        if (out_error) *out_error = "no vertex or kernel entry function '" + function_name + "'";
+        return false;
+    }
+    std::stable_sort(out_inputs->begin(), out_inputs->end(),
+                     [](const StageInputInfo& a, const StageInputInfo& b) {
+                         return a.attribute_index < b.attribute_index;
+                     });
+    return true;
+}
+
+bool BitcodeAirReader::inspect_entry_name(const uint8_t* data,
+                                          size_t size,
+                                          ShaderStage preferred_stage,
+                                          std::string* out_name,
+                                          std::string* out_error) {
+    if (!data || size < 4u || !out_name) {
+        if (out_error) *out_error = "null AIR bitcode input";
+        return false;
+    }
+    out_name->clear();
+    std::shared_ptr<const ParsedAirModule> parsed = get_or_parse_air_module(data, size, out_error);
+    if (!parsed) return false;
+    const BcModule& mod = parsed->mod;
+
+    auto lookup_md_entry = [&](const char* md_name) -> bool {
+        const auto it = mod.named_md.find(md_name);
+        if (it == mod.named_md.end()) return false;
+        for (uint32_t entry_idx : it->second) {
+            if (entry_idx >= mod.md_items.size()) continue;
+            const auto ops = decode_air_node_ops(mod, mod.md_items[entry_idx]);
+            if (ops.empty() || ops[0] >= mod.md_items.size()) continue;
+            const MdItem& fn_ref = mod.md_items[ops[0]];
+            if (fn_ref.kind != MdItem::Kind::Value || fn_ref.val_id >= mod.module_values.size()) {
+                continue;
+            }
+            const auto& slot = mod.module_values[fn_ref.val_id];
+            if (slot.kind == BcModule::ValKind::Function && slot.index < mod.functions.size() &&
+                !mod.functions[slot.index].name.empty()) {
+                *out_name = mod.functions[slot.index].name;
+                return true;
+            }
+        }
+        return false;
+    };
+
+    const char* pref_md = nullptr;
+    switch (preferred_stage) {
+    case ShaderStage::Vertex: pref_md = "air.vertex"; break;
+    case ShaderStage::Fragment: pref_md = "air.fragment"; break;
+    case ShaderStage::Compute: pref_md = "air.kernel"; break;
+    default: break;
+    }
+    if (pref_md && lookup_md_entry(pref_md)) return true;
+    for (const char* md_name : {"air.vertex", "air.fragment", "air.kernel"}) {
+        if (lookup_md_entry(md_name)) return true;
+    }
+    for (const auto& fn_decl : mod.functions) {
+        if (fn_decl.is_proto || fn_decl.name.empty()) continue;
+        if (fn_decl.name.rfind("_GLOBAL__sub_I_", 0) == 0) continue;
+        *out_name = fn_decl.name;
+        return true;
+    }
+    if (out_error) *out_error = "no entry function found in AIR bitcode";
+    return false;
+}
+
+bool BitcodeAirReader::inspect_function_constants(const uint8_t* data,
+                                                  size_t size,
+                                                  std::vector<FunctionConstantInfo>* out_constants,
+                                                  std::string* out_error) {
+    if (!data || size < 4u || !out_constants) {
+        if (out_error) *out_error = "null AIR bitcode input";
+        return false;
+    }
+    out_constants->clear();
+
+    std::shared_ptr<const ParsedAirModule> parsed = get_or_parse_air_module(data, size, out_error);
+    if (!parsed) return false;
+
+    const BcModule& mod = parsed->mod;
+    auto mtl_type_from_str = [](const std::string& s) noexcept -> uint32_t {
+        return mtl_data_type_from_air_type_name(s);
     };
     auto mtl_type_from_bc = [&](uint32_t ty_id) noexcept -> uint32_t {
         if (ty_id >= mod.types.size()) return 33u;
@@ -17807,4 +19916,467 @@ bool BitcodeAirReader::inspect_function_constants(const uint8_t* data,
     return true;
 }
 
+bool BitcodeAirReader::inspect_argument_buffer_fields(const uint8_t* data,
+                                                      size_t size,
+                                                      const std::string& function_name,
+                                                      uint32_t buffer_index,
+                                                      std::vector<ArgBufferFieldInfo>* out_fields,
+                                                      uint64_t* out_struct_size,
+                                                      uint64_t* out_struct_align,
+                                                      std::string* out_error) {
+    if (!data || size < 4u || !out_fields) {
+        if (out_error) *out_error = "null AIR bitcode input";
+        return false;
+    }
+    out_fields->clear();
+    if (out_struct_size) *out_struct_size = 0u;
+    if (out_struct_align) *out_struct_align = 8u;
+
+    std::shared_ptr<const ParsedAirModule> parsed = get_or_parse_air_module(data, size, out_error);
+    if (!parsed) return false;
+    const BcModule& mod = parsed->mod;
+
+    // Locate entry function & parameter metadata matching `air.indirect_buffer` or `air.buffer`
+    // with `air.location_index == buffer_index`.
+    uint32_t found_fn_idx = UINT32_MAX;
+    uint32_t found_arg_idx = UINT32_MAX;
+    std::string found_type_name;
+    uint32_t found_buf_size = 0u;
+    uint32_t found_buf_align = 0u;
+    uint32_t found_struct_info_md = UINT32_MAX;
+
+    for (const char* md_name : {"air.vertex", "air.fragment", "air.kernel", "air.mesh", "air.object"}) {
+        const auto it = mod.named_md.find(md_name);
+        if (it == mod.named_md.end()) continue;
+        for (uint32_t entry_idx : it->second) {
+            if (entry_idx >= mod.md_items.size()) continue;
+            const auto ops = decode_air_node_ops(mod, mod.md_items[entry_idx]);
+            if (ops.size() < 3u) continue;
+            const MdItem& fn_ref = mod.md_items[ops[0]];
+            if (fn_ref.kind != MdItem::Kind::Value || fn_ref.val_id >= mod.module_values.size()) continue;
+            const auto& slot = mod.module_values[fn_ref.val_id];
+            if (slot.kind != BcModule::ValKind::Function || slot.index >= mod.functions.size()) continue;
+            if (!function_name.empty() && mod.functions[slot.index].name != function_name) continue;
+            for (uint32_t in_idx : decode_air_node_ops(mod, mod.md_items[ops[2]])) {
+                const auto sub = decode_air_node_ops(mod, mod.md_items[in_idx]);
+                if (sub.empty()) continue;
+                const OptU32 arg_pos = md_item_u32(mod, sub[0]);
+                bool is_buf = false;
+                bool has_loc = false;
+                uint32_t loc = 0u;
+                std::string tname;
+                uint32_t bsz = 0u;
+                uint32_t bal = 0u;
+                uint32_t sinfo_md = UINT32_MAX;
+                for (size_t k = 1u; k < sub.size(); ++k) {
+                    const MdItem& m = mod.md_items[sub[k]];
+                    if (m.kind != MdItem::Kind::String) continue;
+                    if (m.str == "air.indirect_buffer" || m.str == "air.buffer") {
+                        is_buf = true;
+                    } else if (m.str == "air.location_index" && k + 1u < sub.size()) {
+                        if (const OptU32 v = md_item_u32(mod, sub[k + 1u]); v.has) {
+                            loc = v.val;
+                            has_loc = true;
+                        }
+                    } else if (m.str == "air.arg_type_name" && k + 1u < sub.size() &&
+                               mod.md_items[sub[k + 1u]].kind == MdItem::Kind::String) {
+                        tname = mod.md_items[sub[k + 1u]].str;
+                    } else if ((m.str == "air.buffer_size" || m.str == "air.arg_type_size") &&
+                               k + 1u < sub.size()) {
+                        if (const OptU32 v = md_item_u32(mod, sub[k + 1u]); v.has) {
+                            bsz = std::max(bsz, v.val);
+                        }
+                    } else if ((m.str == "air.buffer_alignment" || m.str == "air.arg_type_align_size") &&
+                               k + 1u < sub.size()) {
+                        if (const OptU32 v = md_item_u32(mod, sub[k + 1u]); v.has) {
+                            bal = std::max(bal, v.val);
+                        }
+                    } else if (m.str == "air.struct_type_info" && k + 1u < sub.size()) {
+                        sinfo_md = sub[k + 1u];
+                    }
+                }
+                if (is_buf && has_loc && loc == buffer_index && arg_pos.has) {
+                    found_fn_idx = slot.index;
+                    found_arg_idx = arg_pos.val;
+                    found_type_name = tname;
+                    found_buf_size = bsz;
+                    found_buf_align = bal;
+                    found_struct_info_md = sinfo_md;
+                    break;
+                }
+            }
+            if (found_fn_idx != UINT32_MAX) break;
+        }
+        if (found_fn_idx != UINT32_MAX) break;
+    }
+    if (found_fn_idx == UINT32_MAX) return false;
+
+    // Primary path: Apple AIR `air.struct_type_info` metadata carries exact hardware byte offsets,
+    // sizes, nested structs, arrays, and explicit `[[id(N)]]` indices directly from the Metal FE!
+    if (found_struct_info_md != UINT32_MAX && found_struct_info_md < mod.md_items.size()) {
+        auto classify_type_str = [](const std::string& ts, const std::string& kind_tag,
+                                    uint32_t elem_bytes) noexcept -> uint32_t {
+            if (kind_tag == "air.texture") return 58u;   // MTLDataTypeTexture
+            if (kind_tag == "air.sampler") return 59u;   // MTLDataTypeSampler
+            if (kind_tag == "air.buffer") return 60u;    // MTLDataTypePointer
+            if (kind_tag == "air.indirect_command_buffer") return 80u;
+            if (kind_tag == "air.render_pipeline") return 78u;
+            if (kind_tag == "air.compute_pipeline") return 79u;
+            if (kind_tag == "air.visible_function_table") return 115u;
+            if (kind_tag == "air.intersection_function_table") return 116u;
+            if (kind_tag == "air.primitive_acceleration_structure" ||
+                kind_tag == "air.instance_acceleration_structure") return 117u;
+            if (ts == "float") return 3u;
+            if (ts == "float2") return 4u;
+            if (ts == "float3") return 5u;
+            if (ts == "float4") return 6u;
+            if (ts == "half") return 16u;
+            if (ts == "half2") return 17u;
+            if (ts == "half3") return 18u;
+            if (ts == "half4") return 19u;
+            if (ts == "int") return 29u;
+            if (ts == "int2") return 30u;
+            if (ts == "int3") return 31u;
+            if (ts == "int4") return 32u;
+            if (ts == "uint") return 33u;
+            if (ts == "uint2") return 34u;
+            if (ts == "uint3") return 35u;
+            if (ts == "uint4") return 36u;
+            if (ts == "short") return 37u;
+            if (ts == "ushort") return 41u;
+            if (ts == "char") return 45u;
+            if (ts == "uchar") return 49u;
+            if (ts == "bool") return 53u;
+            if (ts == "long") return 121u;
+            if (ts == "ulong") return 125u;
+            if (elem_bytes == 1u) return 49u;
+            if (elem_bytes == 2u) return 41u;
+            if (elem_bytes == 4u) return 33u;
+            if (elem_bytes == 8u) return 125u;
+            return 6u; // Float4 / 16B fallback
+        };
+
+        auto is_md_str = [&](uint32_t idx, const char* s) noexcept -> bool {
+            return idx < mod.md_items.size() && mod.md_items[idx].kind == MdItem::Kind::String &&
+                   mod.md_items[idx].str == s;
+        };
+
+        uint32_t fallback_id = 0u;
+        std::function<void(uint32_t, uint64_t, uint32_t, uint32_t)> walk_sinfo =
+            [&](uint32_t md_idx, uint64_t base_off, uint32_t base_id, uint32_t depth) {
+                if (depth > 8u || md_idx >= mod.md_items.size()) return;
+                const auto ops = decode_air_node_ops(mod, mod.md_items[md_idx]);
+                size_t pos = 0u;
+                while (pos < ops.size() && out_fields->size() < 4096u) {
+                    uint32_t nested_md = UINT32_MAX;
+                    if (is_md_str(ops[pos], "air.struct_type_info") && pos + 1u < ops.size()) {
+                        nested_md = ops[pos + 1u];
+                        pos += 2u;
+                    }
+                    if (pos + 4u >= ops.size()) break;
+                    const OptU32 off_v = md_item_u32(mod, ops[pos]);
+                    const OptU32 sz_v = md_item_u32(mod, ops[pos + 1u]);
+                    const OptU32 arr_v = md_item_u32(mod, ops[pos + 2u]);
+                    if (!off_v.has || !sz_v.has || !arr_v.has) {
+                        ++pos;
+                        continue;
+                    }
+                    const std::string type_str =
+                        (ops[pos + 3u] < mod.md_items.size() &&
+                         mod.md_items[ops[pos + 3u]].kind == MdItem::Kind::String)
+                            ? mod.md_items[ops[pos + 3u]].str
+                            : "";
+                    pos += 5u; // offset, size, array_len, type_str, field_name
+
+                    uint32_t ind_arg_md = UINT32_MAX;
+                    bool has_ind_id_off = false;
+                    uint32_t ind_id_off = 0u;
+                    if (pos + 1u < ops.size() && is_md_str(ops[pos], "air.indirect_argument")) {
+                        const uint32_t arg_item = ops[pos + 1u];
+                        const OptU32 id_v = md_item_u32(mod, arg_item);
+                        if (id_v.has) {
+                            has_ind_id_off = true;
+                            ind_id_off = id_v.val;
+                        } else {
+                            ind_arg_md = arg_item;
+                        }
+                        pos += 2u;
+                    }
+                    // Skip any additional trailing string-keyed metadata tags on this field.
+                    while (pos < ops.size() && ops[pos] < mod.md_items.size() &&
+                           mod.md_items[ops[pos]].kind == MdItem::Kind::String &&
+                           mod.md_items[ops[pos]].str != "air.struct_type_info") {
+                        pos += (pos + 1u < ops.size()) ? 2u : 1u;
+                    }
+
+                    const uint64_t field_off = base_off + off_v.val;
+                    if (nested_md != UINT32_MAX) {
+                        const uint32_t sub_base_id = has_ind_id_off ? (base_id + ind_id_off) : base_id;
+                        const uint32_t reps = std::max(1u, arr_v.val);
+                        uint32_t cur_id = sub_base_id;
+                        for (uint32_t r = 0u; r < reps && out_fields->size() < 4096u; ++r) {
+                            const size_t before = out_fields->size();
+                            walk_sinfo(nested_md, field_off + static_cast<uint64_t>(r) * sz_v.val,
+                                       cur_id, depth + 1u);
+                            uint32_t max_end = cur_id;
+                            for (size_t fi = before; fi < out_fields->size(); ++fi) {
+                                const uint32_t end_id =
+                                    (*out_fields)[fi].index + std::max(1u, (*out_fields)[fi].array_length);
+                                if (end_id > max_end) max_end = end_id;
+                            }
+                            cur_id = max_end;
+                        }
+                        continue;
+                    }
+
+                    // Leaf field: extract kind tag, explicit [[id(N)]], and array count from ind_arg_md.
+                    std::string kind_tag;
+                    bool has_loc = false;
+                    uint32_t loc_id = 0u;
+                    uint32_t loc_cnt = 1u;
+                    if (ind_arg_md != UINT32_MAX && ind_arg_md < mod.md_items.size()) {
+                        const auto aops = decode_air_node_ops(mod, mod.md_items[ind_arg_md]);
+                        for (size_t k = 1u; k < aops.size(); ++k) {
+                            if (aops[k] >= mod.md_items.size()) continue;
+                            const MdItem& am = mod.md_items[aops[k]];
+                            if (am.kind != MdItem::Kind::String) continue;
+                            if (kind_tag.empty() &&
+                                (am.str == "air.indirect_constant" || am.str == "air.buffer" ||
+                                 am.str == "air.texture" || am.str == "air.sampler" ||
+                                 am.str == "air.indirect_command_buffer" ||
+                                 am.str == "air.render_pipeline" || am.str == "air.compute_pipeline" ||
+                                 am.str == "air.visible_function_table" ||
+                                 am.str == "air.intersection_function_table" ||
+                                 am.str == "air.primitive_acceleration_structure" ||
+                                 am.str == "air.instance_acceleration_structure")) {
+                                kind_tag = am.str;
+                            } else if (am.str == "air.location_index" && k + 1u < aops.size()) {
+                                if (const OptU32 lv = md_item_u32(mod, aops[k + 1u]); lv.has) {
+                                    loc_id = lv.val;
+                                    has_loc = true;
+                                }
+                                if (k + 2u < aops.size()) {
+                                    if (const OptU32 cv = md_item_u32(mod, aops[k + 2u]);
+                                        cv.has && cv.val > 0u) {
+                                        loc_cnt = cv.val;
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    uint32_t total_count = 1u;
+                    uint32_t elem_bytes = sz_v.val;
+                    if (arr_v.val > 0u) {
+                        // Inner array entry (`!22`): sz_v is per-element byte stride, arr_v is count.
+                        total_count = arr_v.val * loc_cnt;
+                        elem_bytes = (loc_cnt > 1u && sz_v.val >= loc_cnt) ? (sz_v.val / loc_cnt) : sz_v.val;
+                    } else if (loc_cnt > 1u) {
+                        // Outer array entry (`!18` + `!20`): sz_v is total bytes across `loc_cnt` elements.
+                        total_count = loc_cnt;
+                        elem_bytes = std::max(1u, sz_v.val / loc_cnt);
+                    }
+                    const uint32_t field_id = has_loc ? (base_id + loc_id) : fallback_id;
+                    fallback_id = std::max(fallback_id, field_id + total_count);
+
+                    ArgBufferFieldInfo f{};
+                    f.index = field_id;
+                    f.array_length = total_count;
+                    f.mtl_data_type = classify_type_str(type_str, kind_tag, elem_bytes);
+                    f.byte_offset = field_off;
+                    f.element_size = std::max(1u, elem_bytes);
+                    f.element_stride = f.element_size;
+                    f.alignment = (f.element_size >= 16u)
+                                      ? 16u
+                                      : ((f.element_size >= 8u)
+                                             ? 8u
+                                             : ((f.element_size >= 4u) ? 4u : f.element_size));
+                    out_fields->push_back(f);
+                }
+            };
+
+        walk_sinfo(found_struct_info_md, 0u, 0u, 0u);
+        if (!out_fields->empty()) {
+            uint64_t end_off = 0u;
+            uint64_t max_al = 1u;
+            for (const auto& f : *out_fields) {
+                const uint64_t fend =
+                    f.byte_offset + static_cast<uint64_t>(f.element_stride) * std::max(1u, f.array_length);
+                if (fend > end_off) end_off = fend;
+                if (f.alignment > max_al) max_al = f.alignment;
+            }
+            const uint64_t eff_al = std::max<uint64_t>(max_al, found_buf_align);
+            const uint64_t aligned_end = (end_off + eff_al - 1u) & ~(eff_al - 1u);
+            if (out_struct_size) *out_struct_size = std::max<uint64_t>(aligned_end, found_buf_size);
+            if (out_struct_align) *out_struct_align = eff_al;
+            return true;
+        }
+    }
+
+    // Resolve the LLVM StructType behind parameter `found_arg_idx`.
+    uint32_t struct_ty_id = UINT32_MAX;
+    const BcFuncDecl& fdecl = mod.functions[found_fn_idx];
+    const TypeDesc* fty = mod.get_type(fdecl.func_type_id);
+    if (fty && fty->kind == TypeDesc::Kind::Function && found_arg_idx < fty->members.size()) {
+        const TypeDesc* pty = mod.get_type(fty->members[found_arg_idx]);
+        if (pty && pty->kind == TypeDesc::Kind::Pointer && !pty->opaque_ptr) {
+            const TypeDesc* elem = mod.get_type(pty->pointee_or_elem);
+            if (elem && elem->kind == TypeDesc::Kind::Struct) {
+                struct_ty_id = pty->pointee_or_elem;
+            }
+        }
+    }
+    // Opaque-pointer fallback: match `air.arg_type_name` against named structs in `mod.types`.
+    if (struct_ty_id == UINT32_MAX && !found_type_name.empty()) {
+        std::string needle = found_type_name;
+        for (const char* pfx : {"const ", "device ", "constant ", "struct "}) {
+            if (needle.rfind(pfx, 0u) == 0u) needle.erase(0u, std::strlen(pfx));
+        }
+        while (!needle.empty() && (needle.back() == '*' || needle.back() == '&' || needle.back() == ' ')) {
+            needle.pop_back();
+        }
+        if (!needle.empty()) {
+            for (uint32_t tid = 0u; tid < mod.types.size(); ++tid) {
+                const TypeDesc& td = mod.types[tid];
+                if (td.kind == TypeDesc::Kind::Struct && !td.struct_name.empty() &&
+                    (td.struct_name == needle ||
+                     td.struct_name == ("struct." + needle) ||
+                     (td.struct_name.size() > needle.size() &&
+                      td.struct_name.compare(td.struct_name.size() - needle.size(), needle.size(), needle) == 0))) {
+                    struct_ty_id = tid;
+                    break;
+                }
+            }
+        }
+    }
+    const TypeDesc* st = (struct_ty_id != UINT32_MAX) ? mod.get_type(struct_ty_id) : nullptr;
+    if (!st || st->kind != TypeDesc::Kind::Struct || st->members.empty()) {
+        return false;
+    }
+
+    auto classify_air_leaf_mtl_type = [&](uint32_t tid) noexcept -> uint32_t {
+        const TypeDesc* t = mod.get_type(tid);
+        if (!t) return 60u; // Pointer
+        switch (t->kind) {
+        case TypeDesc::Kind::Pointer: {
+            const TypeDesc* pt = t->opaque_ptr ? nullptr : mod.get_type(t->pointee_or_elem);
+            if (pt && pt->kind == TypeDesc::Kind::Struct) {
+                if (pt->struct_name.find("texture") != std::string::npos) return 58u; // MTLDataTypeTexture
+                if (pt->struct_name.find("sampler") != std::string::npos) return 59u; // MTLDataTypeSampler
+            }
+            return 60u; // MTLDataTypePointer
+        }
+        case TypeDesc::Kind::Float:
+            return 3u; // Float
+        case TypeDesc::Kind::Half:
+        case TypeDesc::Kind::BFloat:
+            return 16u; // Half
+        case TypeDesc::Kind::Integer:
+            if (t->bit_width <= 1u) return 53u;  // Bool
+            if (t->bit_width <= 8u) return 49u;  // UChar
+            if (t->bit_width <= 16u) return 41u; // UShort
+            if (t->bit_width <= 32u) return 33u; // UInt
+            return 125u;                         // ULong (64-bit)
+        case TypeDesc::Kind::Vector: {
+            const TypeDesc* et = mod.get_type(t->pointee_or_elem);
+            const uint32_t n = std::clamp<uint32_t>(t->num_elts, 2u, 4u);
+            if (et && et->kind == TypeDesc::Kind::Float) return 3u + (n - 1u);
+            if (et && et->kind == TypeDesc::Kind::Half) return 16u + (n - 1u);
+            if (et && et->kind == TypeDesc::Kind::Integer) {
+                if (et->bit_width <= 8u) return 49u + (n - 1u);
+                if (et->bit_width <= 16u) return 41u + (n - 1u);
+                if (et->bit_width <= 32u) return 33u + (n - 1u);
+                return 125u + (n - 1u);
+            }
+            return 6u; // Float4
+        }
+        default:
+            return 60u;
+        }
+    };
+
+    uint32_t next_id = 0u;
+    std::function<void(uint32_t, uint64_t, uint32_t)> walk_struct =
+        [&](uint32_t st_tid, uint64_t base_off, uint32_t depth) {
+            if (depth > 8u) return;
+            const TypeDesc* cur = mod.get_type(st_tid);
+            if (!cur || cur->kind != TypeDesc::Kind::Struct) return;
+            for (uint32_t mi = 0u; mi < cur->members.size(); ++mi) {
+                const uint32_t mtid = cur->members[mi];
+                const uint64_t moff = base_off + struct_member_offset(mod, st_tid, mi);
+                const TypeDesc* mt = mod.get_type(mtid);
+                if (!mt) continue;
+                if (mt->kind == TypeDesc::Kind::Struct) {
+                    if (mt->struct_name.find("texture") != std::string::npos ||
+                        mt->struct_name.find("sampler") != std::string::npos ||
+                        mt->struct_name.find("command_buffer") != std::string::npos ||
+                        mt->struct_name.find("pipeline_state") != std::string::npos ||
+                        mt->struct_name.find("acceleration_structure") != std::string::npos ||
+                        mt->struct_name.find("function_table") != std::string::npos) {
+                        const auto [ms, ma] = type_size_align(mod, mtid);
+                        ArgBufferFieldInfo f{};
+                        f.index = next_id++;
+                        f.mtl_data_type = (mt->struct_name.find("sampler") != std::string::npos) ? 59u : 58u;
+                        f.byte_offset = moff;
+                        f.element_size = std::max(8u, ms);
+                        f.element_stride = f.element_size;
+                        f.alignment = std::max(8u, ma);
+                        out_fields->push_back(f);
+                    } else if (!mt->members.empty()) {
+                        walk_struct(mtid, moff, depth + 1u);
+                    }
+                } else if (mt->kind == TypeDesc::Kind::Array && mt->num_elts > 0u) {
+                    const auto [es, ea] = type_size_align(mod, mt->pointee_or_elem);
+                    const uint32_t al = std::max(1u, ea);
+                    const uint32_t stride = (es + al - 1u) & ~(al - 1u);
+                    const TypeDesc* et = mod.get_type(mt->pointee_or_elem);
+                    if (et && et->kind == TypeDesc::Kind::Struct && !et->members.empty() &&
+                        et->struct_name.find("texture") == std::string::npos &&
+                        et->struct_name.find("sampler") == std::string::npos) {
+                        for (uint32_t ei = 0u; ei < mt->num_elts && out_fields->size() < 4096u; ++ei) {
+                            walk_struct(mt->pointee_or_elem, moff + static_cast<uint64_t>(ei) * stride, depth + 1u);
+                        }
+                    } else {
+                        ArgBufferFieldInfo f{};
+                        f.index = next_id;
+                        f.array_length = mt->num_elts;
+                        f.mtl_data_type = classify_air_leaf_mtl_type(mt->pointee_or_elem);
+                        f.byte_offset = moff;
+                        f.element_size = std::max(1u, es);
+                        f.element_stride = std::max(1u, stride);
+                        f.alignment = al;
+                        out_fields->push_back(f);
+                        next_id += mt->num_elts;
+                    }
+                } else {
+                    const auto [ms, ma] = type_size_align(mod, mtid);
+                    ArgBufferFieldInfo f{};
+                    f.index = next_id++;
+                    f.mtl_data_type = classify_air_leaf_mtl_type(mtid);
+                    f.byte_offset = moff;
+                    f.element_size = std::max(1u, ms);
+                    f.element_stride = std::max(1u, ms);
+                    f.alignment = std::max(1u, ma);
+                    out_fields->push_back(f);
+                }
+            }
+        };
+
+    walk_struct(struct_ty_id, 0u, 0u);
+    if (out_fields->empty()) return false;
+
+    const auto [ssz, sal] = type_size_align(mod, struct_ty_id);
+    if (out_struct_size) *out_struct_size = std::max<uint64_t>(ssz, found_buf_size);
+    if (out_struct_align) *out_struct_align = std::max<uint64_t>(std::max(1u, sal), found_buf_align);
+    return true;
+}
+
 } // namespace snapmetal::compiler
+
+namespace snapmetal::compiler::stitch_kernel {
+#include "stitch_kernel_air.inc"
+const uint8_t* wrapper_air(size_t* out_size) noexcept {
+    if (out_size) *out_size = sizeof(kStitchKernelAir);
+    return kStitchKernelAir;
+}
+} // namespace snapmetal::compiler::stitch_kernel

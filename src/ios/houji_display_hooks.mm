@@ -25,8 +25,10 @@
 //     SwiftUI ConcentricRectangle. Hooking sbh_initWithCornerMetrics: + SBSceneSettingsUpdater
 //     + sweeping early FBSceneManager scenes fixes secondary screens across every system & 3rd-party app.
 
+#import <CoreFoundation/CoreFoundation.h>
 #import <CoreGraphics/CGGeometry.h>
 #import <Foundation/Foundation.h>
+#import <dispatch/dispatch.h>
 #import <objc/message.h>
 #import <objc/runtime.h>
 #import <os/log.h>
@@ -40,7 +42,9 @@
 #include <dlfcn.h>
 #include <mach-o/dyld.h>
 #include <mach-o/loader.h>
+#include <notify.h>
 #include <stdlib.h>
+#include <unistd.h>
 
 namespace {
 
@@ -77,31 +81,79 @@ std::atomic<bool> gHookedAppSupportContext{false};
 std::atomic<bool> gHookedApertureMetrics{false};
 std::atomic<bool> gHookedDisplayShape{false};
 std::atomic<bool> gHookedCornerMetrics{false};
+std::atomic<bool> gHookedBsCornerInit{false};
 std::atomic<bool> gHookedSceneSettingsUpdater{false};
 std::atomic<bool> gRefreshedEarlyScenes{false};
 std::atomic<bool> gScheduledApertureRefresh{false};
 std::atomic<bool> gHookedUIScreen{false};
+std::atomic<bool> gHookedUIScreenPublicCorner{false};
+std::atomic<bool> gHookedUIScreenScreenCorner{false};
 std::atomic<bool> gHookedExclusionArea{false};
+std::atomic<bool> gHookedCADisplayCorner{false};
+std::atomic<bool> gHookedCAWindowServerDisplayCorner{false};
 std::atomic<bool> gHookedClassicMode{false};
+std::atomic<bool> gHookedBezelEffects{false};
+std::atomic<bool> gHookedVolumeHudRightEdge{false};
 std::atomic<bool> gPatchedSbCornerStatic{false};
+std::atomic<bool> gStartedBackboardOrientBridge{false};
+std::atomic<int32_t> gLastOrientSent{0};
+std::atomic<bool> gOrientDispatchInFlight{false};
 
 using FnId0 = id (*)(id, SEL);
 using FnIdU = id (*)(id, SEL, NSUInteger);
 using FnIdCornerMetrics = id (*)(id, SEL, SBHCornerMetrics);
+using FnId4F = id (*)(id, SEL, CGFloat, CGFloat, CGFloat, CGFloat);
 using FnVoidId = void (*)(id, SEL, id);
 using FnDouble0 = CGFloat (*)(id, SEL);
 using FnSize0 = CGSize (*)(id, SEL);
 using FnRect0 = CGRect (*)(id, SEL);
+using FnAxis0 = NSInteger (*)(id, SEL);
+using FnElasticCenter = CGPoint (*)(id, SEL, NSInteger, CGSize, CGRect);
 
 FnId0 gOrigSbDefaultContext = nullptr;
 FnId0 gOrigMainDeviceContext = nullptr;
 FnIdU gOrigDisplayShapeForScreenType = nullptr;
 FnId0 gOrigThisDeviceDisplayShape = nullptr;
 FnIdCornerMetrics gOrigSbhInitWithCornerMetrics = nullptr;
+FnId4F gOrigBsCornerInit = nullptr;
 FnVoidId gOrigSetCornerRadiusConfiguration = nullptr;
 FnDouble0 gOrigUIScreenCornerRadius = nullptr;
 FnDouble0 gOrigUIScreenCornerRadiusIgnoringZoom = nullptr;
+FnDouble0 gOrigUIScreenPublicDisplayCornerRadius = nullptr;
+FnDouble0 gOrigUIScreenScreenCornerRadius = nullptr;
 FnId0 gOrigUIScreenExclusionArea = nullptr;
+FnDouble0 gOrigCADisplayCornerRadius = nullptr;
+FnDouble0 gOrigCAWindowServerDisplayCornerRadius = nullptr;
+FnElasticCenter gOrigElasticCenter = nullptr;
+
+thread_local bool tInBsCornerInit = false;
+
+BOOL swizzled_deviceSupportsHWButtonBezelEffects(id, SEL) {
+    return YES;
+}
+
+NSUInteger swizzled_volumeAttachmentIgnoredOrientations(id, SEL) {
+    // Stock iPhone (left-edge volume buttons) returns 8 (LandscapeRight).
+    // Xiaomi 14 has all 3 physical buttons on the RIGHT edge -> mirror to 16 (LandscapeLeft).
+    return 16u;
+}
+
+CGPoint swizzled_elasticCenterForState(id self, SEL _cmd, NSInteger state, CGSize sliderSize, CGRect bounds) {
+    CGPoint pt = gOrigElasticCenter ? gOrigElasticCenter(self, _cmd, state, sliderSize, bounds) : CGPoint{0.0, 0.0};
+    static Class sVolCls = nil;
+    if (!sVolCls) sVolCls = objc_getClass("SBElasticVolumeViewController");
+    if (sVolCls && [self isKindOfClass:sVolCls]) {
+        SEL axisSel = sel_registerName("axis");
+        if ([self respondsToSelector:axisSel] &&
+            ((FnAxis0)objc_msgSend)(self, axisSel) == 2) {
+            // Mirror portrait Volume HUD center (both offscreen state 0 and onscreen states 1..3)
+            // from LEFT edge to RIGHT edge so it aligns with Xiaomi 14's right-side volume rocker
+            // and moves smoothly leftward in lockstep with DropletUI's right-edge bezel bulge.
+            pt.x = bounds.origin.x + bounds.size.width - pt.x;
+        }
+    }
+    return pt;
+}
 
 BOOL swizzled_isClassic(id, SEL) {
     return NO;
@@ -156,10 +208,13 @@ void loadDisplayConfigOnce() {
         double islandH = kDefaultIslandHeightPt;
         double islandY = kDefaultIslandTopInsetPt;
 
-        NSArray *paths = @[
+        const char *prog = getprogname();
+        const bool canReadSbPrefs =
+            prog && (std::strcmp(prog, "SpringBoard") == 0 || std::strcmp(prog, "backboardd") == 0);
+        NSArray *paths = canReadSbPrefs ? @[
             @"/private/var/preferences/com.apple.springboard.plist",
             @"/private/var/mobile/Library/Preferences/com.apple.springboard.plist",
-        ];
+        ] : @[];
         for (NSString *path in paths) {
             NSDictionary *prefs = [NSDictionary dictionaryWithContentsOfFile:path];
             if (![prefs isKindOfClass:[NSDictionary class]]) continue;
@@ -285,8 +340,15 @@ id swizzled_sb_thisDeviceDisplayShape(id self, SEL _cmd) {
     return gOrigThisDeviceDisplayShape ? gOrigThisDeviceDisplayShape(self, _cmd) : nil;
 }
 
+bool isStockDisplayCornerRadius(CGFloat r) {
+    const double d = static_cast<double>(r);
+    // Clamp only stock iPhone display corner radii ([46, 70] pt, e.g. 47.33/48/55/62 pt)
+    // while leaving normal UI element radii (e.g. 8/12/20 pt) completely untouched.
+    return d >= 46.0 && d <= 70.0 && std::fabs(d - gCornerRadiusPt) > 0.25;
+}
+
 CGFloat fixCornerValue(CGFloat r) {
-    return (r > 50.0) ? static_cast<CGFloat>(gCornerRadiusPt) : r;
+    return isStockDisplayCornerRadius(r) ? static_cast<CGFloat>(gCornerRadiusPt) : r;
 }
 
 id clampedCornerRadiusConfigIfNeeded(id cfg) {
@@ -303,7 +365,8 @@ id clampedCornerRadiusConfigIfNeeded(id cfg) {
     const CGFloat bl = ((CGFloat (*)(id, SEL))objc_msgSend)(cfg, selBL);
     const CGFloat br = ((CGFloat (*)(id, SEL))objc_msgSend)(cfg, selBR);
     const CGFloat tr = ((CGFloat (*)(id, SEL))objc_msgSend)(cfg, selTR);
-    if (tl <= 50.0 && bl <= 50.0 && br <= 50.0 && tr <= 50.0) {
+    if (!isStockDisplayCornerRadius(tl) && !isStockDisplayCornerRadius(bl) &&
+        !isStockDisplayCornerRadius(br) && !isStockDisplayCornerRadius(tr)) {
         return cfg;
     }
     Class cls = objc_getClass("BSCornerRadiusConfiguration");
@@ -314,6 +377,20 @@ id clampedCornerRadiusConfigIfNeeded(id cfg) {
     id rebuilt = ((id (*)(id, SEL, CGFloat, CGFloat, CGFloat, CGFloat))objc_msgSend)(
         raw, initSel, fixCornerValue(tl), fixCornerValue(bl), fixCornerValue(br), fixCornerValue(tr));
     return rebuilt ? [rebuilt autorelease] : cfg;
+}
+
+id swizzled_bsCornerInit(id self, SEL _cmd, CGFloat tl, CGFloat bl, CGFloat br, CGFloat tr) {
+    if (tInBsCornerInit) {
+        return gOrigBsCornerInit ? gOrigBsCornerInit(self, _cmd, tl, bl, br, tr) : nil;
+    }
+    tInBsCornerInit = true;
+    tl = fixCornerValue(tl);
+    bl = fixCornerValue(bl);
+    br = fixCornerValue(br);
+    tr = fixCornerValue(tr);
+    id res = gOrigBsCornerInit ? gOrigBsCornerInit(self, _cmd, tl, bl, br, tr) : nil;
+    tInBsCornerInit = false;
+    return res;
 }
 
 id swizzled_sbh_initWithCornerMetrics(id self, SEL _cmd, SBHCornerMetrics m) {
@@ -512,15 +589,37 @@ void scheduleSystemApertureRefresh() {
 
 CGFloat swizzled_uiScreenCornerRadius(id self, SEL _cmd) {
     const CGFloat r = gOrigUIScreenCornerRadius ? gOrigUIScreenCornerRadius(self, _cmd) : 0.0;
-    if (r > 50.0) return static_cast<CGFloat>(gCornerRadiusPt);
-    return r;
+    return fixCornerValue(r);
 }
 
 CGFloat swizzled_uiScreenCornerRadiusIgnoringZoom(id self, SEL _cmd) {
     const CGFloat r =
         gOrigUIScreenCornerRadiusIgnoringZoom ? gOrigUIScreenCornerRadiusIgnoringZoom(self, _cmd) : 0.0;
-    if (r > 50.0) return static_cast<CGFloat>(gCornerRadiusPt);
-    return r;
+    return fixCornerValue(r);
+}
+
+CGFloat swizzled_uiScreenPublicDisplayCornerRadius(id self, SEL _cmd) {
+    const CGFloat r =
+        gOrigUIScreenPublicDisplayCornerRadius ? gOrigUIScreenPublicDisplayCornerRadius(self, _cmd) : 0.0;
+    return fixCornerValue(r);
+}
+
+CGFloat swizzled_uiScreenScreenCornerRadius(id self, SEL _cmd) {
+    const CGFloat r =
+        gOrigUIScreenScreenCornerRadius ? gOrigUIScreenScreenCornerRadius(self, _cmd) : 0.0;
+    return fixCornerValue(r);
+}
+
+CGFloat swizzled_caDisplayCornerRadius(id self, SEL _cmd) {
+    const CGFloat r = gOrigCADisplayCornerRadius ? gOrigCADisplayCornerRadius(self, _cmd) : 0.0;
+    return fixCornerValue(r);
+}
+
+CGFloat swizzled_caWindowServerDisplayCornerRadius(id self, SEL _cmd) {
+    const CGFloat r = gOrigCAWindowServerDisplayCornerRadius
+                          ? gOrigCAWindowServerDisplayCornerRadius(self, _cmd)
+                          : 0.0;
+    return fixCornerValue(r);
 }
 
 id swizzled_uiScreenExclusionArea(id self, SEL _cmd) {
@@ -565,12 +664,13 @@ void patchCachedSpringBoardCornerRadiusIfAlreadyInitialized() {
         if (!machHeaderMatchesUuid(mh, kSpringBoard24A446Uuid)) break;
         auto *cachedRadius =
             reinterpret_cast<double *>(reinterpret_cast<uintptr_t>(mh) + kSpringBoard24A446CornerRadiusOffset);
-        if (std::fabs(*cachedRadius - 55.0) < 0.05) {
+        const double oldVal = *cachedRadius;
+        if (std::fabs(oldVal - 55.0) < 0.05 || std::fabs(oldVal - 62.0) < 0.05) {
             *cachedRadius = gCornerRadiusPt;
             gPatchedSbCornerStatic.store(true, std::memory_order_release);
             os_log(OS_LOG_DEFAULT,
-                   "H27-DISPLAY-HOOK: updated cached _SBScreenDisplayCornerRadius 55.0 -> %.3f pt",
-                   gCornerRadiusPt);
+                   "H27-DISPLAY-HOOK: updated cached _SBScreenDisplayCornerRadius %.2f -> %.3f pt",
+                   oldVal, gCornerRadiusPt);
         }
         break;
     }
@@ -633,8 +733,9 @@ void installSpringBoardHooks() {
         if (Class cls = objc_getClass("SBApplicationSupportServiceRequestContext")) {
             if (Method m = class_getInstanceMethod(cls, sel_registerName("_main_deviceContext"))) {
                 if (!gHookedAppSupportContext.exchange(true, std::memory_order_acq_rel)) {
-                    gOrigMainDeviceContext = reinterpret_cast<FnId0>(
-                        method_setImplementation(m, reinterpret_cast<IMP>(swizzled_main_deviceContext)));
+                    gOrigMainDeviceContext = reinterpret_cast<FnId0>(method_getImplementation(m));
+                    std::atomic_thread_fence(std::memory_order_release);
+                    method_setImplementation(m, reinterpret_cast<IMP>(swizzled_main_deviceContext));
                 }
             }
         }
@@ -646,8 +747,9 @@ void installSpringBoardHooks() {
         if (Class cls = objc_getClass("BSCornerRadiusConfiguration")) {
             if (Method m = class_getInstanceMethod(cls, sel_registerName("sbh_initWithCornerMetrics:"))) {
                 if (!gHookedCornerMetrics.exchange(true, std::memory_order_acq_rel)) {
-                    gOrigSbhInitWithCornerMetrics = reinterpret_cast<FnIdCornerMetrics>(
-                        method_setImplementation(m, reinterpret_cast<IMP>(swizzled_sbh_initWithCornerMetrics)));
+                    gOrigSbhInitWithCornerMetrics = reinterpret_cast<FnIdCornerMetrics>(method_getImplementation(m));
+                    std::atomic_thread_fence(std::memory_order_release);
+                    method_setImplementation(m, reinterpret_cast<IMP>(swizzled_sbh_initWithCornerMetrics));
                 }
             }
         }
@@ -657,8 +759,9 @@ void installSpringBoardHooks() {
         if (Class cls = objc_getClass("SBSceneSettingsUpdater")) {
             if (Method m = class_getInstanceMethod(cls, sel_registerName("setCornerRadiusConfiguration:"))) {
                 if (!gHookedSceneSettingsUpdater.exchange(true, std::memory_order_acq_rel)) {
-                    gOrigSetCornerRadiusConfiguration = reinterpret_cast<FnVoidId>(
-                        method_setImplementation(m, reinterpret_cast<IMP>(swizzled_setCornerRadiusConfiguration)));
+                    gOrigSetCornerRadiusConfiguration = reinterpret_cast<FnVoidId>(method_getImplementation(m));
+                    std::atomic_thread_fence(std::memory_order_release);
+                    method_setImplementation(m, reinterpret_cast<IMP>(swizzled_setCornerRadiusConfiguration));
                 }
             }
         }
@@ -687,10 +790,190 @@ void installSpringBoardHooks() {
         }
     }
 
+    if (!gHookedBezelEffects.load(std::memory_order_acquire)) {
+        if (Class platCls = objc_getClass("SBPlatformController")) {
+            if (Method m = class_getInstanceMethod(platCls, sel_registerName("deviceSupportsHWButtonBezelEffects"))) {
+                if (!gHookedBezelEffects.exchange(true, std::memory_order_acq_rel)) {
+                    method_setImplementation(m, reinterpret_cast<IMP>(swizzled_deviceSupportsHWButtonBezelEffects));
+                }
+            }
+        }
+    }
+
+    if (!gHookedVolumeHudRightEdge.load(std::memory_order_acquire)) {
+        Class valCls = objc_getClass("SBElasticValueViewController");
+        Class volCls = objc_getClass("SBElasticVolumeViewController");
+        Method mCenter = valCls ? class_getInstanceMethod(valCls, sel_registerName("centerForState:sliderSize:bounds:")) : nullptr;
+        Method mOrient = volCls ? class_getInstanceMethod(volCls, sel_registerName("attachmentIgnoredOrientations")) : nullptr;
+        if (mCenter) {
+            if (!gHookedVolumeHudRightEdge.exchange(true, std::memory_order_acq_rel)) {
+                gOrigElasticCenter = reinterpret_cast<FnElasticCenter>(method_getImplementation(mCenter));
+                std::atomic_thread_fence(std::memory_order_release);
+                method_setImplementation(mCenter, reinterpret_cast<IMP>(swizzled_elasticCenterForState));
+                if (mOrient) {
+                    method_setImplementation(mOrient, reinterpret_cast<IMP>(swizzled_volumeAttachmentIgnoredOrientations));
+                }
+            }
+        }
+    }
+
     patchCachedSpringBoardCornerRadiusIfAlreadyInitialized();
     scheduleEarlyScenesCornerRadiusSweep();
     scheduleSystemApertureRefresh();
 }
+
+bool isBackboarddProcess();
+
+namespace {
+
+using IoObjectDyn = uint32_t;
+using IoIteratorDyn = uint32_t;
+using IoRegistryEntryDyn = uint32_t;
+
+struct BackboardIoKitApi {
+    CFMutableDictionaryRef (*serviceMatching)(const char *);
+    int (*getMatchingServices)(uint32_t, CFDictionaryRef, IoIteratorDyn *);
+    IoObjectDyn (*iteratorNext)(IoIteratorDyn);
+    CFTypeRef (*createCFProperty)(IoRegistryEntryDyn, CFStringRef, CFAllocatorRef, uint32_t);
+    int (*objectRelease)(IoObjectDyn);
+    bool resolved;
+};
+
+BackboardIoKitApi gOrientIoKit{};
+IoRegistryEntryDyn gOrientAccelService = 0u;
+
+bool ensureOrientIoKitResolved() {
+    if (gOrientIoKit.resolved) return true;
+    void *h = dlopen("/System/Library/Frameworks/IOKit.framework/IOKit", RTLD_LAZY | RTLD_LOCAL);
+    if (!h) return false;
+    gOrientIoKit.serviceMatching =
+        reinterpret_cast<CFMutableDictionaryRef (*)(const char *)>(dlsym(h, "IOServiceMatching"));
+    gOrientIoKit.getMatchingServices =
+        reinterpret_cast<int (*)(uint32_t, CFDictionaryRef, IoIteratorDyn *)>(
+            dlsym(h, "IOServiceGetMatchingServices"));
+    gOrientIoKit.iteratorNext =
+        reinterpret_cast<IoObjectDyn (*)(IoIteratorDyn)>(dlsym(h, "IOIteratorNext"));
+    gOrientIoKit.createCFProperty =
+        reinterpret_cast<CFTypeRef (*)(IoRegistryEntryDyn, CFStringRef, CFAllocatorRef, uint32_t)>(
+            dlsym(h, "IORegistryEntryCreateCFProperty"));
+    gOrientIoKit.objectRelease =
+        reinterpret_cast<int (*)(IoObjectDyn)>(dlsym(h, "IOObjectRelease"));
+    gOrientIoKit.resolved =
+        gOrientIoKit.serviceMatching && gOrientIoKit.getMatchingServices &&
+        gOrientIoKit.iteratorNext && gOrientIoKit.createCFProperty && gOrientIoKit.objectRelease;
+    return gOrientIoKit.resolved;
+}
+
+bool readOrientFromService(IoRegistryEntryDyn svc, int32_t *outOrient) {
+    if (!svc || !outOrient) return false;
+    CFTypeRef prop = gOrientIoKit.createCFProperty(svc, CFSTR("HoujiDeviceOrientation"), kCFAllocatorDefault, 0u);
+    if (!prop) return false;
+    bool ok = false;
+    if (CFGetTypeID(prop) == CFNumberGetTypeID()) {
+        int32_t v = 0;
+        if (CFNumberGetValue(static_cast<CFNumberRef>(prop), kCFNumberSInt32Type, &v) && v >= 1 && v <= 4) {
+            *outOrient = v;
+            ok = true;
+        }
+    }
+    CFRelease(prop);
+    return ok;
+}
+
+bool pollKernelDeviceOrientation(int32_t *outOrient) {
+    if (!ensureOrientIoKitResolved()) return false;
+    if (gOrientAccelService != 0u) {
+        if (readOrientFromService(gOrientAccelService, outOrient)) return true;
+        gOrientIoKit.objectRelease(gOrientAccelService);
+        gOrientAccelService = 0u;
+    }
+    CFMutableDictionaryRef matching = gOrientIoKit.serviceMatching("HoujiSensorsHidNative");
+    if (!matching) return false;
+    IoIteratorDyn iter = 0u;
+    if (gOrientIoKit.getMatchingServices(0u, matching, &iter) != 0 || iter == 0u) {
+        return false;
+    }
+    bool found = false;
+    while (IoObjectDyn svc = gOrientIoKit.iteratorNext(iter)) {
+        if (readOrientFromService(svc, outOrient)) {
+            gOrientAccelService = svc; /* keep retained for fast steady-state polling */
+            found = true;
+            break;
+        }
+        gOrientIoKit.objectRelease(svc);
+    }
+    gOrientIoKit.objectRelease(iter);
+    return found;
+}
+
+void pollAndDispatchBackboardOrientation() {
+    int32_t orient = 0;
+    if (!pollKernelDeviceOrientation(&orient)) return;
+    if (orient == gLastOrientSent.load(std::memory_order_acquire)) return;
+    if (gOrientDispatchInFlight.exchange(true, std::memory_order_acq_rel)) return;
+    dispatch_async(dispatch_get_main_queue(), ^{
+        @autoreleasepool {
+            Class cls = objc_getClass("BKHIDSystemInterface");
+            SEL sharedSel = sel_registerName("sharedInstance");
+            SEL recvSel = sel_registerName("hidSystem:receivedUpdatedDeviceOrientation:");
+            if (cls && [cls respondsToSelector:sharedSel]) {
+                id iface = ((id (*)(id, SEL))objc_msgSend)((id)cls, sharedSel);
+                if (iface && [iface respondsToSelector:recvSel]) {
+                    ((void (*)(id, SEL, id, long long))objc_msgSend)(
+                        iface, recvSel, nil, static_cast<long long>(orient));
+                    gLastOrientSent.store(orient, std::memory_order_release);
+                    os_log(OS_LOG_DEFAULT, "H27-ORIENT: -> %d", orient);
+                }
+            }
+        }
+        gOrientDispatchInFlight.store(false, std::memory_order_release);
+    });
+}
+
+void startBackboardOrientationBridgeOnce() {
+    if (!isBackboarddProcess()) return;
+    if (gStartedBackboardOrientBridge.exchange(true, std::memory_order_acq_rel)) return;
+
+    dispatch_queue_attr_t attr =
+        dispatch_queue_attr_make_with_qos_class(DISPATCH_QUEUE_SERIAL, QOS_CLASS_UTILITY, 0);
+    dispatch_queue_t q = dispatch_queue_create("org.houji.backboardd.orientation", attr);
+    if (!q) return;
+
+    dispatch_source_t timer = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0, q);
+    if (!timer) {
+        dispatch_release(q);
+        return;
+    }
+
+    constexpr uint64_t kPollNs = 150ULL * NSEC_PER_MSEC;
+    constexpr uint64_t kLeewayNs = 30ULL * NSEC_PER_MSEC;
+    // Wait 3 s after backboardd start so BKHIDSystemInterface + kernel sensors settle first.
+    dispatch_source_set_timer(
+        timer, dispatch_time(DISPATCH_TIME_NOW, static_cast<int64_t>(3ULL * NSEC_PER_SEC)),
+        kPollNs, kLeewayNs);
+    dispatch_source_set_event_handler(timer, ^{
+        pollAndDispatchBackboardOrientation();
+    });
+
+    // Zero CPU & zero wakeups while display is blanked: pause timer on screen-off, resume on wake.
+    int blankTok = NOTIFY_TOKEN_INVALID;
+    (void)notify_register_dispatch("com.apple.springboard.hasBlankedScreen", &blankTok, q, ^(int tok) {
+        uint64_t blanked = 0ULL;
+        (void)notify_get_state(tok, &blanked);
+        if (blanked != 0ULL) {
+            dispatch_source_set_timer(timer, DISPATCH_TIME_FOREVER, DISPATCH_TIME_FOREVER, 0ULL);
+        } else {
+            dispatch_source_set_timer(
+                timer, dispatch_time(DISPATCH_TIME_NOW, static_cast<int64_t>(kPollNs)),
+                kPollNs, kLeewayNs);
+            pollAndDispatchBackboardOrientation();
+        }
+    });
+
+    dispatch_resume(timer);
+}
+
+} // namespace
 
 void installUIScreenCornerGuard() {
     if (Class cls = objc_getClass("UIScreen")) {
@@ -700,25 +983,90 @@ void installUIScreenCornerGuard() {
             if (m1 || m2) {
                 if (!gHookedUIScreen.exchange(true, std::memory_order_acq_rel)) {
                     if (m1) {
-                        gOrigUIScreenCornerRadius = reinterpret_cast<FnDouble0>(
-                            method_setImplementation(m1, reinterpret_cast<IMP>(swizzled_uiScreenCornerRadius)));
+                        gOrigUIScreenCornerRadius = reinterpret_cast<FnDouble0>(method_getImplementation(m1));
+                        std::atomic_thread_fence(std::memory_order_release);
+                        method_setImplementation(m1, reinterpret_cast<IMP>(swizzled_uiScreenCornerRadius));
                     }
                     if (m2) {
-                        gOrigUIScreenCornerRadiusIgnoringZoom = reinterpret_cast<FnDouble0>(
-                            method_setImplementation(
-                                m2, reinterpret_cast<IMP>(swizzled_uiScreenCornerRadiusIgnoringZoom)));
+                        gOrigUIScreenCornerRadiusIgnoringZoom = reinterpret_cast<FnDouble0>(method_getImplementation(m2));
+                        std::atomic_thread_fence(std::memory_order_release);
+                        method_setImplementation(
+                            m2, reinterpret_cast<IMP>(swizzled_uiScreenCornerRadiusIgnoringZoom));
                     }
+                }
+            }
+        }
+        if (!gHookedUIScreenPublicCorner.load(std::memory_order_acquire)) {
+            if (Method mPub = class_getInstanceMethod(cls, sel_registerName("displayCornerRadius"))) {
+                if (!gHookedUIScreenPublicCorner.exchange(true, std::memory_order_acq_rel)) {
+                    gOrigUIScreenPublicDisplayCornerRadius = reinterpret_cast<FnDouble0>(method_getImplementation(mPub));
+                    std::atomic_thread_fence(std::memory_order_release);
+                    method_setImplementation(
+                        mPub, reinterpret_cast<IMP>(swizzled_uiScreenPublicDisplayCornerRadius));
+                }
+            }
+        }
+        if (!gHookedUIScreenScreenCorner.load(std::memory_order_acquire)) {
+            if (Method mScr = class_getInstanceMethod(cls, sel_registerName("_screenCornerRadius"))) {
+                if (!gHookedUIScreenScreenCorner.exchange(true, std::memory_order_acq_rel)) {
+                    gOrigUIScreenScreenCornerRadius = reinterpret_cast<FnDouble0>(method_getImplementation(mScr));
+                    std::atomic_thread_fence(std::memory_order_release);
+                    method_setImplementation(
+                        mScr, reinterpret_cast<IMP>(swizzled_uiScreenScreenCornerRadius));
                 }
             }
         }
         if (!gHookedExclusionArea.load(std::memory_order_acquire)) {
             if (Method mEx = class_getInstanceMethod(cls, sel_registerName("_exclusionArea"))) {
                 if (!gHookedExclusionArea.exchange(true, std::memory_order_acq_rel)) {
-                    gOrigUIScreenExclusionArea = reinterpret_cast<FnId0>(
-                        method_setImplementation(mEx, reinterpret_cast<IMP>(swizzled_uiScreenExclusionArea)));
+                    gOrigUIScreenExclusionArea = reinterpret_cast<FnId0>(method_getImplementation(mEx));
+                    std::atomic_thread_fence(std::memory_order_release);
+                    method_setImplementation(mEx, reinterpret_cast<IMP>(swizzled_uiScreenExclusionArea));
                 }
             }
         }
+    }
+
+    if (!gHookedBsCornerInit.load(std::memory_order_acquire)) {
+        if (Class bsCls = objc_getClass("BSCornerRadiusConfiguration")) {
+            if (Method mInit = class_getInstanceMethod(
+                    bsCls, sel_registerName("initWithTopLeft:bottomLeft:bottomRight:topRight:"))) {
+                if (!gHookedBsCornerInit.exchange(true, std::memory_order_acq_rel)) {
+                    gOrigBsCornerInit = reinterpret_cast<FnId4F>(method_getImplementation(mInit));
+                    std::atomic_thread_fence(std::memory_order_release);
+                    method_setImplementation(mInit, reinterpret_cast<IMP>(swizzled_bsCornerInit));
+                }
+            }
+        }
+    }
+
+    if (isBackboarddProcess()) {
+        if (!gHookedCADisplayCorner.load(std::memory_order_acquire)) {
+            if (Class caCls = objc_getClass("CADisplay")) {
+                if (Method mCa = class_getInstanceMethod(caCls, sel_registerName("displayCornerRadius"))) {
+                    if (!gHookedCADisplayCorner.exchange(true, std::memory_order_acq_rel)) {
+                        gOrigCADisplayCornerRadius = reinterpret_cast<FnDouble0>(method_getImplementation(mCa));
+                        std::atomic_thread_fence(std::memory_order_release);
+                        method_setImplementation(mCa, reinterpret_cast<IMP>(swizzled_caDisplayCornerRadius));
+                    }
+                }
+            }
+        }
+
+        if (!gHookedCAWindowServerDisplayCorner.load(std::memory_order_acquire)) {
+            if (Class cawCls = objc_getClass("CAWindowServerDisplay")) {
+                if (Method mCaw = class_getInstanceMethod(cawCls, sel_registerName("displayCornerRadius"))) {
+                    if (!gHookedCAWindowServerDisplayCorner.exchange(true, std::memory_order_acq_rel)) {
+                        gOrigCAWindowServerDisplayCornerRadius = reinterpret_cast<FnDouble0>(method_getImplementation(mCaw));
+                        std::atomic_thread_fence(std::memory_order_release);
+                        method_setImplementation(
+                            mCaw, reinterpret_cast<IMP>(swizzled_caWindowServerDisplayCornerRadius));
+                    }
+                }
+            }
+        }
+
+        startBackboardOrientationBridgeOnce();
     }
 }
 
@@ -727,12 +1075,78 @@ bool isSpringBoardProcess() {
     return prog && std::strcmp(prog, "SpringBoard") == 0;
 }
 
-#if defined(HOUJI_DISPLAY_DYLIB)
+bool isBackboarddProcess() {
+    const char *prog = getprogname();
+    return prog && std::strcmp(prog, "backboardd") == 0;
+}
+
 bool isInCallServiceProcess() {
     const char *prog = getprogname();
     return prog && std::strcmp(prog, "InCallService") == 0;
 }
-#endif
+
+bool shouldSkipDisplayHooksForProcess() {
+    const char *prog = getprogname();
+    if (!prog || prog[0] == '\0') return false;
+    static const char *const kHeadlessDaemons[] = {
+        "iconservicesagent",
+        "iconservicesd",
+        "MTLAssetUpgraderD",
+        "coresymbolicationd",
+        "ReportCrash",
+        "mediaserverd",
+        "audiomxd",
+        "com.apple.WebKit.GPU",
+        "com.apple.WebKit.Networking",
+        "launchd",
+        "logd",
+        "notifyd",
+        "cfprefsd",
+        "dasd",
+        "watchdogd",
+    };
+    for (const char *name : kHeadlessDaemons) {
+        if (std::strcmp(prog, name) == 0) return true;
+    }
+    return false;
+}
+
+void logDisplayHookSummaryOnce() {
+    static std::atomic<bool> sLogged{false};
+    const bool anyHooked =
+        gHookedDefaultContext.load(std::memory_order_acquire) ||
+        gHookedAppSupportContext.load(std::memory_order_acquire) ||
+        gHookedApertureMetrics.load(std::memory_order_acquire) ||
+        gHookedDisplayShape.load(std::memory_order_acquire) ||
+        gHookedCornerMetrics.load(std::memory_order_acquire) ||
+        gHookedBsCornerInit.load(std::memory_order_acquire) ||
+        gHookedSceneSettingsUpdater.load(std::memory_order_acquire) ||
+        gHookedUIScreen.load(std::memory_order_acquire) ||
+        gHookedUIScreenPublicCorner.load(std::memory_order_acquire) ||
+        gHookedUIScreenScreenCorner.load(std::memory_order_acquire) ||
+        gHookedExclusionArea.load(std::memory_order_acquire) ||
+        gHookedCADisplayCorner.load(std::memory_order_acquire) ||
+        gHookedCAWindowServerDisplayCorner.load(std::memory_order_acquire) ||
+        gHookedClassicMode.load(std::memory_order_acquire) ||
+        gHookedBezelEffects.load(std::memory_order_acquire) ||
+        gHookedVolumeHudRightEdge.load(std::memory_order_acquire);
+    if (!anyHooked || sLogged.exchange(true, std::memory_order_acq_rel)) return;
+    const char *proc = getprogname();
+    os_log(OS_LOG_DEFAULT,
+           "H27-DISPLAY-HOOK: proc=%s corner=%.2f hooked=ctx:%d,app:%d,apt:%d,shp:%d,cr:%d,bi:%d,"
+           "su:%d,scr:%d,scrp:%d,scrs:%d,ex:%d,cad:%d,caw:%d,cls:%d,bzl:%d,vh:%d island=%.2fx%.3f@y=%.2f",
+           proc ? proc : "?", gCornerRadiusPt,
+           (int)gHookedDefaultContext.load(), (int)gHookedAppSupportContext.load(),
+           (int)gHookedApertureMetrics.load(), (int)gHookedDisplayShape.load(),
+           (int)gHookedCornerMetrics.load(), (int)gHookedBsCornerInit.load(),
+           (int)gHookedSceneSettingsUpdater.load(),
+           (int)gHookedUIScreen.load(), (int)gHookedUIScreenPublicCorner.load(),
+           (int)gHookedUIScreenScreenCorner.load(), (int)gHookedExclusionArea.load(),
+           (int)gHookedCADisplayCorner.load(), (int)gHookedCAWindowServerDisplayCorner.load(),
+           (int)gHookedClassicMode.load(),
+           (int)gHookedBezelEffects.load(), (int)gHookedVolumeHudRightEdge.load(),
+           gIslandWidthPt, gIslandHeightPt, gIslandTopInsetPt);
+}
 
 } // namespace
 
@@ -740,36 +1154,44 @@ bool isInCallServiceProcess() {
 extern "C" __attribute__((visibility("default"))) volatile int houji_display_dylib_active = 0;
 #endif
 
+#if defined(HOUJI_DISPLAY_DYLIB)
+namespace {
+std::atomic<bool> gDeferSpringBoardUIScreenHook{false};
+} // namespace
+#endif
+
 extern "C" __attribute__((visibility("default"))) void houji_install_display_hooks(void) {
+    if (shouldSkipDisplayHooksForProcess()) return;
 #if !defined(HOUJI_DISPLAY_DYLIB)
     // If libhouji_display.dylib already loaded early via DYLD_INSERT_LIBRARIES, defer to it
     // instead of double-swizzling the same ObjC selectors.
     if (auto *flag = reinterpret_cast<volatile int *>(dlsym(RTLD_DEFAULT, "houji_display_dylib_active"))) {
         if (*flag != 0) return;
     }
+    // Avoid touching UIKit/CoreAnimation inside non-UI processes loaded via NativeAdrenoMetal.
+    if (!isSpringBoardProcess() && !isBackboarddProcess() && !isInCallServiceProcess() &&
+        !objc_getClass("UIApplication")) {
+        return;
+    }
 #endif
     @autoreleasepool {
         loadDisplayConfigOnce();
         if (isSpringBoardProcess()) {
             installSpringBoardHooks();
-            installUIScreenCornerGuard();
-            static std::atomic<bool> sLogged{false};
-            if (!sLogged.exchange(true, std::memory_order_acq_rel)) {
-                os_log(OS_LOG_DEFAULT,
-                       "H27-DISPLAY-HOOK: SpringBoard active R=%.3fpt island=%.2fx%.3fpt@y=%.2fpt "
-                       "(ctx=%d app=%d apt=%d shp=%d cr=%d su=%d scr=%d ex=%d cls=%d)",
-                       gCornerRadiusPt, gIslandWidthPt, gIslandHeightPt, gIslandTopInsetPt,
-                       (int)gHookedDefaultContext.load(), (int)gHookedAppSupportContext.load(),
-                       (int)gHookedApertureMetrics.load(), (int)gHookedDisplayShape.load(),
-                       (int)gHookedCornerMetrics.load(), (int)gHookedSceneSettingsUpdater.load(),
-                       (int)gHookedUIScreen.load(), (int)gHookedExclusionArea.load(),
-                       (int)gHookedClassicMode.load());
+#if defined(HOUJI_DISPLAY_DYLIB)
+            if (!gDeferSpringBoardUIScreenHook.load(std::memory_order_acquire)) {
+                installUIScreenCornerGuard();
             }
+#else
+            installUIScreenCornerGuard();
+#endif
+            logDisplayHookSummaryOnce();
         } else {
             // Lightweight R-corner & cutout guard for UIKit apps, plus System Aperture geometry
             // for UIKit/SpringBoardUIServices clients such as InCallService.
             installUIScreenCornerGuard();
             installSystemApertureAndShapeHooks();
+            logDisplayHookSummaryOnce();
         }
     }
 }
@@ -777,15 +1199,20 @@ extern "C" __attribute__((visibility("default"))) void houji_install_display_hoo
 #if defined(HOUJI_DISPLAY_DYLIB)
 namespace {
 void onDyldImageAdded(const struct mach_header *, intptr_t) {
+    if (shouldSkipDisplayHooksForProcess()) return;
     if (isSpringBoardProcess()) {
         if (gHookedDefaultContext.load(std::memory_order_acquire) &&
             gHookedAppSupportContext.load(std::memory_order_acquire) &&
             gHookedApertureMetrics.load(std::memory_order_acquire) &&
             gHookedDisplayShape.load(std::memory_order_acquire) &&
             gHookedCornerMetrics.load(std::memory_order_acquire) &&
+            gHookedBsCornerInit.load(std::memory_order_acquire) &&
             gHookedSceneSettingsUpdater.load(std::memory_order_acquire) &&
             gHookedClassicMode.load(std::memory_order_acquire) &&
-            gHookedUIScreen.load(std::memory_order_acquire)) {
+            gHookedBezelEffects.load(std::memory_order_acquire) &&
+            gHookedVolumeHudRightEdge.load(std::memory_order_acquire) &&
+            (gDeferSpringBoardUIScreenHook.load(std::memory_order_acquire) ||
+             gHookedUIScreen.load(std::memory_order_acquire))) {
             return;
         }
         houji_install_display_hooks();
@@ -793,7 +1220,16 @@ void onDyldImageAdded(const struct mach_header *, intptr_t) {
         if (gHookedApertureMetrics.load(std::memory_order_acquire) &&
             gHookedDisplayShape.load(std::memory_order_acquire) &&
             gHookedUIScreen.load(std::memory_order_acquire) &&
+            gHookedBsCornerInit.load(std::memory_order_acquire) &&
             gHookedExclusionArea.load(std::memory_order_acquire)) {
+            return;
+        }
+        houji_install_display_hooks();
+    } else {
+        // backboardd and apps that load UIKitCore / BaseBoard / QuartzCore after ctor.
+        if (gHookedUIScreen.load(std::memory_order_acquire) &&
+            gHookedBsCornerInit.load(std::memory_order_acquire) &&
+            (!isBackboarddProcess() || gHookedCADisplayCorner.load(std::memory_order_acquire))) {
             return;
         }
         houji_install_display_hooks();
@@ -801,9 +1237,22 @@ void onDyldImageAdded(const struct mach_header *, intptr_t) {
 }
 
 __attribute__((constructor)) void houji_display_dylib_ctor(void) {
+    if (shouldSkipDisplayHooksForProcess()) return;
     houji_display_dylib_active = 1;
+    if (isSpringBoardProcess()) {
+        // Never touch UIScreen inside dyld constructors before UIKitCore/SpringBoard static
+        // initializers finish (causes SIGABRT in installUIScreenCornerGuard on first boot).
+        gDeferSpringBoardUIScreenHook.store(true, std::memory_order_release);
+        houji_install_display_hooks();
+        _dyld_register_func_for_add_image(onDyldImageAdded);
+        dispatch_async(dispatch_get_main_queue(), ^{
+            gDeferSpringBoardUIScreenHook.store(false, std::memory_order_release);
+            houji_install_display_hooks();
+        });
+        return;
+    }
     houji_install_display_hooks();
-    if (isSpringBoardProcess() || isInCallServiceProcess()) {
+    if (isInCallServiceProcess() || isBackboarddProcess()) {
         _dyld_register_func_for_add_image(onDyldImageAdded);
     }
 }

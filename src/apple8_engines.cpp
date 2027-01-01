@@ -1587,12 +1587,19 @@ bool ArgumentBufferLayout::build(const std::vector<ArgumentFieldDesc>& descripto
 
     for (const auto& d : sorted) {
         SizeAndAlign sa = metal_data_type_size_and_align(d.data_type);
+        if (d.explicit_element_size > 0u) {
+            sa.size = d.explicit_element_size;
+        }
         if (d.constant_block_alignment > 0u) {
             sa.align = std::max<uint64_t>(sa.align, d.constant_block_alignment);
         }
-        const uint64_t stride = align_up_u64(sa.size, sa.align);
+        const uint64_t stride =
+            (d.explicit_element_stride > 0u) ? static_cast<uint64_t>(d.explicit_element_stride)
+                                             : align_up_u64(sa.size, sa.align);
         const uint32_t count = std::max<uint32_t>(1u, d.array_length);
-        const uint64_t offset = align_up_u64(cursor, sa.align);
+        const uint64_t offset =
+            (d.explicit_byte_offset != UINT64_MAX) ? d.explicit_byte_offset
+                                                   : align_up_u64(cursor, sa.align);
 
         ArgumentFieldLayout fl{};
         fl.index = d.index;
@@ -1604,7 +1611,8 @@ bool ArgumentBufferLayout::build(const std::vector<ArgumentFieldDesc>& descripto
         fl.alignment = sa.align;
         fields_.push_back(fl);
 
-        cursor = offset + stride * static_cast<uint64_t>(count);
+        const uint64_t end = offset + stride * static_cast<uint64_t>(count);
+        if (end > cursor) cursor = end;
         max_align = std::max(max_align, sa.align);
     }
 
@@ -3138,6 +3146,17 @@ uint64_t RaytracingAccelStructEngine::compacted_size(const void* src_cpu) noexce
     if (!src_cpu) return 0u;
     const auto* hdr = static_cast<const AccelStructHeader*>(src_cpu);
     if (hdr->magic != kAccelStructMagic) return 0u;
+    if (hdr->node_count == 0u && hdr->has_hw_bvh8 != 0u) {
+        uint64_t end = align_up_u64(sizeof(AccelStructHeader), 64u);
+        end = align_up_u64(end + static_cast<uint64_t>(hdr->hw_node_count) * sizeof(HwBvh8RawNode),
+                           64u);
+        if (hdr->is_tlas != 0u) {
+            end = align_up_u64(
+                end + static_cast<uint64_t>(hdr->hw_instance_count) * sizeof(HwBvh8InstanceDesc),
+                64u);
+        }
+        return end;
+    }
     const uint64_t prims_off = AccelStructHeader::prims_byte_offset(hdr->node_count);
     const size_t elem_size = (hdr->is_tlas != 0u) ? sizeof(BvhInstance) : sizeof(BvhTriangle);
     uint64_t end = align_up_u64(prims_off + static_cast<uint64_t>(hdr->prim_count) * elem_size, 64u);
@@ -4491,10 +4510,14 @@ bool RasterizationRateMapEngine::init(const MapDesc& desc) {
     label_ = desc.label;
     layers_.clear();
     layers_.reserve(desc.layers.size());
-    for (const auto& l : desc.layers) {
+    // Every zone renders at full rate. Metal's rates are the least quality a zone gets; nothing
+    // here scales the rasterizer per zone, so a map that gave a smaller physical size would have
+    // the application render a screen-sized frame into a smaller target. The shaders' coordinate
+    // mapping (air.map_*_coordinates) is the identity to match.
+    for (size_t i = 0u; i < desc.layers.size(); ++i) {
         CompiledLayer cl{};
-        cl.x = build_axis(screen_size_.width, l.horizontal);
-        cl.y = build_axis(screen_size_.height, l.vertical);
+        cl.x = build_axis(screen_size_.width, {});
+        cl.y = build_axis(screen_size_.height, {});
         layers_.push_back(std::move(cl));
     }
     return true;

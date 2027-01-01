@@ -1,6 +1,6 @@
 # 06. Complete Build, Packaging, Deployment & Usage Guide
 
-This guide walks through every step required to build, test, cross-compile, package, deploy, and benchmark **SnapMetal (`v0.2.1-alpha`, branch `adreno750`)** from a fresh clone.
+This guide walks through every step required to build, test, cross-compile, package, deploy, and benchmark **SnapMetal (`v0.3.0-alpha`, branch `adreno750`)** from a fresh clone.
 
 > **Recommended**: Because GPU driver bring-up involves cross-compilation, kernel ABI verification, shader disassembly, and hardware telemetry analysis, we strongly recommend working with a **capable reasoning/thinking model paired with an AI coding harness** (see [`AGENTS.md`](../AGENTS.md)).
 
@@ -25,7 +25,7 @@ The build scripts pick Xcode from `--developer-dir`, `$DEVELOPER_DIR`, `xcode-se
 
 ## 1. Host Build & Unit Tests (macOS / Linux)
 
-### 1.1 Full Host Build (Including `snapmetal-airc` LLVM CLI + All 8 Tests)
+### 1.1 Full Host Build (Including `snapmetal-airc` LLVM CLI + All 9 Tests on macOS / 8 on Linux)
 Install CMake (>= 3.20) and LLVM (e.g., `brew install cmake llvm` on macOS), then run:
 
 ```bash
@@ -34,18 +34,19 @@ cmake --build build -j
 ctest --test-dir build --output-on-failure
 ```
 
-What each of the 8 `ctest` targets verifies:
+What each `ctest` target verifies:
 1. `snapmetal_m0_tests`: PM4 packet encoding & odd parity, GMEM tile planner, KMD ABI v2 struct layouts & `GpuVaAllocator`, IR3 ISA bit encodings, lock-free Metal dirty-bit state tracker.
 2. `snapmetal_m1_tests`: A750 preamble (`FD750` magic regs), `CP_BLIT`/A2D, `CP_EXEC_CS`, and M1 hardware probe command streams.
 3. `snapmetal_m4_bitcode_tests`: In-process `MetallibReader` (`MTLB`) & `BitcodeAirReader` (zero LLVM runtime deps) bitcode decoding + IR3 compilation.
-4. `snapmetal_m5_runtime_tests`: Full `SnapDevice` / `SnapCommandBuffer` / `SnapRenderPipeline` / `SnapComputePipeline` / `SnapTexture` / `IOSurface` import LRU / GMEM & VSC command emission on `MockKmdTransport`.
-5. `snapmetal_apple8_tests`: Complete Apple 8 (`MTLGPUFamilyApple8`) test suite — Tile Shaders, Imageblock & `imageblock_slice`, programmable blending (`fb_fetch`), SIMD/Quadgroup shuffles, XR10 textures, `MTLSharedEvent`, VSC binning, persistent disk IR3 cache (`v3515`).
+4. `snapmetal_m5_runtime_tests`: Full `SnapDevice` / `SnapCommandBuffer` / `SnapRenderPipeline` / `SnapComputePipeline` / `SnapTexture` / `IOSurface` import LRU / GMEM & VSC / BV-BR / LRZ command emission on `MockKmdTransport`.
+5. `snapmetal_apple8_tests`: Complete Apple 8 (`MTLGPUFamilyApple8`) test suite — Tile Shaders, Imageblock & `imageblock_slice`, programmable blending (`fb_fetch`), SIMD/Quadgroup shuffles, XR10 textures, `MTLSharedEvent`, VSC binning, GPU BVH8 ray tracing, persistent disk IR3 cache.
 6. `snapmetal_probe_mock`: End-to-end execution of `snapmetal-probe --mock`.
-7. `snapmetal_m2_tests`: Host LLVM AIR frontend → `SnapIR` → `IR3` FP16/FMA/compute lowering tests.
-8. `snapmetal_m3_3d_tests`: Host LLVM AIR 3D vertex/fragment (`bary.f`, `sam`, `ldc`, bindless descriptors) lowering tests.
+7. `snapmetal_bundle_host_tests` (macOS only): Objective-C++ `NativeAdrenoMetal.bundle` host harness over `MockKmdTransport` driven by Apple Metal/MPS/CoreImage frameworks.
+8. `snapmetal_m2_tests`: Host LLVM AIR frontend → `SnapIR` → `IR3` FP16/FMA/compute lowering tests.
+9. `snapmetal_m3_3d_tests`: Host LLVM AIR 3D vertex/fragment (`bary.f`, `sam`, `ldc`, bindless descriptors, BV/BR) lowering tests.
 
 ### 1.2 Zero-LLVM Host Build (Core Driver Only)
-If LLVM is not installed on the build machine, you can still build the entire runtime driver (`snapmetal_core`, which includes its own self-contained in-process bitcode reader) and run 6/6 core test suites:
+If LLVM is not installed on the build machine, you can still build the entire runtime driver (`snapmetal_core`, which includes its own self-contained in-process bitcode reader) and run 7/7 core test suites on macOS (6/6 on Linux):
 
 ```bash
 cmake -S . -B build-nollvm -DSNAPMETAL_BUILD_COMPILER=OFF
@@ -82,7 +83,7 @@ Outputs in `./out/snapmetal-bundle/`:
 - `addon-staging/addons/NativeAdrenoMetal.publish`
 - `addon-staging/addons/NativeAdrenoMetal.clients`
 - `gpuaddon.bin` (`NGPUADD2` compressed archive containing the bundle + metadata)
-- JSON stdout summary with the exact 40-hex SHA-1 `cdhashes` of the three binaries (reference: `1e973fa8f44ebc7ec8fd43724a80857fd631c85a`, `4ac2fecb3148db7f04227222d0c568a67854bf1a`, `6e5df5059808d7404029f75aacf9f1d2f5a678f7`).
+- JSON stdout summary with the exact 40-hex SHA-1 `cdhashes` of the three signed `arm64e` binaries (`NativeAdrenoMetal`, `libsnapmetal.dylib`, `libhouji_display.dylib`).
 
 ### 2.2 Full Runtime-Assets Package (Kernel Trustcache Integration)
 For a UniXNU / native iOS kernel that verifies `owner-trust.bundle` (e.g., Xiaomi 14 `houji` SM8650). This needs the two external inputs from [section 5](#5-external-inputs-not-in-this-repository):

@@ -144,6 +144,8 @@ enum class PixelFormat : uint16_t {
     ASTC_10x10_HDR = 234,
     ASTC_12x10_HDR = 235,
     ASTC_12x12_HDR = 236,
+    GBGR422 = 240,
+    BGRG422 = 241,
     Depth16Unorm = 250,
     Depth32Float = 252,
     Stencil8 = 253,
@@ -162,6 +164,7 @@ enum class PixelFormat : uint16_t {
     case PixelFormat::R8Uint:
     case PixelFormat::R8Sint:
     case PixelFormat::Stencil8:
+    case PixelFormat::X32_Stencil8:
         return 1u;
     case PixelFormat::R16Unorm:
     case PixelFormat::R16Snorm:
@@ -176,6 +179,8 @@ enum class PixelFormat : uint16_t {
     case PixelFormat::A1BGR5Unorm:
     case PixelFormat::ABGR4Unorm:
     case PixelFormat::BGR5A1Unorm:
+    case PixelFormat::GBGR422:
+    case PixelFormat::BGRG422:
     case PixelFormat::Depth16Unorm:
         return 2u;
     case PixelFormat::R32Uint:
@@ -198,6 +203,7 @@ enum class PixelFormat : uint16_t {
     case PixelFormat::BGR10A2Unorm:
     case PixelFormat::BGR10XR:
     case PixelFormat::Depth32Float:
+    case PixelFormat::Depth32Float_Stencil8:
         return 4u;
     case PixelFormat::RG32Uint:
     case PixelFormat::RG32Sint:
@@ -207,8 +213,6 @@ enum class PixelFormat : uint16_t {
     case PixelFormat::RGBA16Uint:
     case PixelFormat::RGBA16Sint:
     case PixelFormat::RGBA16Float:
-    case PixelFormat::Depth32Float_Stencil8:
-    case PixelFormat::X32_Stencil8:
     case PixelFormat::BGRA10XR:
     case PixelFormat::BC1_RGBA:
     case PixelFormat::BC1_RGBA_sRGB:
@@ -482,6 +486,11 @@ struct RenderPassConfig {
     uint32_t tile_h = 0;
     /// Layered rendering slice count (`renderTargetArrayLength`, default 1).
     uint32_t array_layers = 1;
+    /// Experiment (no hardware evidence, device A/B only): a pass without depth/stencil also lays
+    /// attachments over the 0x60000 bytes at 0x24c000 that the CCU depth cache is given. The depth
+    /// cache register keeps pointing there; the assumption under test is that the hardware does not
+    /// touch its depth cache while no depth/stencil buffer is bound.
+    bool reclaim_depth_cache = false;
 };
 
 struct PlannedAttachment {

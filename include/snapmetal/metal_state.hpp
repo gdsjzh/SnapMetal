@@ -5,7 +5,7 @@
 
 namespace snapmetal {
 
-inline constexpr uint32_t kMaxBufferSlots = 31u;
+inline constexpr uint32_t kMaxBufferSlots = 32u;
 inline constexpr uint32_t kMaxTextureSlots = 32u;
 inline constexpr uint32_t kMaxSamplerSlots = 16u;
 inline constexpr uint32_t kMaxViewportSlots = 16u;

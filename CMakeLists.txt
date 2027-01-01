@@ -17,11 +17,13 @@ add_library(snapmetal_core STATIC
     src/a750_context.cpp
     src/apple8_engines.cpp
     src/compiler/bitcode_air_reader.cpp
+    src/compiler/dag_parser.cpp
     src/compiler/ir3_codegen.cpp
     src/compiler/metallib_reader.cpp
     src/compiler/snap_ir.cpp
     src/forensic_probe.cpp
     src/gmem_planner.cpp
+    src/gpu_bvh8_builder.cpp
     src/ir3_isa.cpp
     src/kmd_houji.cpp
     src/m1_probe_runner.cpp
@@ -40,8 +42,39 @@ target_compile_options(snapmetal_core PRIVATE
     -Wpedantic
 )
 
+# ir3_codegen.cpp (>22k LOC) triggers quadratic optimization blowup in Apple Clang 21 at -O2/-O3;
+# cap non-Debug builds at -O1 so Release builds finish quickly while keeping all other TUs at -O3.
+set_source_files_properties(src/compiler/ir3_codegen.cpp PROPERTIES
+    COMPILE_OPTIONS "$<$<NOT:$<CONFIG:Debug>>:-O1>"
+)
+
 if(SNAPMETAL_WITH_IOKIT)
     target_compile_definitions(snapmetal_core PUBLIC SNAPMETAL_WITH_IOKIT=1)
+    if(NOT DEFINED SNAPMETAL_COMPILER_FINGERPRINT)
+        file(GLOB _sm_fp_files CONFIGURE_DEPENDS
+            "${CMAKE_CURRENT_SOURCE_DIR}/src/compiler/*.cpp"
+            "${CMAKE_CURRENT_SOURCE_DIR}/src/compiler/*.inc"
+            "${CMAKE_CURRENT_SOURCE_DIR}/src/ir3_isa.cpp"
+            "${CMAKE_CURRENT_SOURCE_DIR}/src/runtime.cpp"
+            "${CMAKE_CURRENT_SOURCE_DIR}/include/snapmetal/ir3_*.hpp"
+            "${CMAKE_CURRENT_SOURCE_DIR}/include/snapmetal/snap_ir.hpp"
+            "${CMAKE_CURRENT_SOURCE_DIR}/include/snapmetal/bitcode_air_reader.hpp"
+            "${CMAKE_CURRENT_SOURCE_DIR}/include/snapmetal/metallib_reader.hpp"
+            "${CMAKE_CURRENT_SOURCE_DIR}/include/snapmetal/dag_parser.hpp"
+        )
+        list(SORT _sm_fp_files)
+        set(_sm_fp_acc "")
+        foreach(_f IN LISTS _sm_fp_files)
+            file(SHA256 "${_f}" _h)
+            string(APPEND _sm_fp_acc "${_h}")
+        endforeach()
+        string(SHA256 _sm_fp_digest "${_sm_fp_acc}")
+        string(SUBSTRING "${_sm_fp_digest}" 0 8 _sm_fp_hex)
+        set(SNAPMETAL_COMPILER_FINGERPRINT "(0x${_sm_fp_hex}u | 1u)")
+    endif()
+    target_compile_definitions(snapmetal_core PUBLIC
+        "SNAPMETAL_COMPILER_FINGERPRINT=${SNAPMETAL_COMPILER_FINGERPRINT}"
+    )
 endif()
 
 add_executable(snapmetal-probe
@@ -71,12 +104,20 @@ add_test(NAME snapmetal_m1_tests COMMAND snapmetal_m1_tests)
 add_executable(snapmetal_m4_bitcode_tests tests/test_snapmetal_m4_bitcode.cpp)
 target_link_libraries(snapmetal_m4_bitcode_tests PRIVATE snapmetal_core)
 target_compile_options(snapmetal_m4_bitcode_tests PRIVATE -Wall -Wextra -Werror -Wpedantic)
+target_compile_definitions(snapmetal_m4_bitcode_tests PRIVATE
+    SNAPMETAL_TEST_DATA_DIR="${CMAKE_CURRENT_SOURCE_DIR}/tests/data")
 add_test(NAME snapmetal_m4_bitcode_tests COMMAND snapmetal_m4_bitcode_tests)
 
 add_executable(snapmetal_m5_runtime_tests tests/test_snapmetal_m5_runtime.cpp)
 target_link_libraries(snapmetal_m5_runtime_tests PRIVATE snapmetal_core)
 target_compile_options(snapmetal_m5_runtime_tests PRIVATE -Wall -Wextra -Werror -Wpedantic)
+target_compile_definitions(snapmetal_m5_runtime_tests PRIVATE
+    SNAPMETAL_TEST_DATA_DIR="${CMAKE_CURRENT_SOURCE_DIR}/tests/data")
 add_test(NAME snapmetal_m5_runtime_tests COMMAND snapmetal_m5_runtime_tests)
+
+add_executable(snapmetal_encode_bench tests/bench_encode_cpu.cpp)
+target_link_libraries(snapmetal_encode_bench PRIVATE snapmetal_core)
+target_compile_options(snapmetal_encode_bench PRIVATE -Wall -Wextra -Werror -Wpedantic)
 
 add_executable(snapmetal_apple8_tests tests/test_snapmetal_apple8.cpp)
 target_link_libraries(snapmetal_apple8_tests PRIVATE snapmetal_core)
@@ -84,6 +125,22 @@ target_compile_options(snapmetal_apple8_tests PRIVATE -Wall -Wextra -Werror -Wpe
 add_test(NAME snapmetal_apple8_tests COMMAND snapmetal_apple8_tests)
 
 add_test(NAME snapmetal_probe_mock COMMAND snapmetal-probe --mock)
+
+if(APPLE AND NOT CMAKE_SYSTEM_NAME STREQUAL "iOS" AND NOT SNAPMETAL_WITH_IOKIT)
+    enable_language(OBJCXX)
+    add_executable(snapmetal_bundle_host_tests
+        src/ios/snapmetal_metal_bundle.mm
+        tests/test_snapmetal_bundle_host.mm
+    )
+    target_include_directories(snapmetal_bundle_host_tests PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src/ios)
+    target_compile_definitions(snapmetal_bundle_host_tests PRIVATE SNAPMETAL_HOST_HARNESS=1)
+    target_compile_options(snapmetal_bundle_host_tests PRIVATE -fobjc-arc -Wall -Wextra -Wno-deprecated-declarations
+        -Wno-protocol -Wno-objc-protocol-property-synthesis)
+    target_link_libraries(snapmetal_bundle_host_tests PRIVATE snapmetal_core
+        "-framework Foundation" "-framework CoreFoundation" "-framework Metal" "-framework IOSurface"
+        "-framework MetalPerformanceShaders" "-framework CoreImage" "-framework CoreGraphics")
+    add_test(NAME snapmetal_bundle_host_tests COMMAND snapmetal_bundle_host_tests)
+endif()
 
 if(SNAPMETAL_BUILD_COMPILER AND NOT CMAKE_SYSTEM_NAME STREQUAL "iOS")
     find_program(LLVM_CONFIG_EXECUTABLE

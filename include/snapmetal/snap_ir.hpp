@@ -136,6 +136,25 @@ enum class SysValueKind : uint8_t {
     MeshOutIndicesPtr = 66,
     MeshOutIndirectPtr = 67,
     ObjectPayloadPtr = 68,
+    // Private memory (CompiledShader::private_mem_bytes): CS dispatch consts [2] = base lo, base hi,
+    // threads of this batch, threads per group; [3].xyz = first group of this batch; [4].xy = batch groups.
+    PrivateMemBase = 69,     ///< threadgroup-memory offset where private memory starts
+    PrivateMemPtr = 70,      ///< GPU address of the dispatch's private memory buffer
+    PrivateThreadIndex = 71, ///< this thread's index in the private memory buffer (lowered by private_slot_pass)
+    PrivateThreadCount = 72, ///< threads the private memory buffer holds (slots x threads per group)
+    PrivateSlotMap = 73,     ///< GPU address of the slot bitmap of the private memory buffer (one bit a group slot)
+    PrivateSlotCount = 74,   ///< group slots in the private memory buffer
+    PrivateSlotMailbox = 75, ///< threadgroup-memory offset where the group's slot number is passed on
+    BaseVertex = 76,         ///< Metal [[base_vertex]] draw constant (VS UBO0 tc+8)
+    BaseInstance = 77,       ///< Metal [[base_instance]] draw constant (VS UBO0 tc+9)
+    ConstGlobalBase = 78,    ///< GPU address of shader's static read-only const_global_data BO
+};
+
+/// Where a kernel's private arrays and spilled values live.
+enum class PrivateMemory : uint8_t {
+    Registers = 0,
+    Threadgroup = 1, ///< threadgroup memory: fast, 32 KiB for all threads of a group
+    Device = 2,      ///< a buffer with one block per thread of the dispatch
 };
 
 /// Sub-operation selector for `Op::QuadOp` (Apple4-8 quad-group operations).
@@ -520,10 +539,27 @@ struct SnapFunction {
     bool uses_simd_ops = false;
     bool uses_point_coord = false;
     bool uses_sample_freq = false;
+    /// Register colouring in definition order instead of widest / highest degree first (set by
+    /// Ir3Codegen::compile for a second pass over a private-memory function that failed the first).
+    bool ra_definition_order = false;
+    /// `[[max_total_threads_per_threadgroup(N)]]` on a kernel (`air.max_work_group_size`); 0 = none.
+    uint32_t max_work_group_size = 0u;
     bool uses_bindless = false;
     bool uses_hw_rt = false;
     uint32_t static_local_mem_bytes = 0;
+    /// Private memory (BitcodeAirOptions::private_memory): bytes per thread, and the value holding the
+    /// address of this thread's block of private arrays. Spilled values follow the blocks of all threads.
+    PrivateMemory private_memory = PrivateMemory::Registers;
+    uint32_t private_mem_bytes = 0;
+    uint32_t private_mem_addr_id = 0;
+    /// Static read-only constant globals (addrspace(2) large arrays/LUTs) materialized into a
+    /// per-shader CoherentRo BO so dynamic-indexed loads lower directly to O(1) `ldg` instructions.
+    std::vector<uint8_t> const_global_data;
     bool has_unlowered_intrinsic = false;
+    /// Callee names of every call the AIR reader could not lower (deduplicated, in first-seen
+    /// order). Covers `air.*` intrinsics and anything else that reached the pass-through path,
+    /// so a failure report can name the missing intrinsic instead of only raising a flag.
+    std::vector<std::string> unlowered_callees;
 
     /// Metadata for low-PC single-copy outlined helper trampolines emitted by the AIR reader,
     /// enabling context-sensitive liveness in IR3 register allocation so distinct call sites

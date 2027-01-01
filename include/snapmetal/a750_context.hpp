@@ -53,6 +53,7 @@ struct ComputeDispatchDesc {
     bool force_thread64 = false;        ///< Forces THREAD64 (required for 32-lane Metal simdgroup ops).
     bool force_linear_dispatch = false; ///< Emits WORKITEMRASTORDER_LINEAR (required for SIMD/Quad fiber order).
     bool skip_debug_label_roll = false; ///< Skips redundant SP_PS_INSTR_SIZE+DEBUG_LABEL roll within same CS encoder.
+    bool same_pipeline_as_prev = false; ///< Skips invariant SP_MODE_CNTL/TPL1_MODE_CNTL/SP_CS_* pipeline regs when identical to previous CS dispatch.
     bool flush_after_dispatch = true;   ///< Emits CacheClean+WFI+CacheInvalidate7 after dispatch (set false for disjoint CS batches).
     uint64_t bindless_bases[8]{};       ///< A7XX `SP_CS_BINDLESS_BASE[0..7]` table GPU VAs.
     uint8_t bindless_desc_sizes[8]{};   ///< `a6xx_bindless_descriptor_size` (0/3=64B, 1=16B).
@@ -139,7 +140,12 @@ struct A2dSolidFillDesc {
 class A750Context {
 public:
     /// Emits the FD750 context initialization preamble (magic/chicken regs + UCHE GMEM window).
-    static bool emit_preamble(Pm4Stream& stream, const kmd::AbiDeviceInfo& info) noexcept;
+    /// When `concurrent_binning` is true, initializes BOTH BV and BR threads, resets BV/BR
+    /// counters with `br_offset=2` (matching 2 ping-pong VSC slots), and leaves CB enabled on BR.
+    static bool emit_preamble(Pm4Stream& stream,
+                              const kmd::AbiDeviceInfo& info,
+                              bool concurrent_binning = false,
+                              bool stay_on_both = false) noexcept;
 
     /// Emits a GPU memory write loopback probe (`CP_MEM_WRITE` -> `CP_WAIT_MEM_WRITES` -> WFI).
     static bool emit_mem_loopback_test(Pm4Stream& stream,

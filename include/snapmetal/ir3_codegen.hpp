@@ -87,6 +87,37 @@ struct CompiledShader {
     std::vector<TextureBindingInfo> texture_bindings;
     std::vector<TextureBindingInfo> uav_bindings;
     std::vector<SamplerBindingInfo> sampler_bindings;
+    uint32_t inline_sampler_mask = 0u; ///< Bit i set iff hw_slot i (0..31) has an inline sampler
+    uint64_t inline_sampler_bits[32]{};
+    bool inline_sampler_cache_ready = false;
+
+    void rebuild_inline_sampler_cache() noexcept {
+        inline_sampler_mask = 0u;
+        for (const auto& sb : sampler_bindings) {
+            if (sb.is_inline && sb.hw_slot < 32u) {
+                inline_sampler_mask |= (1u << sb.hw_slot);
+                inline_sampler_bits[sb.hw_slot] = sb.inline_bits;
+            }
+        }
+        inline_sampler_cache_ready = true;
+    }
+
+    bool lookup_inline_sampler(uint32_t hw_slot, uint64_t* out_bits) const noexcept {
+        if (inline_sampler_cache_ready) {
+            if (hw_slot < 32u && (inline_sampler_mask & (1u << hw_slot)) != 0u) {
+                if (out_bits) *out_bits = inline_sampler_bits[hw_slot];
+                return true;
+            }
+            if (hw_slot < 32u) return false;
+        }
+        for (const auto& sb : sampler_bindings) {
+            if (sb.hw_slot == hw_slot && sb.is_inline) {
+                if (out_bits) *out_bits = sb.inline_bits;
+                return true;
+            }
+        }
+        return false;
+    }
     std::vector<VaryingSlotName> varying_names;
     uint8_t bary_ij_reg_id = 0;
     bool uses_bary = false;
@@ -144,10 +175,21 @@ struct CompiledShader {
     uint32_t uav_read_mask = 0u; ///< Bitmask of Metal texture indices read by this shader (`sam`/`isam`/`ldib`/`atomic`).
     bool uses_hw_rt = false; ///< Emits A750 Cat6 `ray_intersection` (0x0e); runtime MUST emit `CP_SET_MARKER(SHADER_USES_RT)`
     uint32_t local_mem_bytes = 0u;
+    /// Private memory every thread needs, and where (PrivateMemory); 0 when everything is in registers.
+    /// In a buffer, the buffer holds a number of group slots: each group claims a free one at its start
+    /// (a bitmap the runtime clears per command buffer) and frees it at its end, so a dispatch of any
+    /// size runs at once (dispatch consts [2], [3]).
+    uint32_t private_mem_bytes = 0u;
+    bool private_mem_in_buffer = false;
+    /// The kernel's own thread limit (`[[max_total_threads_per_threadgroup(N)]]`); 0 = none.
+    uint32_t max_work_group_size = 0u;
     bool uses_mesh_consts = false;
     uint32_t mesh_const_vec4 = 0u; ///< Vec4 base in UBO #0: [verts_lo,hi,prims_lo,hi], [idx_lo,hi,indir_lo,hi], [payload_lo,hi,max_v,max_p]
     bool uses_tess_consts = false;
     uint32_t tess_const_vec4 = 0u; ///< Vec4 base in UBO #0: [patch_verts_lo,hi,patch_stride,patch_cp_count]
+    bool uses_const_global_data = false;
+    uint32_t const_global_ptr_vec4 = 0u; ///< Vec4 base in UBO #0: [const_global_va_lo,hi,0,0]
+    std::vector<uint8_t> const_global_data; ///< Static read-only constant-global payload uploaded to BO
     bool has_early_preamble = false;
     uint32_t tex_count = 0;
     uint32_t sampler_count = 0;
@@ -177,6 +219,9 @@ struct CompiledShader {
     uint32_t tile_const_vec4 = 0u; ///< Vec4 base in UBO #0: [bin_x0,y0,w,h], [ib_va_lo,hi,stride,samples], [rog_lo,hi,grid_x,grid_y]
     uint32_t uav_count = 0u;
     bool has_unlowered_intrinsic = false;
+    /// Names behind `has_unlowered_intrinsic` (see SnapFunction::unlowered_callees). Not serialized
+    /// to the disk cache: shaders with unlowered calls are never cached.
+    std::vector<std::string> unlowered_callees;
     CodegenStats stats{};
 
     [[nodiscard]] std::string disassembly() const;
@@ -188,19 +233,33 @@ public:
     static bool compile(SnapFunction fn,
                         CompiledShader* out_shader,
                         std::string* out_error = nullptr);
+    /// One pass of compile()'s fallback tiers with the function's colouring order as given.
+    static bool compile_tiers(SnapFunction fn,
+                              CompiledShader* out_shader,
+                              std::string* out_error = nullptr);
 
     /// Direct entry point for post-RA IR3 basic-block scheduler hazard unit tests.
     static void schedule_basic_blocks_for_test(std::vector<ir3::Insn>& code);
 
+    /// Direct entry point for post-schedule IR3 `(rptN)` ALU vectorization unit tests.
+    static void vectorize_alu_rpt_for_test(std::vector<ir3::Insn>& code);
+
     /// Runs only the SnapIR full-unroll pass (`compile()` runs it first); for IR-level
     /// equivalence checks of the transformation.
     static void unroll_loops_for_test(SnapFunction& fn);
+    static bool spill_for_test(SnapFunction& fn, uint32_t target);
+    /// Runs only the group-slot lowering of private memory in a device buffer (compile() runs it
+    /// at the start of code generation).
+    static void private_slots_for_test(SnapFunction& fn);
 
     /// Runs only the SnapIR constant-branch folding pass (first pass of `compile()`).
     static void fold_const_branches_for_test(SnapFunction& fn);
 
     /// Runs only the SnapIR cross-block LICM pass (hoists loop-invariant pure ops to preheader).
     static void licm_for_test(SnapFunction& fn);
+
+    /// Runs only the SnapIR PtrAddImm folding + Dominator-Tree CSE pass.
+    static void fold_ptr_add_imm_for_test(SnapFunction& fn);
 };
 
 } // namespace snapmetal::compiler

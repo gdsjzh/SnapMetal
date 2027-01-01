@@ -7,6 +7,7 @@
 
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <vector>
 
 namespace {
@@ -198,6 +199,31 @@ void test_ir3_and_metal_state() {
     CHECK(st.consume_dirty_groups() == 0u);
 }
 
+void test_stutter_note_wire_abi() {
+    using namespace snapmetal;
+    kmd::MockKmdTransport mock;
+    const uint64_t ts = 0x0123456789abcdefull;
+    CHECK(kmd::send_stutter_event(&mock, ts, 12345u, 0x11u, 0x22u, 0x33u, 0x44u,
+                                  /*layer=*/2u, /*ev=*/5u, /*flags=*/1u,
+                                  "ci_maskedVariableBlur_affine_extra"));
+    const auto notes = mock.mock_notes();
+    CHECK(notes.size() == 1u);
+    const auto& n = notes[0];
+    CHECK(n.kind == 3u);
+    CHECK(n.count == 14u);
+    CHECK(n.words[0] == 0x89abcdefu);
+    CHECK(n.words[1] == 0x01234567u);
+    CHECK(n.words[2] == 12345u);
+    CHECK(n.words[3] == 0x11u);
+    CHECK(n.words[4] == 0x22u);
+    CHECK(n.words[5] == 0x33u);
+    CHECK(n.words[6] == 0x44u);
+    CHECK(n.words[7] == (2u | (5u << 8u) | (1u << 16u)));
+    char tag25[25]{};
+    std::memcpy(tag25, &n.words[8], 24u);
+    CHECK(std::strcmp(tag25, "ci_maskedVariableBlur_af") == 0);
+}
+
 } // namespace
 
 int main() {
@@ -205,6 +231,7 @@ int main() {
     test_gmem_planner_liquid_glass();
     test_kmd_houji_va_and_submit();
     test_ir3_and_metal_state();
+    test_stutter_note_wire_abi();
 
     if (g_failures == 0) {
         std::printf("PASS: all snapmetal M0 tests succeeded.\n");

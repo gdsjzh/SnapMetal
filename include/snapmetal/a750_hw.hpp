@@ -61,6 +61,7 @@ enum class Pm4Opcode : uint8_t {
     CP_REG_TO_MEM = 0x3e,
     CP_INDIRECT_BUFFER = 0x3f,
     CP_EXEC_CS_INDIRECT = 0x41,
+    CP_MEMCPY = 0x75, ///< [dwords, src lo, src hi, dst lo, dst hi] (adreno_pm4.xml, A6XX-)
     CP_SET_DRAW_STATE = 0x43,
     CP_COND_EXEC = 0x44,
     CP_EVENT_WRITE7 = 0x46,
@@ -87,7 +88,20 @@ enum class RenderMode : uint32_t {
     RM6_BLIT2DSCALE = 12,
     RM6_IB1LIST_START = 13,
     RM6_IB1LIST_END = 14,
+    RM7_BIN_VISIBILITY_END = 15,
 };
+
+/// A7xx `CP_BV_BR_COUNT_OPS` operations (`adreno_pm4.xml`).
+enum class PipeCountOp : uint32_t {
+    ClearBvBr = 1u,
+    SetBrOffset = 2u,
+    BrWaitForBv = 3u,
+    BvWaitForBr = 4u,
+};
+
+/// A7xx `CP_EVENT_WRITE7` word-0 BV/BR counter increment flags (`adreno_pm4.xml`).
+inline constexpr uint32_t kEventIncBvCount = 1u << 16;
+inline constexpr uint32_t kEventIncBrCount = 1u << 17;
 
 /// A7xx `CP_SET_MARKER` hardware ray tracing flags (`adreno_pm4.xml`).
 inline constexpr uint32_t kCpMarkerShaderUsesRt = 1u << 9;
@@ -105,6 +119,7 @@ enum class CpThread : uint32_t {
 enum class A7xxEvent : uint8_t {
     DummyEvent = 0x01,
     ZpassDone = 0x15,
+    RbDoneTs = 0x16,
     CcuInvalidateDepth = 0x18,
     CcuInvalidateColor = 0x19,
     CcuResolveClean = 0x1a,
@@ -114,11 +129,16 @@ enum class A7xxEvent : uint8_t {
     CcuEndResolveGroup = 0x1f,
     CcuCleanDepth = 0x20,
     CcuCleanColor = 0x21,
+    LrzFlipBuffer = 0x24,
+    LrzClear = 0x25,
+    LrzCacheFlush = 0x26,
+    LrzCacheInvalidate = 0x28,
     VscBinningStart = 0x2c,
     VscBinningEnd = 0x2d,
     CacheClean = 0x31,
     CacheFlush7 = 0x32,
     CacheInvalidate7 = 0x33,
+    SubpassFence = 0x35, // A740+/A750+: RB-ordered GMEM-only UCHE invalidate + FS wait (no WFI)
     DebugLabel = 0x3f,
 };
 
@@ -183,6 +203,9 @@ enum class A7xxFormat : uint8_t {
     Fmt32323232Float = 0x82,
     Fmt32323232Uint = 0x83,
     Fmt32323232Sint = 0x84,
+    // Packed 4:2:2 YUV/RGB sampled formats (`a6xx_enums.xml`)
+    FmtG8R8B8R8_422Unorm = 0x8c, // UYVY ('2vuy' / MTLPixelFormatBGRG422)
+    FmtR8G8R8B8_422Unorm = 0x8d, // YUYV ('yuvs' / MTLPixelFormatGBGR422)
     // ETC2 / EAC compressed formats (`a6xx_enums.xml`)
     FmtEtc2Rg11Unorm = 0xab,
     FmtEtc2Rg11Snorm = 0xac,

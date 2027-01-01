@@ -10,10 +10,25 @@
 #include <memory>
 #include <mutex>
 #include <string>
+#include <string_view>
 #include <unordered_map>
 #include <vector>
 
 namespace snapmetal::apple8 {
+
+/// Deterministic FNV-1a 32-bit function handle ID shared between ObjC++ handles,
+/// linked AIR compilation (`BitcodeAirReader`), and GPU VFT/IFT tables.
+/// Reserves `0` (null) and `0xfffffff0..0xffffffff` (opaque primitive sentinels).
+[[nodiscard]] inline uint32_t function_handle_id(std::string_view name) noexcept {
+    if (name.empty()) return 0u;
+    uint32_t h = 2166136261u;
+    for (unsigned char c : name) {
+        h ^= static_cast<uint32_t>(c);
+        h *= 16777619u;
+    }
+    if (h == 0u || h >= 0xfffffff0u) h = (h & 0x0fffffffu) | 1u;
+    return h;
+}
 
 // ============================================================================
 // Common Apple5-Apple8 / Metal 3 Utility Helpers
@@ -210,6 +225,9 @@ struct ArgumentFieldDesc {
     uint32_t constant_block_alignment = 0;    ///< Optional explicit alignment override (0 = ABI default)
     uint32_t texture_type = 2;                ///< `MTLTextureType` metadata
     uint32_t access = 0;                      ///< `MTLBindingAccess` (0=ReadOnly, 1=ReadWrite, 2=WriteOnly)
+    uint64_t explicit_byte_offset = UINT64_MAX; ///< Optional exact AIR struct byte offset override
+    uint32_t explicit_element_size = 0;       ///< Optional exact AIR element byte size override
+    uint32_t explicit_element_stride = 0;     ///< Optional exact AIR array element stride override
 };
 
 /// Resolved Argument Buffer field entry after Apple ABI struct packing.
@@ -434,6 +452,23 @@ struct IndirectRenderCmd {
     uint32_t mesh_tg_y = 0u;
     uint32_t mesh_tg_z = 0u;
 
+    // Per-command raster/depth state overrides recorded by MTLIndirectRenderCommand
+    bool barrier = false;
+    bool has_depth_stencil = false;
+    std::shared_ptr<void> depth_stencil_pin{};
+    bool has_depth_bias = false;
+    float depth_bias = 0.0f;
+    float depth_slope_scale = 0.0f;
+    float depth_bias_clamp = 0.0f;
+    bool has_depth_clip_mode = false;
+    bool depth_clip_clamp = false;
+    bool has_cull_mode = false;
+    uint32_t cull_mode = 0u;         ///< MTLCullMode: 0=None, 1=Front, 2=Back
+    bool has_front_facing = false;
+    bool front_facing_cw = true;     ///< MTLWinding: 0=Clockwise, 1=CounterClockwise
+    bool has_fill_mode = false;
+    uint32_t fill_mode = 0u;         ///< MTLTriangleFillMode: 0=Fill, 1=Lines
+
     std::array<IndirectBufferBinding, kIcbMaxBufferBindings> vertex_buffers{};
     std::array<IndirectBufferBinding, kIcbMaxBufferBindings> fragment_buffers{};
     std::array<IndirectBufferBinding, kIcbMaxBufferBindings> object_buffers{};
@@ -447,6 +482,7 @@ struct IndirectRenderCmd {
     std::array<std::shared_ptr<void>, kIcbMaxBufferBindings> fragment_buf_pins{};
     std::array<std::shared_ptr<void>, kIcbMaxBufferBindings> object_buf_pins{};
     std::array<std::shared_ptr<void>, kIcbMaxBufferBindings> mesh_buf_pins{};
+    std::shared_ptr<void> index_buf_pin{};
 };
 
 /// Exact recorded Compute ICB slot (supports up to 31 kernel buffers + 31 threadgroup mem lengths).
@@ -465,6 +501,10 @@ struct IndirectComputeCmd {
 
     bool has_stage_in_region = false;
     Region3D stage_in_region{};
+
+    bool has_imageblock = false;
+    uint32_t imageblock_width = 0u;
+    uint32_t imageblock_height = 0u;
 
     std::array<uint32_t, kIcbMaxBufferBindings> threadgroup_mem_lengths{};
     std::array<IndirectBufferBinding, kIcbMaxBufferBindings> kernel_buffers{};
@@ -1051,6 +1091,9 @@ struct BlasGeometryDesc {
     bool opaque = true;
     bool allow_duplicate_anyhit = false;
     uint8_t mask = 0xffu;
+    uint64_t vertex_gpu_va = 0u;    ///< Optional explicit GPU VA for GPU compute BVH8 build
+    uint64_t index_gpu_va = 0u;     ///< Optional explicit GPU VA for index buffer
+    uint64_t transform_gpu_va = 0u; ///< Optional explicit GPU VA for 3x4 transform buffer
 };
 
 struct BlasBuildDesc {

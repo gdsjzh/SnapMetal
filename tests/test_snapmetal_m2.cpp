@@ -249,27 +249,50 @@ void assert_valid_raw_delays(const std::vector<snapmetal::ir3::Insn>& code) {
             }
         };
 
-        if (cat == Category::Cat2) {
+        if (cat == Category::Cat1) {
+            const uint8_t dst = static_cast<uint8_t>((w >> 32) & 0xffu);
+            const uint8_t st = static_cast<uint8_t>((w >> 50) & 0x7u);
+            const uint8_t dt = static_cast<uint8_t>((w >> 46) & 0x7u);
+            const uint8_t form = static_cast<uint8_t>((w >> 53) & 0x3u);
+            const uint32_t rpt = static_cast<uint32_t>((w >> 40) & 0x3u);
+            const bool src_r = (rpt > 0u) && (((w >> 43) & 1ull) != 0ull);
+            const bool src_half = (st == 0 || st == 2 || st == 4 || st == 6);
+            const bool dst_half = (dt == 0 || dt == 2 || dt == 4 || dt == 6);
+            for (uint32_t lane = 0u; lane <= rpt; ++lane) {
+                if (form == 0u) {
+                    check_read(static_cast<uint8_t>((w & 0xffu) + (src_r ? lane : 0u)), src_half, 3u);
+                }
+                last_write[reg_key(static_cast<uint8_t>(dst + lane), dst_half)] = cycle;
+                ++cycle;
+            }
+        } else if (cat == Category::Cat2) {
             const uint8_t opc = static_cast<uint8_t>((w >> 53) & 0x3fu);
             const bool full = (w & (1ull << 52)) != 0;
             const bool dst_conv = (w & (1ull << 46)) != 0;
             const uint8_t dst = static_cast<uint8_t>((w >> 32) & 0xffu);
             const bool dst_half = ((dst >> 2) != 62u) && (full == dst_conv);
-            auto check_msrc = [&](uint16_t bits) {
-                if (((bits >> 11) & 0x7u) == 0u) {
-                    check_read(static_cast<uint8_t>(bits & 0xffu), !full, 3u);
+            const uint32_t rpt = static_cast<uint32_t>((w >> 40) & 0x3u);
+            const bool src1_r = (rpt > 0u) && (((w >> 43) & 1ull) != 0ull);
+            const bool src2_r = (rpt > 0u) && (((w >> 51) & 1ull) != 0ull);
+            const uint16_t s1 = static_cast<uint16_t>(w & 0xffffu);
+            const uint16_t s2 = static_cast<uint16_t>((w >> 16) & 0xffffu);
+            for (uint32_t lane = 0u; lane <= rpt; ++lane) {
+                if (opc != 0x39u) { // bary.f reads hardware IJ only
+                    if (((s1 >> 11) & 0x7u) == 0u) {
+                        check_read(static_cast<uint8_t>((s1 & 0xffu) + (src1_r ? lane : 0u)), !full, 3u);
+                    }
+                    if (((s2 >> 11) & 0x7u) == 0u) {
+                        check_read(static_cast<uint8_t>((s2 & 0xffu) + (src2_r ? lane : 0u)), !full, 3u);
+                    }
                 }
-            };
-            if (opc != 0x39u) { // bary.f reads hardware IJ only
-                check_msrc(static_cast<uint16_t>(w & 0xffffu));
-                check_msrc(static_cast<uint16_t>((w >> 16) & 0xffffu));
+                last_write[reg_key(static_cast<uint8_t>(dst + lane), dst_half)] = cycle;
+                ++cycle;
             }
-            last_write[reg_key(dst, dst_half)] = cycle;
-            const uint32_t inline_nop = (((w >> 40) & 0x3ull) == 0ull)
+            const uint32_t inline_nop = (rpt == 0u)
                                             ? static_cast<uint32_t>(((w >> 43) & 1ull) |
                                                                     (((w >> 51) & 1ull) << 1u))
                                             : 0u;
-            cycle += 1u + inline_nop;
+            cycle += inline_nop;
         } else if (cat == Category::Cat3) {
             const uint8_t opc = static_cast<uint8_t>((w >> 55) & 0xfu);
             const bool full = (opc == 3 || opc == 4 || opc == 5 || opc == 7 || opc == 9 ||
@@ -277,15 +300,26 @@ void assert_valid_raw_delays(const std::vector<snapmetal::ir3::Insn>& code) {
             const bool dst_conv = (w & (1ull << 46)) != 0;
             const uint8_t dst = static_cast<uint8_t>((w >> 32) & 0xffu);
             const bool dst_half = ((dst >> 2) != 62u) && (full == dst_conv);
-            check_read(static_cast<uint8_t>(w & 0xffu), !full, 3u);
-            check_read(static_cast<uint8_t>((w >> 47) & 0xffu), !full, 3u);
-            check_read(static_cast<uint8_t>((w >> 16) & 0xffu), !full, 3u);
-            last_write[reg_key(dst, dst_half)] = cycle;
-            const uint32_t inline_nop = (((w >> 40) & 0x3ull) == 0ull)
+            const uint32_t rpt = static_cast<uint32_t>((w >> 40) & 0x3u);
+            const bool src1_r = (rpt > 0u) && (((w >> 43) & 1ull) != 0ull);
+            const bool src2_r = (rpt > 0u) && (((w >> 15) & 1ull) != 0ull);
+            const bool src3_r = (rpt > 0u) && (((w >> 29) & 1ull) != 0ull);
+            for (uint32_t lane = 0u; lane <= rpt; ++lane) {
+                if ((w & (1ull << 12)) == 0ull) {
+                    check_read(static_cast<uint8_t>((w & 0xffu) + (src1_r ? lane : 0u)), !full, 3u);
+                }
+                check_read(static_cast<uint8_t>(((w >> 47) & 0xffu) + (src2_r ? lane : 0u)), !full, 3u);
+                if (((w >> 16) & (1ull << 12)) == 0ull) {
+                    check_read(static_cast<uint8_t>(((w >> 16) & 0xffu) + (src3_r ? lane : 0u)), !full, 3u);
+                }
+                last_write[reg_key(static_cast<uint8_t>(dst + lane), dst_half)] = cycle;
+                ++cycle;
+            }
+            const uint32_t inline_nop = (rpt == 0u)
                                             ? static_cast<uint32_t>(((w >> 43) & 1ull) |
                                                                     (((w >> 15) & 1ull) << 1u))
                                             : 0u;
-            cycle += 1u + inline_nop;
+            cycle += inline_nop;
         } else if (cat == Category::Cat4) {
             const bool full = (w & (1ull << 52)) != 0;
             const bool dst_conv = (w & (1ull << 46)) != 0;
@@ -431,7 +465,9 @@ entry:
     CHECK(compiled.tex_count == 1u);
     CHECK(compiled.sampler_count == 1u);
     CHECK(compiled.stats.tex_ops == 1u);
-    CHECK(compiled.stats.fma_ops == 4u);
+    // opt_snapir_pass folds fma(sample, tint, 0.0) -> mul.f (4 FP16 ops); non-zero mad.f16 is
+    // covered by test_native_fp16_liquid_glass_lowering.
+    CHECK(compiled.stats.fp16_ops == 4u);
     CHECK(compiled.stats.cov_ops == 0u);
     CHECK(compiled.color_outputs.size() == 1u);
     CHECK(compiled.color_outputs[0].is_half);
@@ -538,12 +574,12 @@ void test_a750_non_alu_delays_tex_lanes_and_width_coercion() {
         p.param_index = 1u;
         return p.id;
     }();
-    // First verify static offset <= 1024B promotes to A750 preamble `ldc.k` + 1-cycle `cov.u32u16`,
-    // then use offset 1280B (> 1024B UBO cutoff) to test `ldg.f16` non-ALU 5-cycle delay directly.
+    // First verify static offset <= 2048B promotes to A750 preamble `ldc.k` + 1-cycle `hc` const read,
+    // then use offset 2304B (> 2048B UBO cutoff) to test `ldg.f16` non-ALU 5-cycle delay directly.
     const uint32_t addr_id = [&]() {
         Inst& pa = add_inst(Op::PtrAddImm, ValueType::Ptr64);
         pa.operands = {p_id};
-        pa.offset_bytes = 1280;
+        pa.offset_bytes = 2304;
         return pa.id;
     }();
     const uint32_t ld_id = [&]() {
@@ -638,13 +674,18 @@ void test_a750_non_alu_delays_tex_lanes_and_width_coercion() {
     const std::string dis = compiled.disassembly();
     std::printf("%s\n", dis.c_str());
 
-    // 1. Verify ALU->ldg and cmps->br both wait >= 5 delay slots (rpt4 nop), never rpt1 nop.
+    // 1. Verify ALU->ldg and cmps->br both wait >= 5 delay slots (either pure `(rpt4)nop`
+    //    or hoisted independent ALU instruction + `(rpt3)nop` = 6 total cycles!), never rpt1 nop.
     size_t ldg_pos = dis.find("ldg.f16");
     CHECK(ldg_pos != std::string::npos);
     if (ldg_pos != std::string::npos) {
-        const size_t win_start = (ldg_pos > 40u) ? (ldg_pos - 40u) : 0u;
+        const size_t win_start = (ldg_pos > 90u) ? (ldg_pos - 90u) : 0u;
         const std::string pre_ldg = dis.substr(win_start, ldg_pos - win_start);
-        CHECK(pre_ldg.find("(rpt4)nop") != std::string::npos);
+        const bool has_ldg_5_delay =
+            (pre_ldg.find("(rpt4)nop") != std::string::npos) ||
+            (pre_ldg.find("(rpt3)nop") != std::string::npos &&
+             pre_ldg.find("mov.") != std::string::npos);
+        CHECK(has_ldg_5_delay);
     }
     size_t br_pos = dis.find("br p0.x, #");
     CHECK(br_pos != std::string::npos);
@@ -1348,6 +1389,422 @@ void test_v51_ir3_vec_ldg_stg_preamble_and_licm() {
     }
 }
 
+void test_v57_kill_latency_cse_loop_phi_and_stib_shared_reg() {
+    using namespace snapmetal;
+    using namespace snapmetal::compiler;
+
+    auto insn_cycles = [](ir3::Insn w) noexcept -> uint32_t {
+        const ir3::Category c = ir3::decode_category(w);
+        if (c == ir3::Category::Cat0 && ((w >> 49u) & 1ull) == 0ull &&
+            ((w >> 55u) & 0xfu) == 0x0u) {
+            return 1u + static_cast<uint32_t>((w >> 40u) & 0x7u);
+        }
+        uint32_t inline_nop = 0u;
+        if (c == ir3::Category::Cat2 && ((w >> 40u) & 0x3ull) == 0ull) {
+            inline_nop = static_cast<uint32_t>(((w >> 43u) & 1ull) | (((w >> 51u) & 1ull) << 1u));
+        } else if (c == ir3::Category::Cat3 && ((w >> 40u) & 0x3ull) == 0ull) {
+            inline_nop = static_cast<uint32_t>(((w >> 43u) & 1ull) | (((w >> 15u) & 1ull) << 1u));
+        }
+        return 1u + inline_nop;
+    };
+    auto is_cmps_p0 = [](ir3::Insn w) noexcept -> bool {
+        if (ir3::decode_category(w) != ir3::Category::Cat2) return false;
+        const uint8_t dst_id = static_cast<uint8_t>((w >> 32u) & 0xffu);
+        return dst_id >= 248u && dst_id <= 251u;
+    };
+    auto is_kill_insn = [](ir3::Insn w) noexcept -> bool {
+        return ir3::decode_category(w) == ir3::Category::Cat0 &&
+               ((w >> 49u) & 1ull) == 0ull && (((w >> 55u) & 0xfu) == 0x5u);
+    };
+    auto is_br_insn = [](ir3::Insn w) noexcept -> bool {
+        return ir3::decode_category(w) == ir3::Category::Cat0 &&
+               ((w >> 49u) & 1ull) == 0ull && (((w >> 55u) & 0xfu) == 0x1u);
+    };
+
+    // 1a. Fix 1B: schedule_ir3_basic_blocks preserves >= 6 cycles between `cmps p0.x` and `kill p0.x`
+    //     even when `kill` is followed only by `nop; end` (no `br p0.x`).
+    {
+        const ir3::Reg r0x = ir3::make_full_reg(0u, 0u);
+        const ir3::Reg p0x = ir3::make_p0_reg(0u);
+        std::vector<ir3::Insn> code = {
+            ir3::emit_shps(2),
+            ir3::emit_shpe(),
+            ir3::emit_mov_imm(r0x, ir3::DataType::U32, 1u),
+            ir3::emit_nop(ir3::SyncFlags{.repeat = 1u}),
+            ir3::emit_cat2(ir3::Cat2Op::CmpsU, p0x, ir3::MultiSrc::from_gpr(r0x),
+                           ir3::MultiSrc::from_imm11(0), true, false, ir3::Cond::Ne),
+            ir3::emit_nop(ir3::SyncFlags{.repeat = 4u}),
+            ir3::emit_kill(0u, false),
+            ir3::emit_nop(),
+            ir3::emit_end(),
+        };
+        Ir3Codegen::schedule_basic_blocks_for_test(code);
+        uint32_t cyc = 0u, cmps_cyc = UINT32_MAX, kill_cyc = UINT32_MAX;
+        for (const ir3::Insn w : code) {
+            if (is_cmps_p0(w)) cmps_cyc = cyc;
+            if (is_kill_insn(w)) kill_cyc = cyc;
+            cyc += insn_cycles(w);
+        }
+        CHECK(cmps_cyc != UINT32_MAX && kill_cyc != UINT32_MAX);
+        CHECK(kill_cyc >= cmps_cyc + 6u);
+    }
+
+    // 1b. Fix 1B: `kill p0.x` does NOT prematurely stop forward scanning before a following
+    //     `br p0.x` or ALU consumer reading a register written inside the span!
+    {
+        const ir3::Reg r0x = ir3::make_full_reg(0u, 0u);
+        const ir3::Reg r1x = ir3::make_full_reg(1u, 0u);
+        const ir3::Reg r2x = ir3::make_full_reg(2u, 0u);
+        const ir3::Reg p0x = ir3::make_p0_reg(0u);
+        std::vector<ir3::Insn> code = {
+            ir3::emit_shps(2),
+            ir3::emit_shpe(),
+            ir3::emit_cat2(ir3::Cat2Op::CmpsU, p0x, ir3::MultiSrc::from_gpr(r0x),
+                           ir3::MultiSrc::from_imm11(0), true, false, ir3::Cond::Ne),
+            ir3::emit_mov_imm(r1x, ir3::DataType::U32, 42u),
+            ir3::emit_nop(ir3::SyncFlags{.repeat = 3u}),
+            ir3::emit_kill(0u, false),
+            ir3::emit_br(0u, 2, false),
+            ir3::emit_cat2(ir3::Cat2Op::AddU, r2x, ir3::MultiSrc::from_gpr(r1x),
+                           ir3::MultiSrc::from_imm11(1), true, false),
+            ir3::emit_end(),
+        };
+        Ir3Codegen::schedule_basic_blocks_for_test(code);
+        uint32_t cyc = 0u, cmps_cyc = UINT32_MAX, kill_cyc = UINT32_MAX, br_cyc = UINT32_MAX;
+        uint32_t r1_wr_cyc = UINT32_MAX, r1_rd_cyc = UINT32_MAX;
+        for (const ir3::Insn w : code) {
+            if (is_cmps_p0(w)) cmps_cyc = cyc;
+            if (is_kill_insn(w)) kill_cyc = cyc;
+            if (is_br_insn(w)) br_cyc = cyc;
+            if (ir3::decode_category(w) == ir3::Category::Cat1 &&
+                static_cast<uint8_t>((w >> 32u) & 0xffu) == r1x.encoded_id()) {
+                r1_wr_cyc = cyc;
+            }
+            if (ir3::decode_category(w) == ir3::Category::Cat2 &&
+                static_cast<uint8_t>((w >> 32u) & 0xffu) == r2x.encoded_id()) {
+                r1_rd_cyc = cyc;
+            }
+            cyc += insn_cycles(w);
+        }
+        CHECK(cmps_cyc != UINT32_MAX && kill_cyc != UINT32_MAX && br_cyc != UINT32_MAX);
+        CHECK(kill_cyc >= cmps_cyc + 6u);
+        CHECK(br_cyc > kill_cyc);
+        CHECK(r1_wr_cyc != UINT32_MAX && r1_rd_cyc != UINT32_MAX);
+        CHECK(r1_rd_cyc >= r1_wr_cyc + 3u);
+    }
+
+    // 1c. Fix 1B: End-to-end compile of `__snapmetal_stencil_unres_fs`-like discard shader
+    //     preserves >= 6 cycles between `cmps p0.x` and `kill p0.x`.
+    {
+        SnapFunction fs{};
+        fs.name = "v57_stencil_unres_like_fs";
+        fs.stage = ShaderStage::Fragment;
+        fs.bindings.push_back(BindingInfo{0u, BindingKind::Buffer, 0u, ValueType::Ptr64, "mask"});
+        fs.bindings.push_back(BindingInfo{1u, BindingKind::Texture2D, 0u, ValueType::Ptr64, ""});
+        fs.bindings.push_back(BindingInfo{2u, BindingKind::Sampler, 0u, ValueType::Ptr64, ""});
+        uint32_t nid = 1u;
+        auto add = [&](Op op, ValueType ty) -> Inst& {
+            Inst ins{}; ins.id = nid++; ins.op = op; ins.type = ty;
+            fs.insts.push_back(std::move(ins));
+            return fs.insts.back();
+        };
+        const uint32_t ptr_id = [&]() { auto& p = add(Op::Param, ValueType::Ptr64); p.param_index = 0u; return p.id; }();
+        const uint32_t mask_v = [&]() { auto& l = add(Op::LoadGlobal, ValueType::U32); l.operands = {ptr_id}; return l.id; }();
+        const uint32_t fx = [&]() { auto& s = add(Op::SysValue, ValueType::F32); s.sysval = SysValueKind::FragCoordX; return s.id; }();
+        const uint32_t fy = [&]() { auto& s = add(Op::SysValue, ValueType::F32); s.sysval = SysValueKind::FragCoordY; return s.id; }();
+        const uint32_t ix = [&]() { auto& c = add(Op::FPToUI, ValueType::U32); c.operands = {fx}; return c.id; }();
+        const uint32_t iy = [&]() { auto& c = add(Op::FPToUI, ValueType::U32); c.operands = {fy}; return c.id; }();
+        const uint32_t tx_id = [&]() {
+            auto& tx = add(Op::TexFetch2D, ValueType::U32);
+            tx.slot = 0u; tx.aux_slot = 0u; tx.operands = {ix, iy};
+            return tx.id;
+        }();
+        std::array<uint32_t, 4> defs{};
+        for (uint8_t c = 0u; c < 4u; ++c) {
+            auto& m = add(Op::Mov, ValueType::U32); m.operands = {tx_id}; defs[c] = m.id;
+        }
+        for (auto& cand : fs.insts) {
+            if (cand.id == tx_id) { cand.vector_defs = defs; break; }
+        }
+        const uint32_t c0 = [&]() { auto& c = add(Op::ConstU32, ValueType::U32); c.imm_bits = 0u; return c.id; }();
+        const uint32_t mval = [&]() { auto& b = add(Op::BitAnd, ValueType::U32); b.operands = {defs[0], mask_v}; return b.id; }();
+        const uint32_t isz = [&]() {
+            auto& c = add(Op::ICmp, ValueType::U32);
+            c.operands = {mval, c0}; c.comp = static_cast<uint8_t>(CmpPred::Eq); c.flag = true;
+            return c.id;
+        }();
+        { auto& d = add(Op::Discard, ValueType::Void); d.operands = {isz}; }
+        (void)add(Op::Return, ValueType::Void);
+
+        CompiledShader sh{};
+        std::string err;
+        CHECK(Ir3Codegen::compile(fs, &sh, &err));
+        CHECK(sh.uses_kill);
+        uint32_t cyc = 0u, last_cmps = UINT32_MAX;
+        uint32_t kill_checks = 0u;
+        for (const ir3::Insn w : sh.code) {
+            if (is_cmps_p0(w)) last_cmps = cyc;
+            if (is_kill_insn(w)) {
+                CHECK(last_cmps != UINT32_MAX);
+                CHECK(cyc >= last_cmps + 6u);
+                ++kill_checks;
+            }
+            cyc += insn_cycles(w);
+        }
+        CHECK(kill_checks == 1u);
+    }
+
+    // 2a. Fix 1C: fold_ptr_add_imm_pass Dominator-Tree CSE must NOT fold a loop-varying
+    //     IMul/PtrAdd in a single-block loop where the PHI is mutated AFTER the use in `ub`!
+    {
+        SnapFunction fn{};
+        fn.name = "v57_cse_single_block_loop_phi";
+        fn.stage = ShaderStage::Compute;
+        uint32_t nid = 1u;
+        auto add = [&](Op op, ValueType ty) -> Inst& {
+            Inst ins{}; ins.id = nid++; ins.op = op; ins.type = ty;
+            fn.insts.push_back(std::move(ins));
+            return fn.insts.back();
+        };
+        const uint32_t base = [&]() { auto& p = add(Op::Param, ValueType::Ptr64); p.param_index = 0u; return p.id; }();
+        // Ensure fold_ptr_add_imm_pass enters the Dominator-Tree CSE phase.
+        const uint32_t base_off = [&]() { auto& p = add(Op::PtrAddImm, ValueType::Ptr64); p.operands = {base}; p.offset_bytes = 16; return p.id; }();
+        const uint32_t c0 = [&]() { auto& c = add(Op::ConstU32, ValueType::U32); c.imm_bits = 0u; return c.id; }();
+        const uint32_t c1 = [&]() { auto& c = add(Op::ConstU32, ValueType::U32); c.imm_bits = 1u; return c.id; }();
+        const uint32_t c4 = [&]() { auto& c = add(Op::ConstU32, ValueType::U32); c.imm_bits = 4u; return c.id; }();
+        const uint32_t c8 = [&]() { auto& c = add(Op::ConstU32, ValueType::U32); c.imm_bits = 8u; return c.id; }();
+        const uint32_t phi = [&]() { auto& m = add(Op::Mov, ValueType::U32); m.operands = {c0}; return m.id; }();
+        const uint32_t pre_mul = [&]() { auto& m = add(Op::IMul, ValueType::U32); m.operands = {phi, c4}; return m.id; }();
+        const uint32_t pre_ptr = [&]() { auto& p = add(Op::PtrAdd, ValueType::Ptr64); p.operands = {base_off, pre_mul}; return p.id; }();
+        (void)pre_ptr;
+        { auto& b = add(Op::Branch, ValueType::Void); b.aux_id = 10u; }
+        // Loop header+body (ub == header, self-loop ub -> ub):
+        { auto& l = add(Op::Label, ValueType::Void); l.aux_id = 10u; }
+        const uint32_t loop_mul = [&]() { auto& m = add(Op::IMul, ValueType::U32); m.operands = {phi, c4}; return m.id; }();
+        const uint32_t loop_ptr = [&]() { auto& p = add(Op::PtrAdd, ValueType::Ptr64); p.operands = {base_off, loop_mul}; return p.id; }();
+        const uint32_t ld = [&]() { auto& l = add(Op::LoadGlobal, ValueType::U32); l.operands = {loop_ptr}; return l.id; }();
+        (void)ld;
+        const uint32_t next_i = [&]() { auto& a = add(Op::IAdd, ValueType::U32); a.operands = {phi, c1}; return a.id; }();
+        { auto& m = add(Op::Mov, ValueType::U32); m.operands = {next_i}; m.aux_id = phi; }
+        const uint32_t cmp = [&]() {
+            auto& c = add(Op::ICmp, ValueType::U32);
+            c.operands = {phi, c8}; c.comp = static_cast<uint8_t>(CmpPred::Lt); c.flag = true;
+            return c.id;
+        }();
+        { auto& cb = add(Op::CondBranch, ValueType::Void); cb.operands = {cmp}; cb.param_index = 10u; cb.aux_id = 11u; }
+        { auto& l = add(Op::Label, ValueType::Void); l.aux_id = 11u; }
+        (void)add(Op::Return, ValueType::Void);
+
+        Ir3Codegen::fold_ptr_add_imm_for_test(fn);
+        bool saw_loop_mul = false, saw_loop_ptr = false;
+        for (const Inst& ins : fn.insts) {
+            if (ins.id == loop_mul) { CHECK(ins.op == Op::IMul); saw_loop_mul = true; }
+            if (ins.id == loop_ptr) { CHECK(ins.op == Op::PtrAdd); saw_loop_ptr = true; }
+        }
+        CHECK(saw_loop_mul && saw_loop_ptr);
+    }
+
+    // 2b. Fix 1C: fold_ptr_add_imm_pass must NOT fold a loop-varying IMul/PtrAdd in a
+    //     multi-block loop where the PHI is mutated in a separate latch block (`db -> ub -> latch -> ub`)!
+    {
+        SnapFunction fn{};
+        fn.name = "v57_cse_multi_block_loop_latch_phi";
+        fn.stage = ShaderStage::Compute;
+        uint32_t nid = 1u;
+        auto add = [&](Op op, ValueType ty) -> Inst& {
+            Inst ins{}; ins.id = nid++; ins.op = op; ins.type = ty;
+            fn.insts.push_back(std::move(ins));
+            return fn.insts.back();
+        };
+        const uint32_t base = [&]() { auto& p = add(Op::Param, ValueType::Ptr64); p.param_index = 0u; return p.id; }();
+        const uint32_t base_off = [&]() { auto& p = add(Op::PtrAddImm, ValueType::Ptr64); p.operands = {base}; p.offset_bytes = 8; return p.id; }();
+        const uint32_t c0 = [&]() { auto& c = add(Op::ConstU32, ValueType::U32); c.imm_bits = 0u; return c.id; }();
+        const uint32_t c1 = [&]() { auto& c = add(Op::ConstU32, ValueType::U32); c.imm_bits = 1u; return c.id; }();
+        const uint32_t c4 = [&]() { auto& c = add(Op::ConstU32, ValueType::U32); c.imm_bits = 4u; return c.id; }();
+        const uint32_t c8 = [&]() { auto& c = add(Op::ConstU32, ValueType::U32); c.imm_bits = 8u; return c.id; }();
+        const uint32_t phi = [&]() { auto& m = add(Op::Mov, ValueType::U32); m.operands = {c0}; return m.id; }();
+        const uint32_t pre_mul = [&]() { auto& m = add(Op::IMul, ValueType::U32); m.operands = {phi, c4}; return m.id; }();
+        const uint32_t pre_ptr = [&]() { auto& p = add(Op::PtrAdd, ValueType::Ptr64); p.operands = {base_off, pre_mul}; return p.id; }();
+        (void)pre_ptr;
+        { auto& b = add(Op::Branch, ValueType::Void); b.aux_id = 20u; }
+        // Loop header (ub):
+        { auto& l = add(Op::Label, ValueType::Void); l.aux_id = 20u; }
+        const uint32_t loop_mul = [&]() { auto& m = add(Op::IMul, ValueType::U32); m.operands = {phi, c4}; return m.id; }();
+        const uint32_t loop_ptr = [&]() { auto& p = add(Op::PtrAdd, ValueType::Ptr64); p.operands = {base_off, loop_mul}; return p.id; }();
+        const uint32_t ld = [&]() { auto& l = add(Op::LoadGlobal, ValueType::U32); l.operands = {loop_ptr}; return l.id; }();
+        (void)ld;
+        { auto& b = add(Op::Branch, ValueType::Void); b.aux_id = 21u; }
+        // Separate latch block: mutates phi and branches back to header 20!
+        { auto& l = add(Op::Label, ValueType::Void); l.aux_id = 21u; }
+        const uint32_t next_i = [&]() { auto& a = add(Op::IAdd, ValueType::U32); a.operands = {phi, c1}; return a.id; }();
+        { auto& m = add(Op::Mov, ValueType::U32); m.operands = {next_i}; m.aux_id = phi; }
+        const uint32_t cmp = [&]() {
+            auto& c = add(Op::ICmp, ValueType::U32);
+            c.operands = {phi, c8}; c.comp = static_cast<uint8_t>(CmpPred::Lt); c.flag = true;
+            return c.id;
+        }();
+        { auto& cb = add(Op::CondBranch, ValueType::Void); cb.operands = {cmp}; cb.param_index = 20u; cb.aux_id = 22u; }
+        { auto& l = add(Op::Label, ValueType::Void); l.aux_id = 22u; }
+        (void)add(Op::Return, ValueType::Void);
+
+        Ir3Codegen::fold_ptr_add_imm_for_test(fn);
+        bool saw_loop_mul = false, saw_loop_ptr = false;
+        for (const Inst& ins : fn.insts) {
+            if (ins.id == loop_mul) { CHECK(ins.op == Op::IMul); saw_loop_mul = true; }
+            if (ins.id == loop_ptr) { CHECK(ins.op == Op::PtrAdd); saw_loop_ptr = true; }
+        }
+        CHECK(saw_loop_mul && saw_loop_ptr);
+    }
+
+    // 2c. Positive control: acyclic `db -> ub` where `phi` is mutated only AFTER `use_i` in `ub`
+    //     (with NO cycle returning to `ub`) STILL folds cleanly!
+    {
+        SnapFunction fn{};
+        fn.name = "v57_cse_acyclic_post_mut_folds";
+        fn.stage = ShaderStage::Compute;
+        uint32_t nid = 1u;
+        auto add = [&](Op op, ValueType ty) -> Inst& {
+            Inst ins{}; ins.id = nid++; ins.op = op; ins.type = ty;
+            fn.insts.push_back(std::move(ins));
+            return fn.insts.back();
+        };
+        const uint32_t base = [&]() { auto& p = add(Op::Param, ValueType::Ptr64); p.param_index = 0u; return p.id; }();
+        const uint32_t base_off = [&]() { auto& p = add(Op::PtrAddImm, ValueType::Ptr64); p.operands = {base}; p.offset_bytes = 8; return p.id; }();
+        (void)base_off;
+        const uint32_t c0 = [&]() { auto& c = add(Op::ConstU32, ValueType::U32); c.imm_bits = 0u; return c.id; }();
+        const uint32_t c1 = [&]() { auto& c = add(Op::ConstU32, ValueType::U32); c.imm_bits = 1u; return c.id; }();
+        const uint32_t c4 = [&]() { auto& c = add(Op::ConstU32, ValueType::U32); c.imm_bits = 4u; return c.id; }();
+        const uint32_t phi = [&]() { auto& m = add(Op::Mov, ValueType::U32); m.operands = {c0}; return m.id; }();
+        const uint32_t pre_mul = [&]() { auto& m = add(Op::IMul, ValueType::U32); m.operands = {phi, c4}; return m.id; }();
+        { auto& b = add(Op::Branch, ValueType::Void); b.aux_id = 30u; }
+        { auto& l = add(Op::Label, ValueType::Void); l.aux_id = 30u; }
+        const uint32_t dup_mul = [&]() { auto& m = add(Op::IMul, ValueType::U32); m.operands = {phi, c4}; return m.id; }();
+        { auto& m = add(Op::Mov, ValueType::U32); m.operands = {c1}; m.aux_id = phi; }
+        (void)add(Op::Return, ValueType::Void);
+
+        Ir3Codegen::fold_ptr_add_imm_for_test(fn);
+        bool folded = false;
+        for (const Inst& ins : fn.insts) {
+            if (ins.id == dup_mul && ins.op == Op::Mov && ins.operands.size() == 1u &&
+                ins.operands[0] == pre_mul) {
+                folded = true;
+            }
+        }
+        CHECK(folded);
+    }
+
+    // 3a. Fix 1D: ImageStore2D with r48.xy (`WorkgroupIdX`/`WorkgroupIdY`) copies coords to
+    //     low GPRs (< r48 / encoded_id < 192) before `stib.b`.
+    {
+        SnapFunction fn{};
+        fn.name = "v57_stib_wgid_r48";
+        fn.stage = ShaderStage::Compute;
+        fn.bindings.push_back(BindingInfo{0u, BindingKind::Texture2D, 0u, ValueType::Ptr64, "uav"});
+        uint32_t nid = 1u;
+        auto add = [&](Op op, ValueType ty) -> Inst& {
+            Inst ins{}; ins.id = nid++; ins.op = op; ins.type = ty;
+            fn.insts.push_back(std::move(ins));
+            return fn.insts.back();
+        };
+        const uint32_t wx = [&]() { auto& s = add(Op::SysValue, ValueType::U32); s.sysval = SysValueKind::WorkgroupIdX; return s.id; }();
+        const uint32_t wy = [&]() { auto& s = add(Op::SysValue, ValueType::U32); s.sysval = SysValueKind::WorkgroupIdY; return s.id; }();
+        const uint32_t vf = [&]() { auto& c = add(Op::ConstF32, ValueType::F32); c.imm_bits = 0x3f800000u; return c.id; }();
+        {
+            auto& st = add(Op::ImageStore2D, ValueType::F32);
+            st.slot = 0u;
+            st.operands = {wx, wy, vf, vf, vf, vf};
+        }
+        (void)add(Op::Return, ValueType::Void);
+
+        CompiledShader sh{};
+        std::string err;
+        CHECK(Ir3Codegen::compile(fn, &sh, &err));
+        uint32_t stib_cnt = 0u;
+        bool saw_mov_from_r48 = false;
+        for (const ir3::Insn w : sh.code) {
+            const ir3::Category cat = ir3::decode_category(w);
+            if (cat == ir3::Category::Cat1 && ((w >> 53u) & 0x3u) == 0u) {
+                const uint8_t src_id = static_cast<uint8_t>(w & 0xffu);
+                const uint8_t dst_id = static_cast<uint8_t>((w >> 32u) & 0xffu);
+                if (src_id >= 192u && src_id < 196u && dst_id < 192u) saw_mov_from_r48 = true;
+            }
+            if (cat == ir3::Category::Cat6 && ((w >> 52u) & 0x3u) == 2u &&
+                ((w >> 20u) & 0x7u) == 0x6u && ((w >> 14u) & 0x3fu) == 0x1du) {
+                const uint8_t val_reg = static_cast<uint8_t>((w >> 32u) & 0xffu);
+                const uint8_t coord_reg = static_cast<uint8_t>((w >> 24u) & 0xffu);
+                CHECK(val_reg < 192u);
+                CHECK(coord_reg < 192u);
+                ++stib_cnt;
+            }
+        }
+        CHECK(saw_mov_from_r48);
+        CHECK(stib_cnt == 1u);
+    }
+
+    // 3b. Fix 1D: ImageStore2D & ImageStoreEx with preamble-hoisted contiguous shared regs
+    //     (`r50.x`, `r50.y`, num=50 >= 48) MUST copy coords and values to < r48 before `stib.b`!
+    {
+        const char* prev_ep = std::getenv("SNAPMETAL_EXPAND_PREAMBLE");
+        std::string sv_ep = prev_ep ? prev_ep : "";
+        setenv("SNAPMETAL_EXPAND_PREAMBLE", "1", 1);
+
+        SnapFunction fn{};
+        fn.name = "v57_stib_shared_r50_copy";
+        fn.stage = ShaderStage::Compute;
+        fn.bindings.push_back(BindingInfo{0u, BindingKind::Buffer, 0u, ValueType::Ptr64, "ubo"});
+        fn.bindings.push_back(BindingInfo{1u, BindingKind::Texture2D, 0u, ValueType::Ptr64, "uav"});
+        uint32_t nid = 1u;
+        auto add = [&](Op op, ValueType ty) -> Inst& {
+            Inst ins{}; ins.id = nid++; ins.op = op; ins.type = ty;
+            fn.insts.push_back(std::move(ins));
+            return fn.insts.back();
+        };
+        const uint32_t ubo = [&]() { auto& p = add(Op::Param, ValueType::Ptr64); p.param_index = 0u; return p.id; }();
+        const uint32_t u0 = [&]() { auto& l = add(Op::LoadGlobal, ValueType::U32); l.operands = {ubo}; l.offset_bytes = 0; return l.id; }();
+        const uint32_t u1 = [&]() { auto& l = add(Op::LoadGlobal, ValueType::U32); l.operands = {ubo}; l.offset_bytes = 4; return l.id; }();
+        const uint32_t c1 = [&]() { auto& c = add(Op::ConstU32, ValueType::U32); c.imm_bits = 1u; return c.id; }();
+        // Two consecutive uniform ALU ops -> hoisted into r50.x and r50.y (encoded_id 200, 201)!
+        const uint32_t sx = [&]() { auto& a = add(Op::IAdd, ValueType::U32); a.operands = {u0, c1}; return a.id; }();
+        const uint32_t sy = [&]() { auto& a = add(Op::IAdd, ValueType::U32); a.operands = {u1, c1}; return a.id; }();
+        // ImageStore2D with shared-reg coords (r50.x, r50.y) AND shared-reg values (r50.x, r50.y)!
+        {
+            auto& st = add(Op::ImageStore2D, ValueType::U32);
+            st.slot = 0u;
+            st.operands = {sx, sy, sx, sy};
+        }
+        // ImageStoreEx with shared-reg values (r50.x, r50.y)!
+        {
+            auto& st = add(Op::ImageStoreEx, ValueType::U32);
+            st.slot = 0u;
+            st.subop = 2u;
+            st.operands = {sx, sy, sx, sy};
+        }
+        (void)add(Op::Return, ValueType::Void);
+
+        CompiledShader sh{};
+        std::string err;
+        CHECK(Ir3Codegen::compile(fn, &sh, &err));
+        if (prev_ep) setenv("SNAPMETAL_EXPAND_PREAMBLE", sv_ep.c_str(), 1);
+        else unsetenv("SNAPMETAL_EXPAND_PREAMBLE");
+
+        CHECK(sh.has_early_preamble);
+        CHECK(sh.disassembly().find("r50.x") != std::string::npos);
+        CHECK(sh.disassembly().find("r50.y") != std::string::npos);
+        uint32_t stib_cnt = 0u;
+        for (const ir3::Insn w : sh.code) {
+            if (ir3::decode_category(w) == ir3::Category::Cat6 && ((w >> 52u) & 0x3u) == 2u &&
+                ((w >> 20u) & 0x7u) == 0x6u && ((w >> 14u) & 0x3fu) == 0x1du) {
+                const uint8_t val_reg = static_cast<uint8_t>((w >> 32u) & 0xffu);
+                const uint8_t coord_reg = static_cast<uint8_t>((w >> 24u) & 0xffu);
+                CHECK(val_reg < 192u);
+                CHECK(coord_reg < 192u);
+                ++stib_cnt;
+            }
+        }
+        CHECK(stib_cnt == 2u);
+    }
+}
+
 } // namespace
 
 int main() {
@@ -1375,6 +1832,8 @@ int main() {
     run("test_v18_isaml_local_mem_bar_fence", test_v18_isaml_local_mem_bar_fence);
     run("test_v1911_dead_stage_input_and_deep_dce_waw", test_v1911_dead_stage_input_and_deep_dce_waw);
     run("test_v51_ir3_vec_ldg_stg_preamble_and_licm", test_v51_ir3_vec_ldg_stg_preamble_and_licm);
+    run("test_v57_kill_latency_cse_loop_phi_and_stib_shared_reg",
+        test_v57_kill_latency_cse_loop_phi_and_stib_shared_reg);
 
     if (g_failures == 0) {
         std::printf("PASS: all snapmetal M2 compiler tests succeeded.\n");

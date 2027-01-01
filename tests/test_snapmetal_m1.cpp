@@ -275,7 +275,7 @@ void test_compute_dispatch_a750_hw_invariants() {
     cs.tex_descs_gpu_va = 0x100040000ull;
     cs.tex_count = 2u;
     cs.samp_descs_gpu_va = 0x100050000ull;
-    cs.sampler_count = 3u;       // max(2, 3) == 3 -> SP_CS_TSIZE must equal 3!
+    cs.sampler_count = 3u;       // Decoupled: SP_CS_TSIZE == tex_count (2), SP_CS_CONFIG NTEX=2, NSAMP=3.
     cs.merged_regs = true;
 
     CHECK(a750::A750Context::emit_compute_dispatch(s, cs));
@@ -284,7 +284,7 @@ void test_compute_dispatch_a750_hw_invariants() {
     size_t idx_cntl0 = SIZE_MAX, idx_tsize = SIZE_MAX, idx_cfg = SIZE_MAX;
     size_t idx_ccfg = SIZE_MAX, idx_tbase = SIZE_MAX, idx_sbase = SIZE_MAX;
     size_t first_load_state6 = SIZE_MAX;
-    uint32_t val_cntl0 = 0, val_tsize = 0, val_ccfg = 0;
+    uint32_t val_cntl0 = 0, val_tsize = 0, val_cfg = 0, val_ccfg = 0;
     bool saw_st6_ubo = false;
 
     size_t i = 0;
@@ -298,7 +298,7 @@ void test_compute_dispatch_a750_hw_invariants() {
                 const uint32_t val = ib[i + 1u + r];
                 if (reg == a750::regs::kSpCsCntl0) { idx_cntl0 = i; val_cntl0 = val; }
                 else if (reg == a750::regs::kSpCsTsize) { idx_tsize = i; val_tsize = val; }
-                else if (reg == a750::regs::kSpCsConfig) { idx_cfg = i; }
+                else if (reg == a750::regs::kSpCsConfig) { idx_cfg = i; val_cfg = val; }
                 else if (reg == a750::regs::kSpCsConstConfig) { idx_ccfg = i; val_ccfg = val; }
                 else if (reg == a750::regs::kSpCsTexMemObjBaseLo) { idx_tbase = i; }
                 else if (reg == a750::regs::kSpCsSamplerBaseLo) { idx_sbase = i; }
@@ -342,8 +342,10 @@ void test_compute_dispatch_a750_hw_invariants() {
     CHECK(idx_ccfg < first_load_state6);
     CHECK(idx_tbase < first_load_state6);
     CHECK(idx_sbase < first_load_state6);
-    // 3. SP_CS_TSIZE == max(tex_count, sampler_count).
-    CHECK(val_tsize == 3u);
+    // 3. Decoupled NTEX/NSAMP: SP_CS_TSIZE == tex_count (2), SP_CS_CONFIG NTEX=2, NSAMP=3.
+    CHECK(val_tsize == 2u);
+    CHECK(((val_cfg >> 9u) & 0xffu) == 2u);
+    CHECK(((val_cfg >> 17u) & 0x1fu) == 3u);
     CHECK(saw_st6_ubo);
     CHECK((val_ccfg & 0xffu) == 1u && ((val_ccfg >> 8) & 1u) == 1u);
 
