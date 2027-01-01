@@ -1160,7 +1160,7 @@ void gpu_bvh8_quantize_internal_node(HwBvh8InternalNode* out,
                                      const float child_bmax[8][3],
                                      uint32_t child_count,
                                      bool is_tlas) noexcept {
-    std::memset(out, 0, sizeof(HwBvh8InternalNode));
+    std::memset(static_cast<void*>(out), 0, sizeof(HwBvh8InternalNode));
     out->id = first_child_id;
     out->child_count = static_cast<uint8_t>(std::min<uint32_t>(child_count, 8u));
     out->type_flags = is_tlas ? static_cast<uint16_t>(kHwNodeTypeTlas >> 16u) : 0u;

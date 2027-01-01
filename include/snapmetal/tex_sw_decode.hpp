@@ -3,6 +3,7 @@
 #include <memory>
 #include <new>
 #include <algorithm>
+#include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>

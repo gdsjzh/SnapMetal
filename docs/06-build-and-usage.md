@@ -50,6 +50,8 @@ If LLVM is not installed on the build machine, you can still build the entire ru
 
 ```bash
 cmake -S . -B build-nollvm -DSNAPMETAL_BUILD_COMPILER=OFF
+# On Linux, explicitly select Clang: -DCMAKE_CXX_COMPILER=clang++
+# (Ubuntu 24.04 GCC 13 hits an upstream compiler ICE in runtime.cpp; Clang 15+/18+ builds cleanly).
 cmake --build build-nollvm -j
 ctest --test-dir build-nollvm --output-on-failure
 ```

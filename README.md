@@ -110,6 +110,8 @@ Expected result: **9/9 tests passed (100%)** on macOS (`snapmetal_m0_tests`, `sn
 > **Zero-LLVM Host Build**:
 > ```bash
 > cmake -S . -B build-nollvm -DSNAPMETAL_BUILD_COMPILER=OFF
+> # On Linux (where default C++ compiler is often g++), pass -DCMAKE_CXX_COMPILER=clang++
+> # (Ubuntu 24.04 GCC 13 hits an upstream compiler ICE in runtime.cpp; Clang 15+/18+ builds cleanly).
 > cmake --build build-nollvm -j
 > ctest --test-dir build-nollvm --output-on-failure
 > ```

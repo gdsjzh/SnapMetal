@@ -35,6 +35,17 @@ namespace {
         }                                                                                          \
     } while (0)
 
+struct PageBuf {
+    std::vector<uint8_t> raw;
+    size_t len = 0u;
+    explicit PageBuf(size_t n, uint8_t fill = 0u) : raw(n + 4096u, fill), len(n) {}
+    uint8_t* data() noexcept {
+        const uintptr_t p = (reinterpret_cast<uintptr_t>(raw.data()) + 4095u) & ~uintptr_t(4095u);
+        return reinterpret_cast<uint8_t*>(p);
+    }
+    size_t size() const noexcept { return len; }
+};
+
 void test_end_to_end_runtime_on_mock_kmd() {
     using namespace snapmetal;
     auto dev = runtime::SnapDevice::open_mock();
@@ -1598,7 +1609,7 @@ void test_v2_bgr10_xr_iosurface_and_format_mapping() {
     // QuartzCore 1/4-screen backdrop IOSurface: 300x668 MTLPixelFormatBGR10_XR (554).
     const size_t pitch = 1216u; // align_up(300 * 4, 64)
     const size_t alloc_bytes = pitch * 668u;
-    std::vector<uint8_t> backing(alloc_bytes, 0u);
+    PageBuf backing(alloc_bytes, 0u);
     TextureDescriptor td{};
     td.width = 300u;
     td.height = 668u;
@@ -2095,7 +2106,7 @@ void test_v16_tile3_ds_alloc_cull_toggle_and_fmt550() {
         CHECK(tex550 != nullptr && tex550->bytes_per_row == 512u &&
               tex550->snap_format == snapmetal::gmem::PixelFormat::RGBA16Float);
 
-        std::vector<uint8_t> surf(64u * 256u + 4096u, 0u);
+        PageBuf surf(64u * 256u + 4096u, 0u);
         // Valid IOSurface plane succeeds as 4-bpp BGR10XR.
         auto ok_surf = dev->new_texture_on_iosurface(td, surf.data(), surf.size(), 0u, 256u);
         CHECK(ok_surf != nullptr && ok_surf->snap_format == snapmetal::gmem::PixelFormat::BGR10XR);
@@ -2255,7 +2266,7 @@ void test_v17_forensic_probe_pages_pixels_and_geom() {
         CHECK(vb != nullptr && ib != nullptr);
 
         // Exercise IOSurface 2-plane tracking on ForensicProbe.
-        std::vector<uint8_t> surf(64u * 256u + 4096u, 0x80u);
+        PageBuf surf(64u * 256u + 4096u, 0x80u);
         snapmetal::runtime::TextureDescriptor s550 = rt_d;
         s550.pixel_format = 550u;
         auto stex = dev->new_texture_on_iosurface(s550, surf.data(), surf.size(), 0u, 256u, 0u, 2u,
@@ -8850,7 +8861,7 @@ void test_v44e_b3a8_two_plane_alpha_and_ubwc_ccu() {
     const uint32_t p0_bpr = 256u;
     const uint32_t p1_off = p0_bpr * 64u;
     const uint32_t p1_bpr = 64u;
-    std::vector<uint8_t> backing(p1_off + p1_bpr * 64u, 0x00u);
+    PageBuf backing(p1_off + p1_bpr * 64u, 0x00u);
     // Mark Plane 1 alpha non-zero (0x80) so unpack/pack path exercises both planes cleanly.
     std::memset(backing.data() + p1_off, 0x80, p1_bpr * 64u);
 
@@ -13967,7 +13978,7 @@ void test_v50zn_internal_compute_tile_consts_populated() {
     {
         auto pipes = dev->get_or_create_unaligned_copy_pipelines(false);
         CHECK(pipes && pipes->rotate90_u32);
-        std::vector<uint8_t> surf_mem(256u * 64u * 4u, 0u);
+        PageBuf surf_mem(256u * 64u * 4u, 0u);
         TextureDescriptor td{};
         td.width = 64u;
         td.height = 32u;
@@ -15635,7 +15646,7 @@ void test_v52g_422_iosurface_astc_init_and_ptr64_aliasing() {
     CHECK(dev && dev->valid());
 
     // 1. Native BGRG422 (241 / '2vuy') IOSurface import
-    std::vector<uint8_t> yuv422(64u * 32u * 2u, 0x80u);
+    PageBuf yuv422(64u * 32u * 2u, 0x80u);
     TextureDescriptor td422{};
     td422.width = 64u;
     td422.height = 32u;
@@ -15745,7 +15756,7 @@ void test_v52h_rgbx_formats_and_decoupled_tex_samp_counts() {
         CHECK(((tex->cached_tex_desc[0] >> 13u) & 0x7u) == 5u); // SWIZ_W = ONE(5)
     }
     {
-        std::vector<uint8_t> surf(64u * 16u * 4u, 0u);
+        PageBuf surf(64u * 16u * 4u, 0u);
         TextureDescriptor td{};
         td.width = 16u;
         td.height = 16u;

@@ -10748,7 +10748,7 @@ bool lower_function_body(const ParsedAirModule& parsed_mod,
                             out_fn->insts[tx_idx].slot = static_cast<uint8_t>(tex_slot);
                             out_fn->insts[tx_idx].subop = is_arr ? 3u : 2u;
                             out_fn->insts[tx_idx].tex_flags =
-                                static_cast<uint8_t>(kTexFlagLod | (is_arr ? kTexFlagArray : 0u));
+                                static_cast<uint8_t>(static_cast<uint32_t>(kTexFlagLod) | (is_arr ? static_cast<uint32_t>(kTexFlagArray) : 0u));
                             if (is_arr) out_fn->insts[tx_idx].operands = {px, py, slice_id, lod_id};
                             else out_fn->insts[tx_idx].operands = {px, py, lod_id};
                             std::array<uint32_t, 4> defs{};
@@ -11094,8 +11094,8 @@ bool lower_function_body(const ParsedAirModule& parsed_mod,
                     st_ins.slot = static_cast<uint8_t>(tex_slot);
                     st_ins.subop = is_1d ? 1u : (is_3d ? 3u : 2u);
                     st_ins.tex_flags = static_cast<uint8_t>(
-                        ((is_arr || is_cube) ? kTexFlagArray : (is_3d ? kTexFlag3D : 0u)) |
-                        (mip_id != 0u ? kTexFlagLod : 0u));
+                        ((is_arr || is_cube) ? static_cast<uint32_t>(kTexFlagArray) : (is_3d ? static_cast<uint32_t>(kTexFlag3D) : 0u)) |
+                        (mip_id != 0u ? static_cast<uint32_t>(kTexFlagLod) : 0u));
                     for (size_t k = 0u; k < ncoords; ++k) st_ins.operands.push_back(coord_l[k]);
                     if (is_arr || is_cube) st_ins.operands.push_back(slice_id);
                     for (size_t c = 0u; c < std::min<size_t>(4u, val_l.size()); ++c) {
@@ -11587,7 +11587,7 @@ bool lower_function_body(const ParsedAirModule& parsed_mod,
                         st_ins.slot = static_cast<uint8_t>(tex_slot);
                         st_ins.subop = 2u;
                         st_ins.tex_flags = static_cast<uint8_t>(
-                            (is_arr ? kTexFlagArray : 0u) | (mip_id != 0u ? kTexFlagLod : 0u));
+                            (is_arr ? static_cast<uint32_t>(kTexFlagArray) : 0u) | (mip_id != 0u ? static_cast<uint32_t>(kTexFlagLod) : 0u));
                         st_ins.operands.push_back(dst_x);
                         st_ins.operands.push_back(dst_y);
                         if (is_arr) st_ins.operands.push_back(slice_id);
@@ -12432,7 +12432,7 @@ bool lower_function_body(const ParsedAirModule& parsed_mod,
                     ai.slot = static_cast<uint8_t>(tex_slot);
                     ai.comp = aop;
                     ai.subop = static_cast<uint8_t>(is_signed ? AtomicTypeMode::S32 : AtomicTypeMode::U32);
-                    ai.tex_flags = static_cast<uint8_t>((is_arr ? kTexFlagArray : 0u) | (is_3d ? kTexFlag3D : 0u));
+                    ai.tex_flags = static_cast<uint8_t>((is_arr ? static_cast<uint32_t>(kTexFlagArray) : 0u) | (is_3d ? static_cast<uint32_t>(kTexFlag3D) : 0u));
                     for (size_t k = 0u; k < ncoords; ++k) ai.operands.push_back(coord_l[k]);
                     if (is_arr) ai.operands.push_back(slice_id);
                     ai.operands.push_back(data_id);
@@ -19424,8 +19424,8 @@ bool lower_function_body(const ParsedAirModule& parsed_mod,
                             st.slot = static_cast<uint8_t>(sw.tex_slot);
                             st.subop = 2u;
                             st.tex_flags = static_cast<uint8_t>(
-                                (sw.is_arr ? kTexFlagArray : 0u) |
-                                (h_mip_id != 0u ? kTexFlagLod : 0u));
+                                (sw.is_arr ? static_cast<uint32_t>(kTexFlagArray) : 0u) |
+                                (h_mip_id != 0u ? static_cast<uint32_t>(kTexFlagLod) : 0u));
                             st.operands.push_back(dx_id);
                             st.operands.push_back(dy_id);
                             if (sw.is_arr) st.operands.push_back(h_slice_id);

@@ -35,6 +35,11 @@ target_include_directories(snapmetal_core PUBLIC
     ${CMAKE_CURRENT_SOURCE_DIR}/include
 )
 
+if(UNIX AND NOT APPLE)
+    find_package(Threads REQUIRED)
+    target_link_libraries(snapmetal_core PUBLIC Threads::Threads ${CMAKE_DL_LIBS})
+endif()
+
 target_compile_options(snapmetal_core PRIVATE
     -Wall
     -Wextra

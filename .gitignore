@@ -24,6 +24,8 @@ out/
 *.ir3
 *.smir3
 *.metallib
+!tests/data/*.bc
+!tests/data/*.metallib
 
 # Python / OS / IDE noise
 __pycache__/

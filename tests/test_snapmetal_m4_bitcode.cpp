@@ -4354,67 +4354,15 @@ void test_gpufix_stage4_air_intersect_ray_flags_and_any_hit() {
 
 void test_real_apple_air_as_and_ift_ubo0_bindings() {
     using namespace snapmetal::compiler;
-    // Assemble real Apple Metal AIR-style kernel declaring air.instance_acceleration_structure
-    // at slot 0, buffers at slots 1 & 2, air.intersection_function_table at slot 3, and the
-    // 20-operand @air.intersect.instancing.triangle_data(..., i1 %accept_any) intrinsic.
-    const std::string ll_src = R"(
-target datalayout = "e-p:64:64:64-i1:8:8-i8:8:8-i16:16:16-i32:32:32-i64:64:64-f16:16:16-f32:32:32-f64:64:64-v16:16:16-v24:32:32-v32:32:32-v48:64:64-v64:64:64-v96:128:128-v128:128:128-v192:256:256-v256:256:256-v512:512:512-v1024:1024:1024-n8:16:32"
-target triple = "air64-apple-ios27.0.0"
-
-%struct.rt_hit = type { i32, float, i32, i32, ptr addrspace(1), i32, i32, <2 x float>, i1 }
-
-declare %struct.rt_hit @air.intersect.instancing.triangle_data(
-    <3 x float>, <3 x float>, float, float, ptr addrspace(1), i32, ptr addrspace(1),
-    ptr, i64, i32, i32, i32, i32, i32, i32, i32, i32, i32, i1, i1)
-
-define void @cs_rt_real_apple_air(ptr addrspace(1) %tlas, ptr addrspace(1) %rays,
-                                  ptr addrspace(1) %out, ptr addrspace(1) %ift,
-                                  i1 %accept_any) {
-entry:
-  %h = call %struct.rt_hit @air.intersect.instancing.triangle_data(
-      <3 x float> zeroinitializer,
-      <3 x float> <float 0.0, float 0.0, float 1.0>,
-      float 0.001,
-      float 100.0,
-      ptr addrspace(1) %tlas,
-      i32 255,
-      ptr addrspace(1) %ift,
-      ptr null,
-      i64 0,
-      i32 0, i32 0, i32 0, i32 0, i32 0, i32 3, i32 0, i32 0, i32 0,
-      i1 false,
-      i1 %accept_any)
-  %t = extractvalue %struct.rt_hit %h, 0
-  store i32 %t, ptr addrspace(1) %out, align 4
-  ret void
-}
-
-!air.kernel = !{!0}
-!0 = !{ptr @cs_rt_real_apple_air, !1, !2}
-!1 = !{}
-!2 = !{!3, !4, !5, !6, !7}
-!3 = !{i32 0, !"air.instance_acceleration_structure", !"air.location_index", i32 0, i32 1, !"air.read", !"air.arg_type_name", !"acceleration_structure<instancing>", !"air.arg_name", !"tlas"}
-!4 = !{i32 1, !"air.buffer", !"air.buffer_size", i32 48, !"air.location_index", i32 1, i32 1, !"air.read", !"air.address_space", i32 1, !"air.arg_type_name", !"RayInput", !"air.arg_name", !"rays"}
-!5 = !{i32 2, !"air.buffer", !"air.buffer_size", i32 32, !"air.location_index", i32 2, i32 1, !"air.read_write", !"air.address_space", i32 1, !"air.arg_type_name", !"RayResult", !"air.arg_name", !"out"}
-!6 = !{i32 3, !"air.intersection_function_table", !"air.location_index", i32 3, i32 1, !"air.read", !"air.arg_type_name", !"intersection_function_table<instancing, triangle_data>", !"air.arg_name", !"ift"}
-!7 = !{i32 4, !"air.arg_type_name", !"bool", !"air.arg_name", !"accept_any"}
-)";
-    const std::string ll_path = "/tmp/snapmetal_test_real_apple_rt.ll";
-    const std::string bc_path = "/tmp/snapmetal_test_real_apple_rt.bc";
-    {
-        std::ofstream out(ll_path, std::ios::binary);
-        CHECK(out.good());
-        out << ll_src;
-    }
-    const std::string cmd =
-        "/opt/homebrew/opt/llvm/bin/llvm-as " + ll_path + " -o " + bc_path;
-    const int rc = std::system(cmd.c_str());
-    CHECK(rc == 0);
+    // Load pre-assembled Apple Metal AIR-style kernel (source: tests/data/test_real_apple_rt.ll)
+    // declaring air.instance_acceleration_structure at slot 0, buffers at slots 1 & 2,
+    // air.intersection_function_table at slot 3, and the 20-operand
+    // @air.intersect.instancing.triangle_data(..., i1 %accept_any) intrinsic.
+    const std::string bc_path = std::string(SNAPMETAL_TEST_DATA_DIR) + "/test_real_apple_rt.bc";
     std::ifstream f(bc_path, std::ios::binary);
     CHECK(f.good());
     std::vector<uint8_t> bc((std::istreambuf_iterator<char>(f)), {});
-    std::remove(ll_path.c_str());
-    std::remove(bc_path.c_str());
+    CHECK(!bc.empty());
 
     BitcodeAirOptions opts{};
     opts.target_function = "cs_rt_real_apple_air";
@@ -5052,82 +5000,12 @@ static void test_v53_packed_shfl_magic_div_const_fold_and_occupancy() {
 
 void test_v67_glvm_air_mad_and_bindings() {
     using namespace snapmetal::compiler;
-    const char* ll_src = R"(
-target datalayout = "e-p:64:64:64-i8:8:8-i16:16:16-i32:32:32-f16:16:16-f32:32:32-v64:64:64-v128:128:128"
-target triple = "air64-apple-ios17.0.0"
-
-declare <4 x float> @air.mad.v4f32(<4 x float>, <4 x float>, <4 x float>)
-declare float @air.mad.f32(float, float, float)
-declare <4 x half> @air.fast_mad.v4f16(<4 x half>, <4 x half>, <4 x half>)
-declare i32 @air.get_vertex_id.i32()
-declare i32 @air.get_instance_id.i32()
-
-define { <4 x float>, <2 x float> } @glvm_vs_main(<4 x float> %pos, <2 x float> %uv, ptr addrspace(2) %ubuf) {
-entry:
-  %c0 = load <4 x float>, ptr addrspace(2) %ubuf, align 16
-  %p1 = getelementptr <4 x float>, ptr addrspace(2) %ubuf, i64 1
-  %c1 = load <4 x float>, ptr addrspace(2) %p1, align 16
-  %p2 = getelementptr <4 x float>, ptr addrspace(2) %ubuf, i64 2
-  %c2 = load <4 x float>, ptr addrspace(2) %p2, align 16
-  %px = shufflevector <4 x float> %pos, <4 x float> poison, <4 x i32> zeroinitializer
-  %py = shufflevector <4 x float> %pos, <4 x float> poison, <4 x i32> <i32 1, i32 1, i32 1, i32 1>
-  %m0 = fmul <4 x float> %c0, %px
-  %m1 = call <4 x float> @air.mad.v4f32(<4 x float> %c1, <4 x float> %py, <4 x float> %m0)
-  %vid = call i32 @air.get_vertex_id.i32()
-  %iid = call i32 @air.get_instance_id.i32()
-  %sumi = add i32 %vid, %iid
-  %sumf = sitofp i32 %sumi to float
-  %s0 = call float @air.mad.f32(float %sumf, float 0.0, float 1.0)
-  %out_pos = call <4 x float> @air.mad.v4f32(<4 x float> %c2, <4 x float> %m1, <4 x float> %c0)
-  %out_pos2 = insertelement <4 x float> %out_pos, float %s0, i32 3
-  %r0 = insertvalue { <4 x float>, <2 x float> } undef, <4 x float> %out_pos2, 0
-  %r1 = insertvalue { <4 x float>, <2 x float> } %r0, <2 x float> %uv, 1
-  ret { <4 x float>, <2 x float> } %r1
-}
-
-define <4 x half> @glvm_fs_main(<2 x float> %uv, ptr addrspace(2) %ubuf) {
-entry:
-  %c0 = load <4 x half>, ptr addrspace(2) %ubuf, align 8
-  %p1 = getelementptr <4 x half>, ptr addrspace(2) %ubuf, i64 1
-  %c1 = load <4 x half>, ptr addrspace(2) %p1, align 8
-  %p2 = getelementptr <4 x half>, ptr addrspace(2) %ubuf, i64 2
-  %c2 = load <4 x half>, ptr addrspace(2) %p2, align 8
-  %res = call <4 x half> @air.fast_mad.v4f16(<4 x half> %c0, <4 x half> %c1, <4 x half> %c2)
-  ret <4 x half> %res
-}
-
-!air.vertex = !{!0}
-!air.fragment = !{!10}
-!0 = !{ptr @glvm_vs_main, !1, !2}
-!1 = !{!3, !4}
-!3 = !{!"air.position"}
-!4 = !{!"air.location", i32 1}
-!2 = !{!5, !6, !7}
-!5 = !{i32 0, !"air.vertex_input", !"air.location", i32 0}
-!6 = !{i32 1, !"air.vertex_input", !"air.location", i32 1}
-!7 = !{i32 2, !"air.default_uniform", !"air.address_space", i32 2}
-!10 = !{ptr @glvm_fs_main, !11, !12}
-!11 = !{!13}
-!13 = !{!"air.render_target", i32 0}
-!12 = !{!14, !15}
-!14 = !{i32 0, !"air.fragment_input", !"air.location", i32 1}
-!15 = !{i32 1, !"air.default_uniform", !"air.address_space", i32 2}
-)";
-    const std::string ll_path = "/tmp/snapmetal_test_v67_glvm_mad.ll";
-    const std::string bc_path = "/tmp/snapmetal_test_v67_glvm_mad.bc";
-    {
-        std::ofstream out(ll_path, std::ios::binary);
-        CHECK(out.good());
-        out << ll_src;
-    }
-    const std::string cmd =
-        "/opt/homebrew/opt/llvm/bin/llvm-as " + ll_path + " -o " + bc_path;
-    CHECK(std::system(cmd.c_str()) == 0);
+    // Load pre-assembled GLVM tag=3 AIR fixture (source: tests/data/test_v67_glvm_mad.ll).
+    const std::string bc_path = std::string(SNAPMETAL_TEST_DATA_DIR) + "/test_v67_glvm_mad.bc";
     std::ifstream f(bc_path, std::ios::binary);
     CHECK(f.good());
     std::vector<uint8_t> bc((std::istreambuf_iterator<char>(f)), {});
-    std::remove(ll_path.c_str());
-    std::remove(bc_path.c_str());
+    CHECK(!bc.empty());
 
     // 1. Vertex shader: @air.mad.v4f32, @air.mad.f32, get_vertex_id, get_instance_id, air.default_uniform -> slot 12
     BitcodeAirOptions vopts{};
@@ -5190,76 +5068,13 @@ void test_v82_sub32_bitcast_vtmts_camera() {
     using namespace snapmetal::compiler;
     // Verify ALL 6 sub-32b BitCast pack/unpack pairs including Apple VideoToolbox VTMTSComputeFunction's
     // exact `bitcast i32 -> <4 x i8>` -> `shufflevector <1,2>/<0,1,5,6>` -> `bitcast <4 x i8> -> i32`
-    // (420f Cb/Cr plane), `<2 x i8> -> i16`, `<4 x i8> -> <2 x i16>`, `i16 -> <2 x i8>`, plus constant folding!
-    const char* ll_src = R"LLVM(
-target datalayout = "e-p:64:64:64-i1:8:8-i8:8:8-i16:16:16-i32:32:32-i64:64:64-f32:32:32-f64:64:64-v16:16:16-v24:32:32-v32:32:32-v48:64:64-v64:64:64-v96:128:128-v128:128:128-v192:256:256-v256:256:256-v512:512:512-v1024:1024:1024-n8:16:32"
-target triple = "air64-apple-ios17.0.0"
-
-define void @vtmts_bitcast_kernel(ptr addrspace(1) %in_buf, ptr addrspace(1) %out_buf) {
-entry:
-  %p0 = load i32, ptr addrspace(1) %in_buf, align 4
-  %p1_ptr = getelementptr inbounds i32, ptr addrspace(1) %in_buf, i64 1
-  %p1 = load i32, ptr addrspace(1) %p1_ptr, align 4
-  ; 1. VTMTS 420f UV combined write: bitcast i32 -> <4 x i8> -> shuffle <1,2> & <0,1,5,6> -> bitcast i32
-  %b0 = bitcast i32 %p0 to <4 x i8>
-  %b1 = bitcast i32 %p1 to <4 x i8>
-  %uv0 = shufflevector <4 x i8> %b0, <4 x i8> poison, <4 x i32> <i32 1, i32 2, i32 poison, i32 poison>
-  %uv01 = shufflevector <4 x i8> %uv0, <4 x i8> %b1, <4 x i32> <i32 0, i32 1, i32 5, i32 6>
-  %uv_packed = bitcast <4 x i8> %uv01 to i32
-  store i32 %uv_packed, ptr addrspace(1) %out_buf, align 4
-
-  ; 2. <4 x i8> -> <2 x i16> -> i16 -> <2 x i8> -> i16 round-trip
-  %v2i16 = bitcast <4 x i8> %b0 to <2 x i16>
-  %hi16 = extractelement <2 x i16> %v2i16, i32 1
-  %v2i8 = bitcast i16 %hi16 to <2 x i8>
-  %sw2 = shufflevector <2 x i8> %v2i8, <2 x i8> poison, <2 x i32> <i32 1, i32 0>
-  %re16 = bitcast <2 x i8> %sw2 to i16
-  %re32 = zext i16 %re16 to i32
-  %out1 = getelementptr inbounds i32, ptr addrspace(1) %out_buf, i64 1
-  store i32 %re32, ptr addrspace(1) %out1, align 4
-
-  ; 3. Constant-fold bitcast i32 0xDDCCBBAA -> <4 x i8> -> shuffle <1,2,0,3> -> i32 == 0xDDAACCBB
-  ;    Verified via pre_resolve_ints branch pruning: icmp eq %cf, 0xDDAACCBB (-576009029) MUST
-  ;    prune the false block (0xDEADDEAD) and keep the true block (0x11223344)!
-  %cb = bitcast i32 -573785174 to <4 x i8>
-  %cs = shufflevector <4 x i8> %cb, <4 x i8> poison, <4 x i32> <i32 1, i32 2, i32 0, i32 3>
-  %cf = bitcast <4 x i8> %cs to i32
-  %ok = icmp eq i32 %cf, -576009029
-  br i1 %ok, label %cf_true, label %cf_false
-
-cf_true:
-  %out2 = getelementptr inbounds i32, ptr addrspace(1) %out_buf, i64 2
-  store i32 287454020, ptr addrspace(1) %out2, align 4
-  ret void
-
-cf_false:
-  %out3 = getelementptr inbounds i32, ptr addrspace(1) %out_buf, i64 2
-  store i32 -559030611, ptr addrspace(1) %out3, align 4
-  ret void
-}
-
-!air.kernel = !{!0}
-!0 = !{ptr @vtmts_bitcast_kernel, !1, !2}
-!1 = !{}
-!2 = !{!3, !4}
-!3 = !{i32 0, !"air.buffer", !"air.location_index", i32 0, i32 1, !"air.read"}
-!4 = !{i32 1, !"air.buffer", !"air.location_index", i32 1, i32 1, !"air.write"}
-)LLVM";
-    const std::string ll_path = "/tmp/sm_v82_bitcast_test.ll";
-    const std::string bc_path = "/tmp/sm_v82_bitcast_test.bc";
-    {
-        std::ofstream out(ll_path);
-        CHECK(out.good());
-        out << ll_src;
-    }
-    const std::string cmd =
-        "/opt/homebrew/opt/llvm/bin/llvm-as " + ll_path + " -o " + bc_path;
-    CHECK(std::system(cmd.c_str()) == 0);
+    // (420f Cb/Cr plane), `<2 x i8> -> i16`, `<4 x i8> -> <2 x i16>`, `i16 -> <2 x i8>`, plus constant folding
+    // (pre-assembled from tests/data/test_v82_sub32_bitcast.ll).
+    const std::string bc_path = std::string(SNAPMETAL_TEST_DATA_DIR) + "/test_v82_sub32_bitcast.bc";
     std::ifstream f(bc_path, std::ios::binary);
     CHECK(f.good());
     std::vector<uint8_t> bc((std::istreambuf_iterator<char>(f)), {});
-    std::remove(ll_path.c_str());
-    std::remove(bc_path.c_str());
+    CHECK(!bc.empty());
 
     BitcodeAirOptions opts{};
     opts.target_function = "vtmts_bitcast_kernel";

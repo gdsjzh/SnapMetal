@@ -2436,7 +2436,8 @@ void SnapDevice::init_process_memory_limits() noexcept {
         }
     }
 #else
-    is_backboard = true;
+    // Non-Apple host/mock builds run as a regular app process (matching macOS test binaries).
+    is_backboard = false;
 #endif
     is_low_jetsam_daemon_ = low_jetsam;
     is_backboard_compositor_ = is_backboard;
@@ -3227,6 +3228,7 @@ uint32_t SnapDevice::present_diag_take_cb(uint32_t* out_cb_serial) noexcept {
 }
 
 void SnapDevice::rot_diag_emit(std::vector<std::string>&& lines, const char* tag) noexcept {
+    (void)tag;
     if (lines.empty()) return;
     try {
 #if defined(__APPLE__)
@@ -3301,8 +3303,10 @@ void SnapCommandBuffer::disp_diag_report(uint64_t cb_gpu_us) {
         uint64_t t0 = 0u, t1 = 0u;
         std::memcpy(&t0, base + i * 16u, 8u);
         std::memcpy(&t1, base + i * 16u + 8u, 8u);
-        // CP_ALWAYS_ON_COUNTER: 19.2 MHz, 625/12 ns a tick.
-        const uint64_t us = (t1 > t0) ? static_cast<uint64_t>(static_cast<unsigned __int128>(t1 - t0) * 625u / 12u) / 1000ull : 0u;
+        // CP_ALWAYS_ON_COUNTER: 19.2 MHz, 625/12 ns a tick (exact overflow-free ISO uint64).
+        const uint64_t dt = (t1 > t0) ? (t1 - t0) : 0u;
+        const uint64_t ns = (dt / 12u) * 625u + ((dt % 12u) * 625u) / 12u;
+        const uint64_t us = ns / 1000u;
         dur.emplace_back(us, i);
         total += us;
     }
@@ -4198,6 +4202,7 @@ void SnapDevice::record_cb_perf(uint64_t gpu_us, uint64_t enc_us, uint64_t dcach
                                 const char* top_shader,
                                 const char* slow_passes,
                                 uint64_t hw_us) noexcept {
+    (void)hw_us;
     if (!service_port_) return;
 #if defined(__APPLE__)
     const uint64_t now_ns = monotonic_media_ns();
@@ -12829,8 +12834,8 @@ namespace {
 inline uint64_t a750_always_on_ticks_to_ns(uint64_t ticks) noexcept {
     // Adreno A750 CP_ALWAYS_ON_COUNTER ticks at exactly 19.2 MHz (19,200,000 Hz):
     //   1e9 / 19,200,000 = 1000 / 19.2 = 625 / 12 ns/tick.
-    const unsigned __int128 num = static_cast<unsigned __int128>(ticks) * 625ull;
-    return static_cast<uint64_t>(num / 12ull);
+    // Exact overflow-free ISO C++ uint64 decomposition (no __int128 extension needed).
+    return (ticks / 12u) * 625u + ((ticks % 12u) * 625u) / 12u;
 }
 
 } // namespace
@@ -37327,7 +37332,7 @@ bool SnapCommandBuffer::finish_completion(uint64_t prev_gpu_end_ns) {
             // AFTER post-GPU `dc civac` finishes so `submitted_gpu_writes` never drops to 0
             // while CPU cache lines still hold pre-GPU-write bytes!
             const uint64_t g_start = gpu_start_ns_.load(std::memory_order_acquire);
-            const uint64_t g_end = std::max(g_start + 1000ull, monotonic_media_ns());
+            const uint64_t g_end = std::max<uint64_t>(g_start + 1000u, monotonic_media_ns());
             gpu_end_ns_.store(g_end, std::memory_order_release);
             done_n = device_->stat_gpu_completed.fetch_add(1u, std::memory_order_relaxed) + 1u;
             if (!disp_diag_recs_.empty()) {
@@ -37355,6 +37360,7 @@ bool SnapCommandBuffer::finish_completion(uint64_t prev_gpu_end_ns) {
                 const bool over_budget = (gpu_us >= budget_us) || (enc_us >= budget_us);
                 const bool diag_verbose =
                     device_->probe().detailed_hist_enabled() || device_->live_probe_mode() != 0u;
+                (void)diag_verbose;
                 // An application that has reported an error also gets a few within-budget frames
                 // itemized, with viewport / scissor / texture detail, to place a wrong picture.
                 const bool detail_frame =
@@ -37801,7 +37807,7 @@ bool SnapCommandBuffer::finish_completion(uint64_t prev_gpu_end_ns) {
     } else if (ok) {
         const uint64_t g_start = gpu_start_ns_.load(std::memory_order_acquire);
         if (g_start != 0u) {
-            const uint64_t g_end = std::max(g_start + 1000ull, monotonic_media_ns());
+            const uint64_t g_end = std::max<uint64_t>(g_start + 1000u, monotonic_media_ns());
             gpu_end_ns_.store(g_end, std::memory_order_release);
         }
     }

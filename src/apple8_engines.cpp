@@ -629,7 +629,7 @@ void quantize_hw_bvh8_internal_node(HwBvh8InternalNode* out,
                                     const Aabb child_boxes[8],
                                     uint32_t child_count,
                                     bool is_tlas) noexcept {
-    std::memset(out, 0, sizeof(HwBvh8InternalNode));
+    std::memset(static_cast<void*>(out), 0, sizeof(HwBvh8InternalNode));
     out->id = first_child_id;
     out->child_count = static_cast<uint8_t>(std::min<uint32_t>(child_count, 8u));
     out->type_flags = is_tlas ? static_cast<uint16_t>(kHwNodeTypeTlas >> 16u) : 0u;
@@ -1903,7 +1903,7 @@ void IndirectCommandBufferStore::configure(const IndirectCommandBufferDesc& desc
     if (!backing_slots_) {
         shadow_slots_.assign(n, GpuIcbSlot{});
     } else if (n > 0u) {
-        std::memset(backing_slots_, 0, static_cast<size_t>(n) * kIcbSlotStrideBytes);
+        std::memset(static_cast<void*>(backing_slots_), 0, static_cast<size_t>(n) * kIcbSlotStrideBytes);
     }
 }
 
@@ -1913,10 +1913,10 @@ void IndirectCommandBufferStore::attach_backing(void* cpu_ptr, uint64_t gpu_va) 
     if (cpu_ptr != nullptr) {
         auto* dst = static_cast<GpuIcbSlot*>(cpu_ptr);
         if (n > 0u) {
-            std::memset(dst, 0, static_cast<size_t>(n) * kIcbSlotStrideBytes);
+            std::memset(static_cast<void*>(dst), 0, static_cast<size_t>(n) * kIcbSlotStrideBytes);
             if (!shadow_slots_.empty()) {
                 const size_t count = std::min<size_t>(shadow_slots_.size(), n);
-                std::memcpy(dst, shadow_slots_.data(), count * kIcbSlotStrideBytes);
+                std::memcpy(static_cast<void*>(dst), shadow_slots_.data(), count * kIcbSlotStrideBytes);
                 shadow_slots_.clear();
                 shadow_slots_.shrink_to_fit();
             }
@@ -1949,7 +1949,7 @@ void IndirectCommandBufferStore::reset_range(uint32_t start, uint32_t count) {
         cpu_render_cmds_[i] = IndirectRenderCmd{};
         cpu_compute_cmds_[i] = IndirectComputeCmd{};
         if (GpuIcbSlot* slot = gpu_slot_ptr(i)) {
-            std::memset(slot, 0, sizeof(GpuIcbSlot));
+            std::memset(static_cast<void*>(slot), 0, sizeof(GpuIcbSlot));
         }
     }
 }
@@ -1972,7 +1972,7 @@ bool IndirectCommandBufferStore::copy_range(const IndirectCommandBufferStore& sr
         const GpuIcbSlot* s_slot = src.gpu_slot_ptr(si);
         GpuIcbSlot* d_slot = gpu_slot_ptr(di);
         if (s_slot && d_slot) {
-            std::memcpy(d_slot, s_slot, sizeof(GpuIcbSlot));
+            std::memcpy(static_cast<void*>(d_slot), s_slot, sizeof(GpuIcbSlot));
         }
     }
     return true;
@@ -1982,7 +1982,7 @@ void IndirectCommandBufferStore::encode_render_slot(const IndirectRenderCmd& cmd
                                                     GpuIcbSlot* out_slot,
                                                     bool mark_cpu_mirrored) noexcept {
     if (!out_slot) return;
-    std::memset(out_slot, 0, sizeof(GpuIcbSlot));
+    std::memset(static_cast<void*>(out_slot), 0, sizeof(GpuIcbSlot));
     out_slot->cmd_kind = cmd.cmd_kind;
     uint32_t flags = mark_cpu_mirrored ? kIcbFlagCpuMirrored : 0u;
     if (cmd.has_pipeline) flags |= kIcbFlagHasPipeline;
@@ -2092,7 +2092,7 @@ void IndirectCommandBufferStore::encode_compute_slot(const IndirectComputeCmd& c
                                                      GpuIcbSlot* out_slot,
                                                      bool mark_cpu_mirrored) noexcept {
     if (!out_slot) return;
-    std::memset(out_slot, 0, sizeof(GpuIcbSlot));
+    std::memset(static_cast<void*>(out_slot), 0, sizeof(GpuIcbSlot));
     out_slot->cmd_kind = cmd.cmd_kind;
     uint32_t flags = kIcbFlagIsCompute | (mark_cpu_mirrored ? kIcbFlagCpuMirrored : 0u);
     if (cmd.has_pipeline) flags |= kIcbFlagHasPipeline;
