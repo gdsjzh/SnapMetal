@@ -1712,6 +1712,7 @@ bool resolve_accel_struct_by_rid(uint64_t rid,
     std::atomic<NSUInteger> _offsetCursor;
     std::mutex _heapMu;
     std::vector<std::weak_ptr<snapmetal::runtime::GpuBo>> _childBos;
+    std::shared_ptr<snapmetal::runtime::SnapBuffer> _backingBuf;
     MTLResourceOptions _opts;
     MTLHeapType _heapType;
 }
@@ -2021,6 +2022,10 @@ static inline int snapmetal_max_apple_family() noexcept {
     return unpack_mtl_swizzle(_tex ? _tex->desc.swizzle_packed : 0u);
 }
 - (BOOL)isFramebufferOnly { return _tex ? _tex->desc.framebuffer_only : NO; }
+- (BOOL)isMemoryless { return [self storageMode] == MTLStorageModeMemoryless; }
+- (NSUInteger)resourceIndex { return 0u; }
+- (NSUInteger)tailSize { return 0u; }
+- (NSUInteger)minLOD { return 0u; }
 - (BOOL)isDrawable { return _tex ? _tex->desc.is_drawable : NO; }
 - (IOSurfaceRef)iosurface { return _surface; }
 - (NSUInteger)iosurfacePlane {
@@ -2379,15 +2384,50 @@ static inline int snapmetal_max_apple_family() noexcept {
                                 options:(MTLResourceOptions)options
                                  offset:(NSUInteger)offset {
     if (!gDeviceObject) return nil;
-    id<MTLBuffer> b = [(id<MTLDevice>)gDeviceObject newBufferWithLength:length options:options];
-    if ([(id)b isKindOfClass:[SnapMTLObject class]]) {
-        ((SnapMTLObject*)b)->_parentHeap = (id<MTLHeap>)self;
-        ((SnapMTLObject*)b)->_heapOffset = offset;
-        if (gDevice) {
-            gDevice->set_bo_origin([(SnapMTLObject*)b _snapRootBo], snapmetal::runtime::BoOrigin::HeapRes);
+    id<MTLBuffer> b = nil;
+    if (_heapType == MTLHeapTypePlacement && gDevice && _size > 0u &&
+        offset <= _size && length <= _size - offset) {
+        std::shared_ptr<snapmetal::runtime::SnapBuffer> backing;
+        {
+            std::lock_guard<std::mutex> lock(_heapMu);
+            if (!_backingBuf) {
+                const uint64_t backingLen =
+                    (static_cast<uint64_t>(_size) + 4095ull) & ~4095ull;
+                _backingBuf = gDevice->new_buffer(backingLen, static_cast<uint32_t>(_opts));
+                if (_backingBuf && _backingBuf->bo) {
+                    gDevice->set_bo_origin(_backingBuf->bo, snapmetal::runtime::BoOrigin::HeapRes);
+                    _childBos.push_back(_backingBuf->bo);
+                }
+            }
+            backing = _backingBuf;
         }
-        if (snap_is_cls((id)b, gClsSnapBuffer) && ((SnapMTLBuffer*)b)->_buf) {
-            [self snapRegisterChildBo:((SnapMTLBuffer*)b)->_buf->bo];
+        if (backing && backing->bo && offset + length <= backing->length) {
+            auto sub = std::make_shared<snapmetal::runtime::SnapBuffer>();
+            sub->device = gDevice;
+            sub->bo = backing->bo;
+            sub->offset = backing->offset + static_cast<uint64_t>(offset);
+            sub->length = static_cast<uint64_t>(length);
+            sub->resource_options = static_cast<uint32_t>(options);
+            SnapMTLBuffer* sb = [SnapMTLBuffer new];
+            sb->_buf = std::move(sub);
+            sb->_opts = options;
+            sb->_parentHeap = (id<MTLHeap>)self;
+            sb->_heapOffset = offset;
+            b = (id<MTLBuffer>)sb;
+        }
+    }
+    if (!b) {
+        b = [(id<MTLDevice>)gDeviceObject newBufferWithLength:length options:options];
+        if ([(id)b isKindOfClass:[SnapMTLObject class]]) {
+            ((SnapMTLObject*)b)->_parentHeap = (id<MTLHeap>)self;
+            ((SnapMTLObject*)b)->_heapOffset = offset;
+            if (gDevice) {
+                gDevice->set_bo_origin([(SnapMTLObject*)b _snapRootBo],
+                                       snapmetal::runtime::BoOrigin::HeapRes);
+            }
+            if (snap_is_cls((id)b, gClsSnapBuffer) && ((SnapMTLBuffer*)b)->_buf) {
+                [self snapRegisterChildBo:((SnapMTLBuffer*)b)->_buf->bo];
+            }
         }
     }
     return b;
@@ -2415,13 +2455,9 @@ static inline int snapmetal_max_apple_family() noexcept {
                              options:(MTLResourceOptions)options
                               offset:(NSUInteger)offset {
     if (!gDeviceObject) return nil;
-    const MTLSizeAndAlign sa =
-        [(id<MTLDevice>)gDeviceObject heapBufferSizeAndAlignWithLength:length options:options];
-    const NSUInteger a = sa.align ? sa.align : 256u;
-    const NSUInteger aligned = (sa.size + a - 1u) & ~(a - 1u);
-    if (offset > _size || aligned > _size - offset) return nil;
+    if (offset > _size || length > _size - offset) return nil;
     id<MTLBuffer> b = [self _allocBufferWithLength:length options:options offset:offset];
-    if (b) [self _recordPlacementHighWaterEnd:(offset + aligned)];
+    if (b) [self _recordPlacementHighWaterEnd:(offset + length)];
     return b;
 }
 - (id<MTLTexture>)_allocTextureWithDescriptor:(MTLTextureDescriptor*)d offset:(NSUInteger)offset {
@@ -3516,6 +3552,12 @@ static dispatch_queue_t snapmetal_compile_queue() {
 @end
 @implementation SnapMTLRenderPipeline
 - (nullable MTLRenderPipelineReflection*)reflection { return nil; }
+- (NSUInteger)imageBlockSampleLength { return [self imageblockSampleLength]; }
+- (NSUInteger)maxTileStorageLength { return 32768u; }
+- (NSUInteger)imageBlockMemoryLengthForDimensions:(MTLSize)dims {
+    return [self imageblockMemoryLengthForDimensions:dims];
+}
+- (NSUInteger)staticThreadgroupMemoryLength { return 0u; }
 - (MTLSize)requiredThreadsPerTileThreadgroup { return MTLSizeMake(0, 0, 0); }
 - (MTLSize)requiredThreadsPerObjectThreadgroup { return MTLSizeMake(0, 0, 0); }
 - (MTLSize)requiredThreadsPerMeshThreadgroup { return MTLSizeMake(0, 0, 0); }
@@ -3909,6 +3951,12 @@ static void snap_append_mtl4_binary_functions(
 @end
 @implementation SnapMTLTilePipeline
 - (nullable MTLRenderPipelineReflection*)reflection { return nil; }
+- (NSUInteger)imageBlockSampleLength { return [self imageblockSampleLength]; }
+- (NSUInteger)maxTileStorageLength { return 32768u; }
+- (NSUInteger)imageBlockMemoryLengthForDimensions:(MTLSize)dims {
+    return [self imageblockMemoryLengthForDimensions:dims];
+}
+- (NSUInteger)staticThreadgroupMemoryLength { return 0u; }
 - (MTLSize)requiredThreadsPerTileThreadgroup { return MTLSizeMake(0, 0, 0); }
 - (MTLSize)requiredThreadsPerObjectThreadgroup { return MTLSizeMake(0, 0, 0); }
 - (MTLSize)requiredThreadsPerMeshThreadgroup { return MTLSizeMake(0, 0, 0); }
@@ -4146,6 +4194,9 @@ static void snap_append_mtl4_binary_functions(
 - (NSUInteger)imageblockMemoryLengthForDimensions:(MTLSize)dims {
     const NSUInteger bps = _pipe ? static_cast<NSUInteger>(_pipe->cs.imageblock_bytes_per_sample) : 0u;
     return (dims.width * dims.height * bps + 15u) & ~15u;
+}
+- (NSUInteger)imageBlockMemoryLengthForDimensions:(MTLSize)dims {
+    return [self imageblockMemoryLengthForDimensions:dims];
 }
 - (MTLShaderValidation)shaderValidation { return _shaderValidation; }
 - (id<MTLFunctionHandle>)functionHandleWithFunction:(id<MTLFunction>)function {
@@ -7179,6 +7230,7 @@ std::shared_ptr<snapmetal::runtime::SnapTexture> snap_make_3d_plane_view(
     BOOL _enqueued;
     NSUInteger _privateDataOffset;
     BOOL _statEnabled;
+    uint64_t _deadline;
 }
 @property(nonatomic, strong, readonly) NSMutableDictionary* userDictionary;
 @end
@@ -8678,6 +8730,9 @@ controlPointIndexBufferOffset:controlPointIndexBufferOffset
     if (!_cb || !_cb->_cb || !snap_is_cls((id)b, gClsSnapBuffer)) return;
     _cb->_cb->blit_fill_buffer(((SnapMTLBuffer*)b)->_buf, r.location, r.length, v);
 }
+- (void)synchronizeTexture:(id<MTLTexture>)t slice:(NSUInteger)sl level:(NSUInteger)lvl {
+    (void)t; (void)sl; (void)lvl;
+}
 - (void)copyFromTexture:(id<MTLTexture>)s toTexture:(id<MTLTexture>)d {
     if (!_cb || !_cb->_cb || ![(id)s isKindOfClass:[SnapMTLTexture class]] ||
         ![(id)d isKindOfClass:[SnapMTLTexture class]]) {
@@ -9473,6 +9528,8 @@ controlPointIndexBufferOffset:controlPointIndexBufferOffset
 - (CFTimeInterval)GPUStartTime { return _cb ? _cb->gpu_start_time() : 0.0; }
 - (CFTimeInterval)GPUEndTime { return _cb ? _cb->gpu_end_time() : 0.0; }
 - (void)setProtectionOptions:(uint64_t)options { (void)options; }
+- (uint64_t)deadline { return _deadline; }
+- (void)setDeadline:(uint64_t)d { _deadline = d; }
 - (void)enqueue {
     _enqueued = YES;
 }
@@ -12050,7 +12107,11 @@ static id<MTLFunction> snap_resolve_mtl4_function_desc(MTL4FunctionDescriptor* f
     return std::max<NSUInteger>(1024ULL * 1024ULL * 1024ULL, 1024ULL * 1024ULL * 1024ULL);
 }
 - (NSString*)familyName { return @"Apple"; }
-- (id)originalObject { return self; }
+/* v86b CRITICAL FIX: NEVER implement -originalObject on MTLDevice! SpriteKit
+ * (`SKDeviceSupportsExtendedXR10Formats`) runs `while ([dev respondsToSelector:@selector(originalObject)])
+ * dev = [dev performSelector:@selector(originalObject)];`, causing a 100% deterministic main-thread
+ * infinite loop / 0x8badf00d freeze in QQ (`MLAPlayerView`) and all SpriteKit apps.
+ * Real 24A446 AGXMetalG17P does NOT implement originalObject (only MetalTools wrappers do). */
 - (void)setShaderDebugInfoCaching:(BOOL)enabled { (void)enabled; }
 - (BOOL)hasUnifiedMemory { return YES; }
 - (uint64_t)dedicatedMemorySize { return 0; }
@@ -12746,7 +12807,15 @@ static id<MTLFunction> snap_resolve_mtl4_function_desc(MTL4FunctionDescriptor* f
     uint32_t bh = 1u;
     if (snapmetal::runtime::SnapDevice::is_compressed_format(pfmt)) {
         snapmetal::runtime::SnapDevice::compressed_block_dims(pfmt, &bw, &bh);
-        lay = snapmetal::a750::compute_compressed_mip_layout(w, h, dp, bpp, bw, bh, mips, arr, 0u, is_3d);
+        // v86b CRITICAL FIX (PosterBoard / SpringBoard SIGSEGV on 1200x2670 .atx ASTC_4x4):
+        // Avoid inflating 64B-aligned compressed row pitches (e.g. 300*16 = 4800 B -> 4864 B)
+        // which pushed layout size past ImageIO's exact 3,206,400-byte (0x310000) .atx mmap!
+        const uint32_t bx0 = (w + bw - 1u) / bw;
+        const uint32_t tight_pitch = bx0 * bpp;
+        const uint32_t explicit_p0 =
+            (tight_pitch >= 64u && (tight_pitch % 64u) == 0u) ? tight_pitch : 0u;
+        lay = snapmetal::a750::compute_compressed_mip_layout(
+            w, h, dp, bpp, bw, bh, mips, arr, explicit_p0, is_3d);
     } else {
         lay = snapmetal::a750::compute_linear_mip_layout(w, h, dp, bpp, mips, arr, 0u, is_3d);
     }
@@ -14899,6 +14968,20 @@ static id<MTLFunction> snap_resolve_mtl4_function_desc(MTL4FunctionDescriptor* f
 - (void)setMetalAssertionsEnabled:(BOOL)v { (void)v; }
 - (BOOL)supportsSampleCount:(NSUInteger)count { return [self supportsTextureSampleCount:count]; }
 - (BOOL)isSystemDefaultDevice { return YES; }
+- (NSUInteger)gpuCoreCount { return 12u; }
+- (id<MTLBuffer>)newBufferWithDescriptor:(id)desc {
+    if (!desc) return nil;
+    NSUInteger len = 0u;
+    MTLResourceOptions opts = MTLResourceStorageModeShared;
+    if ([desc respondsToSelector:@selector(length)]) {
+        len = reinterpret_cast<NSUInteger (*)(id, SEL)>(objc_msgSend)(desc, @selector(length));
+    }
+    if ([desc respondsToSelector:@selector(resourceOptions)]) {
+        opts = reinterpret_cast<MTLResourceOptions (*)(id, SEL)>(objc_msgSend)(
+            desc, @selector(resourceOptions));
+    }
+    return [(id<MTLDevice>)self newBufferWithLength:len options:opts];
+}
 - (id<MTLIndirectCommandBuffer>)newIndirectCommandBufferWithDescriptor:(MTLIndirectCommandBufferDescriptor*)d
                                                               maxCount:(NSUInteger)maxCount
                                                                options:(MTLResourceOptions)options {

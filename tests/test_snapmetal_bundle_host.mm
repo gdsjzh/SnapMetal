@@ -528,12 +528,12 @@ void test_v52g_photos_layout_glesir_and_iosurface_slice(id<MTLDevice> dev) {
         id retType = reinterpret_cast<id (*)(id, SEL)>(objc_msgSend)(fn, sel_registerName("returnType"));
         CHECK(retType == nil);
         CHECK([dev respondsToSelector:sel_registerName("familyName")]);
-        CHECK([dev respondsToSelector:sel_registerName("originalObject")]);
+        // v86b regression guard: MTLDevice MUST NOT implement -originalObject (SpriteKit
+        // loops `while ([dev respondsToSelector:@selector(originalObject)]) dev = [dev originalObject];`).
+        CHECK(![dev respondsToSelector:sel_registerName("originalObject")]);
         CHECK([dev respondsToSelector:sel_registerName("setShaderDebugInfoCaching:")]);
         NSString* fam = reinterpret_cast<NSString* (*)(id, SEL)>(objc_msgSend)(dev, sel_registerName("familyName"));
         CHECK([fam isEqualToString:@"Apple"]);
-        id origDev = reinterpret_cast<id (*)(id, SEL)>(objc_msgSend)(dev, sel_registerName("originalObject"));
-        CHECK(origDev == dev);
         reinterpret_cast<void (*)(id, SEL, BOOL)>(objc_msgSend)(
             dev, sel_registerName("setShaderDebugInfoCaching:"), YES);
         CHECK([t0 respondsToSelector:sel_registerName("usageFlags")]);
